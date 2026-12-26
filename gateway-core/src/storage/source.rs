@@ -19,7 +19,8 @@ use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use uuid::Uuid;
 
-use crate::ledger::account::ScopedTransition;
+use crate::page::{Listed, Page};
+use crate::storage::credit::StoragePrice;
 use crate::Result;
 
 /// A funding source's lifecycle status.
@@ -28,7 +29,7 @@ use crate::Result;
 pub enum SourceStatus {
     /// Eligible to draw new charges and to be refreshed by the reconcile loop.
     Active,
-    /// No new charges, but in-flight uploads settle by `funding_source_id`.
+    /// No new charges, but in-flight uploads and top-ups settle by `funding_source_id`.
     Draining,
     /// Terminal: never selected and never refreshed.
     Retired,
@@ -88,14 +89,18 @@ pub enum RegisterSourceOutcome {
 /// `key_ref` names the keyring entry whose Arweave key signs for this source; the
 /// caller verifies the instance physically holds that key BEFORE calling, so a row
 /// is never written for an address no signer backs.
-pub async fn register_source(
-    pool: &sqlx::PgPool,
+pub async fn register_source<'a, A>(
+    executor: A,
     owner_operator_id: Uuid,
     label: &str,
     backend: &str,
     arweave_address: &str,
     key_ref: &str,
-) -> Result<RegisterSourceOutcome> {
+) -> Result<RegisterSourceOutcome>
+where
+    A: sqlx::Acquire<'a, Database = sqlx::Postgres>,
+{
+    let mut tx = executor.begin().await?;
     // ON CONFLICT (backend, arweave_address) keys on the source's global identity.
     // The DO UPDATE fires only when the conflicting row's owner is THIS operator (the
     // `WHERE` on the conflict), so a same-operator re-register renames in place while
@@ -126,14 +131,14 @@ pub async fn register_source(
     .bind(backend)
     .bind(arweave_address)
     .bind(key_ref)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
 
-    match row {
-        Some(row) => Ok(RegisterSourceOutcome::Registered(RegisteredSource {
+    let outcome = match row {
+        Some(row) => RegisterSourceOutcome::Registered(RegisteredSource {
             source_id: row.id,
             inserted: row.inserted,
-        })),
+        }),
         // No row returned: the address is already a source owned by a DIFFERENT
         // operator (the conflict's WHERE excluded the update). Read back which source
         // holds it so the caller can report it without a second guess.
@@ -144,24 +149,61 @@ pub async fn register_source(
             )
             .bind(backend)
             .bind(arweave_address)
-            .fetch_one(pool)
+            .fetch_one(&mut *tx)
             .await?;
-            Ok(RegisterSourceOutcome::AddressTaken {
+            RegisterSourceOutcome::AddressTaken {
                 source_id: existing,
-            })
+            }
         }
-    }
+    };
+    tx.commit().await?;
+    Ok(outcome)
+}
+
+/// Lock an operator's own source against a change of its status or its grants, and read its
+/// backend and status. `None` when the operator owns no such source.
+///
+/// Draining a source and handing it a grant both take this lock, so a source that is on its
+/// way out never ends up with a grant.
+pub(super) async fn lock_own_source(
+    txn: &mut sqlx::PgConnection,
+    operator_id: Uuid,
+    source_id: Uuid,
+) -> Result<Option<(String, SourceStatus)>> {
+    let source = sqlx::query_as(
+        "SELECT backend, status FROM cw_core.storage_funding_source \
+         WHERE id = $1 AND owner_operator_id = $2 FOR NO KEY UPDATE",
+    )
+    .bind(source_id)
+    .bind(operator_id)
+    .fetch_optional(txn)
+    .await?;
+    Ok(source)
+}
+
+/// The outcome of [`begin_draining_source`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainOutcome {
+    /// The source was active and is draining now.
+    Drained,
+    /// The source was draining or retired already.
+    Unchanged {
+        /// Its status.
+        status: SourceStatus,
+    },
+    /// Uploads draw from the source: it has live grants. A grant names one source for its
+    /// subject, so draining this one would refuse every upload of the subject.
+    InUse,
+    /// The operator owns no such source.
+    NotFound,
 }
 
 /// Begin draining a source owned by `operator_id`: it takes no new charges, but its
 /// in-flight uploads settle by `funding_source_id`.
 ///
-/// Only an `active` source transitions to `draining`; the call is idempotent for a
-/// source already draining or retired ([`ScopedTransition::Unchanged`], reporting
-/// the source's real status). The UPDATE is pinned to the owner, so a source another
-/// operator owns reports [`ScopedTransition::NotFound`] and is never touched. The
-/// lifecycle is the owner's prerogative, so it keys on `owner_operator_id`, not on
-/// any draw grant.
+/// Only a source without a live grant can be drained. The grants go to another source first
+/// ([`super::transfer_grants`]) or are revoked. The lifecycle is the owner's prerogative, so
+/// it keys on `owner_operator_id`, not on any draw grant.
 ///
 /// The executor is generic so the transition can ride the route's transaction
 /// (committing atomically with its audit row) or run standalone against a pool.
@@ -169,44 +211,33 @@ pub async fn begin_draining_source<'a, A>(
     executor: A,
     operator_id: Uuid,
     source_id: Uuid,
-) -> Result<ScopedTransition<SourceStatus>>
+) -> Result<DrainOutcome>
 where
-    A: sqlx::Executor<'a, Database = sqlx::Postgres>,
+    A: sqlx::Acquire<'a, Database = sqlx::Postgres>,
 {
-    // A single round trip: the CTE locates the operator's own source (the existence
-    // arm, reading back its current status) and a conditional UPDATE flips it only
-    // when it is `active`. A source another operator owns never matches the existence
-    // arm, so it is reported absent rather than acted on across the boundary. Setting
-    // `retired_at` is left for a future retire transition; draining is reversible in
-    // the model, so it stamps no terminal timestamp.
-    let row: Option<(bool, SourceStatus)> = sqlx::query_as(
-        "WITH owned AS ( \
-             SELECT id, status FROM cw_core.storage_funding_source \
-             WHERE id = $1 AND owner_operator_id = $2 \
-         ), \
-         updated AS ( \
-             UPDATE cw_core.storage_funding_source s SET status = 'draining' \
-             FROM owned \
-             WHERE s.id = owned.id AND s.status = 'active' \
-             RETURNING s.id \
-         ) \
-         SELECT EXISTS (SELECT 1 FROM updated) AS changed, owned.status FROM owned",
+    let mut txn = executor.begin().await?;
+    let Some((_, status)) = lock_own_source(&mut txn, operator_id, source_id).await? else {
+        return Ok(DrainOutcome::NotFound);
+    };
+    if status != SourceStatus::Active {
+        return Ok(DrainOutcome::Unchanged { status });
+    }
+    let in_use: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM cw_core.storage_grant \
+                        WHERE funding_source_id = $1 AND revoked_at IS NULL)",
     )
     .bind(source_id)
-    .bind(operator_id)
-    .fetch_optional(executor)
+    .fetch_one(&mut *txn)
     .await?;
-
-    Ok(match row {
-        None => ScopedTransition::NotFound,
-        // The UPDATE fired, so the source really was `active` and now `draining`.
-        Some((true, _)) => ScopedTransition::Changed {
-            from: SourceStatus::Active,
-            to: SourceStatus::Draining,
-        },
-        // No update: report the source's actual current status, not the target.
-        Some((false, status)) => ScopedTransition::Unchanged { status },
-    })
+    if in_use {
+        return Ok(DrainOutcome::InUse);
+    }
+    sqlx::query("UPDATE cw_core.storage_funding_source SET status = 'draining' WHERE id = $1")
+        .bind(source_id)
+        .execute(&mut *txn)
+        .await?;
+    txn.commit().await?;
+    Ok(DrainOutcome::Drained)
 }
 
 /// One source row in the operator's funding roster, with its cached credit
@@ -225,9 +256,14 @@ pub struct SourceSummary {
     pub arweave_address: String,
     /// The source's lifecycle status.
     pub status: SourceStatus,
+    /// How many live grants the source has. Uploads draw from it only through one.
+    pub live_grants: i64,
+    /// How many uploads charged to the source are not settled, whoever's accounts they are
+    /// of. Its key is needed as long as there are any.
+    pub unsettled_uploads: i64,
     /// The cached believed winc balance, when a reconcile has stamped one.
     pub winc_balance: Option<Decimal>,
-    /// The provider-reported fundable bytes, when the last reconcile carried one.
+    /// The bytes that balance pays for, once a reconcile has read the provider's price.
     pub fundable_bytes: Option<i64>,
     /// When the last reconcile stamped the cached balance.
     pub last_reconciled_at: Option<DateTime<Utc>>,
@@ -238,7 +274,7 @@ pub struct SourceSummary {
 }
 
 /// List the funding sources an operator owns, with their cached credit
-/// diagnostics, newest-first up to `limit`.
+/// diagnostics, newest first.
 ///
 /// Scoped to the sources this operator owns (its `owner_operator_id`), so the roster
 /// is the operator's own sources, not every source a grant may let it draw. The
@@ -249,24 +285,30 @@ pub struct SourceSummary {
 pub async fn list_sources(
     pool: &sqlx::PgPool,
     operator_id: Uuid,
-    limit: i64,
-) -> Result<Vec<SourceSummary>> {
+    page: Page,
+) -> Result<Listed<SourceSummary>> {
     let rows: Vec<SourceRow> = sqlx::query_as(
         "SELECT s.id, s.owner_operator_id, s.label, s.backend, s.arweave_address, \
                 s.status, s.created_at, \
-                c.winc_balance, c.fundable_bytes, c.last_reconciled_at, c.last_error \
+                (SELECT count(*) FROM cw_core.storage_grant g \
+                 WHERE g.funding_source_id = s.id AND g.revoked_at IS NULL) AS live_grants, \
+                (SELECT count(*) FROM cw_core.storage_upload_attempt a \
+                 WHERE a.funding_source_id = s.id AND a.state = 'reserved') \
+                    AS unsettled_uploads, \
+                c.winc_balance, c.winc_per_gib, c.last_reconciled_at, c.last_error \
          FROM cw_core.storage_funding_source s \
          LEFT JOIN cw_core.storage_credit c ON c.funding_source_id = s.id \
-         WHERE s.owner_operator_id = $1 \
+         WHERE s.owner_operator_id = $1 AND ($3::uuid IS NULL OR s.id < $3) \
          ORDER BY s.id DESC \
          LIMIT $2",
     )
     .bind(operator_id)
-    .bind(limit)
+    .bind(page.probe())
+    .bind(page.after)
     .fetch_all(pool)
     .await?;
 
-    Ok(rows
+    let rows = rows
         .into_iter()
         .map(|r| SourceSummary {
             source_id: r.id,
@@ -275,13 +317,30 @@ pub async fn list_sources(
             backend: r.backend,
             arweave_address: r.arweave_address,
             status: r.status,
+            live_grants: r.live_grants,
+            unsettled_uploads: r.unsettled_uploads,
             winc_balance: r.winc_balance,
-            fundable_bytes: r.fundable_bytes,
+            fundable_bytes: r
+                .winc_per_gib
+                .and_then(StoragePrice::per_gib)
+                .zip(r.winc_balance)
+                .map(|(price, winc)| price.bytes_for(winc)),
             last_reconciled_at: r.last_reconciled_at,
             last_error: r.last_error,
             created_at: r.created_at,
         })
-        .collect())
+        .collect();
+    Ok(page.cut(rows, |source: &SourceSummary| source.source_id))
+}
+
+/// Every funding source of an operator, newest first, for a sum over them or a choice.
+pub async fn list_all_sources(
+    pool: &sqlx::PgPool,
+    operator_id: Uuid,
+) -> Result<Vec<SourceSummary>> {
+    Ok(list_sources(pool, operator_id, Page::first(i64::MAX - 1))
+        .await?
+        .rows)
 }
 
 /// The row [`register_source`]'s `RETURNING` reads back: the persistent source id
@@ -303,9 +362,11 @@ struct SourceRow {
     backend: String,
     arweave_address: String,
     status: SourceStatus,
+    live_grants: i64,
+    unsettled_uploads: i64,
     created_at: DateTime<Utc>,
     winc_balance: Option<Decimal>,
-    fundable_bytes: Option<i64>,
+    winc_per_gib: Option<Decimal>,
     last_reconciled_at: Option<DateTime<Utc>>,
     last_error: Option<String>,
 }

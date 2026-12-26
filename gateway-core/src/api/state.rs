@@ -6,7 +6,6 @@
 //! seams are trait objects so a Tier-1 wrapper injects its own without the engine
 //! depending on a particular oracle or provider.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,7 +13,7 @@ use uuid::Uuid;
 
 use crate::api::sse::{SseLimits, SseState};
 use crate::ledger::quote::{FxSnapshot, MarginResolution};
-use crate::storage::{StorageBackend, UploadLimits, UploadSessionLimits};
+use crate::storage::{StagingArea, StorageBackend, UploadLimits, UploadSessionLimits};
 use crate::wallet::keyring::UnlockedKeyring;
 use crate::webhook::{EgressConfig, SecretWrap};
 
@@ -34,8 +33,7 @@ pub const DEFAULT_ANON_RATE_LIMIT_PER_MIN: i64 = 120;
 ///
 /// Everything a deployment must choose for itself: the problem-type base URL
 /// (the `type` member of every RFC 7807 body), the free-storage byte window, the
-/// upload ceilings, and the staging directory uploads stream through. The
-/// API-key secret prefix is per-key operator config (stored on the key row), not
+/// upload ceilings, and the request deadlines. The API-key secret prefix is per-key operator config (stored on the key row), not
 /// a global, so it is not here.
 #[derive(Debug, Clone)]
 pub struct ApiConfig {
@@ -55,10 +53,10 @@ pub struct ApiConfig {
     /// [`UploadLimits::max_file_bytes`], and its assembling directory reuses the
     /// durable staging directory, so neither is duplicated here.
     pub upload_session_limits: UploadSessionLimits,
-    /// The directory content uploads are staged in before they reach the storage
-    /// backend. A deployment that wants staged content on a tmpfs mount points
-    /// this there; defaults to the system temporary directory.
-    pub staging_dir: PathBuf,
+    /// How long an upload's body may stay silent before its connection is given up.
+    /// The upload routes have no wall-clock ceiling, so this is what frees the disk
+    /// space and the connection of a client that stopped sending.
+    pub upload_idle_timeout: Duration,
     /// The Cardano network this deployment serves (mainnet / preprod / preview).
     /// Surfaced verbatim on `GET /health` so a client can see which network a
     /// gateway is on before it trusts the gateway's records: a client pointed at a
@@ -77,6 +75,9 @@ pub struct ApiConfig {
     /// The caps on concurrently live SSE streams (instance-wide and per-account).
     /// Operator-tunable; see [`SseLimits`] for the defaults and rationale.
     pub sse_limits: SseLimits,
+    /// The version of the program that serves the API, as `GET /health` tells it. Defaults to
+    /// the version of the engine.
+    pub version: &'static str,
 }
 
 impl Default for ApiConfig {
@@ -87,11 +88,14 @@ impl Default for ApiConfig {
             free_storage_bytes: 102_400,
             upload_limits: UploadLimits::default(),
             upload_session_limits: UploadSessionLimits::default(),
-            staging_dir: crate::storage::default_staging_dir(),
+            upload_idle_timeout: Duration::from_secs(
+                crate::storage::DEFAULT_UPLOAD_IDLE_TIMEOUT_SECS,
+            ),
             network: crate::chain::params::Network::Mainnet,
             request_timeout: Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS),
             anon_rate_limit_per_min: DEFAULT_ANON_RATE_LIMIT_PER_MIN,
             sse_limits: SseLimits::default(),
+            version: env!("CARGO_PKG_VERSION"),
         }
     }
 }
@@ -122,7 +126,7 @@ pub trait PricingSource: Send + Sync {
 /// grant rows carry, so the funding resolver keys on it directly and the two can
 /// never drift.
 ///
-/// Affordability lives on the backend itself ([`StorageBackend::affords`]): both
+/// Affordability lives on the backend itself ([`StorageBackend::credit_cost`]): both
 /// the quote route and the upload routes resolve the drawing funding source
 /// through the funding grant engine and then ask the backend, so an
 /// over-the-free-window publish the operator cannot fund is refused at quote
@@ -137,11 +141,10 @@ pub struct StorageState {
 
 /// The extra seam an account-scoped paid upload needs beyond the quote
 /// affordability read: the keyring that signs the data item once in the route, the
-/// durable directory a reservation's staged content is promoted to, and the two
-/// in-flight upload deadlines.
+/// staging area its content passes through, and the lifetime of the lease on sending it.
 ///
 /// It is separate from the always-present [`StorageState`] fields because the quote
-/// route's affordability check needs neither a keyring nor a staging directory: it
+/// route's affordability check needs neither a keyring nor a staging area: it
 /// reads cached credit only. A deployment that wires storage for quoting but not
 /// for paid uploads (no keyring) leaves this `None`, and the uploads route reports
 /// the paid path unavailable rather than failing mid-sign.
@@ -151,18 +154,11 @@ pub struct UploadSigning {
     /// with the chain-submit signer, because one unlocked keyring serves every
     /// signing surface on the instance.
     keyring: Arc<UnlockedKeyring>,
-    /// The durable directory a `reserved` attempt's staged content is promoted to,
-    /// so it survives a crash and can be re-POSTed by the recovery sweep. Must be
-    /// on non-tmpfs storage.
-    durable_staging_dir: PathBuf,
-    /// The wall-clock ceiling on a single provider POST. The streamed POST is
-    /// aborted when this elapses, strictly before the claim-lease can lapse, so a
-    /// healthy-but-slow owner tears its connection down before any second contender
-    /// can claim the reclaimed POST window.
-    upload_timeout: Duration,
-    /// The external-POST claim-lease lifetime. Greater than `upload_timeout` by a
-    /// margin so the abort always fires first; a lease older than this is
-    /// reclaimable (the prior owner died mid-POST).
+    /// The directory every upload is received in and sent from. A `reserved`
+    /// attempt's content must survive a crash there, so it is never on tmpfs.
+    staging: StagingArea,
+    /// How long the lease on sending an attempt lasts unless renewed: the time after
+    /// which the upload of a process that died is taken over.
     upload_claim_lease_ttl: Duration,
 }
 
@@ -171,14 +167,12 @@ impl UploadSigning {
     #[must_use]
     pub fn new(
         keyring: Arc<UnlockedKeyring>,
-        durable_staging_dir: PathBuf,
-        upload_timeout: Duration,
+        staging: StagingArea,
         upload_claim_lease_ttl: Duration,
     ) -> Self {
         Self {
             keyring,
-            durable_staging_dir,
-            upload_timeout,
+            staging,
             upload_claim_lease_ttl,
         }
     }
@@ -189,19 +183,13 @@ impl UploadSigning {
         &self.keyring
     }
 
-    /// The durable directory a reservation's staged content is promoted to.
+    /// The area every upload is received in and sent from.
     #[must_use]
-    pub fn durable_staging_dir(&self) -> &std::path::Path {
-        &self.durable_staging_dir
+    pub fn staging(&self) -> &StagingArea {
+        &self.staging
     }
 
-    /// The single-POST wall-clock ceiling.
-    #[must_use]
-    pub fn upload_timeout(&self) -> Duration {
-        self.upload_timeout
-    }
-
-    /// The external-POST claim-lease lifetime.
+    /// How long the lease on sending an attempt lasts unless renewed.
     #[must_use]
     pub fn upload_claim_lease_ttl(&self) -> Duration {
         self.upload_claim_lease_ttl
@@ -220,7 +208,7 @@ impl StorageState {
         }
     }
 
-    /// Attach the upload-signing seam (keyring, durable staging dir, deadlines) the
+    /// Attach the upload-signing seam (keyring, staging area, deadlines) the
     /// account-scoped paid upload path needs.
     #[must_use]
     pub fn with_signing(mut self, signing: UploadSigning) -> Self {

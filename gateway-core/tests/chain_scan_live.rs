@@ -31,9 +31,7 @@
 
 use std::collections::BTreeSet;
 
-use gateway_core::chain::gateway::{
-    BlockfrostGateway, ChainGateway, KoiosGateway, Label309RecordsResult,
-};
+use gateway_core::chain::gateway::{BlockfrostGateway, ChainGateway, KoiosGateway};
 use gateway_core::chain::params::Network;
 use gateway_core::chain::records::derive_chain_record_columns;
 use gateway_core::chain::scan::{ScanConfig, ScanHandler};
@@ -50,12 +48,6 @@ const KNOWN_TX_HASHES: [&str; 2] = [
     "1aea2c1f29ec9ccf464591f82885aec6124005d9beb1316779fa4b677d659de2",
     "70b09f0d496131b3e735fd6038b91b9858e503e2536d86027c50abec8e2fb395",
 ];
-
-/// The live confirmation threshold: low, so a record only a few blocks old still
-/// persists rather than pooling. The known transactions are deep in history, so
-/// any threshold persists them; a low value keeps a recently published record from
-/// being held in the pool for the duration of the run.
-const LIVE_CONFIRMATION_THRESHOLD: u64 = 1;
 
 /// How many full forward-scan iterations to run before declaring the scan did not
 /// converge. Preprod Label 309 traffic is modest (a few hundred records total), so
@@ -78,15 +70,6 @@ fn blockfrost_project_id() -> Option<String> {
         None
     } else {
         Some(trimmed)
-    }
-}
-
-/// The live scan config: the documented thresholds, with a low confirmation
-/// threshold for the run.
-fn live_scan_config() -> ScanConfig {
-    ScanConfig {
-        confirmation_threshold: LIVE_CONFIRMATION_THRESHOLD,
-        ..ScanConfig::default()
     }
 }
 
@@ -148,35 +131,19 @@ async fn cursor_state(pool: &sqlx::PgPool) -> Option<(i64, bool)> {
     row.map(|(h, hash)| (h, hash.is_some()))
 }
 
-/// Drive a [`ScanHandler`] forward until it reaches the chain head or the
-/// iteration cap, returning the count of forward fetches that returned at least
-/// one record and the final reached-head flag.
-async fn drive_to_head<G: ChainGateway + 'static>(
-    handler: &ScanHandler<G>,
-) -> (usize, usize, bool) {
-    let mut iterations = 0;
-    let mut productive = 0;
-    let mut reached_head = false;
-    let mut last_height = 0u64;
-    for _ in 0..MAX_ITERATIONS {
-        let outcome = handler.run_iteration().await.expect("scan iteration");
-        iterations += 1;
-        if outcome.records_returned > 0 {
-            productive += 1;
-        }
-        // The frontier must never regress across iterations on a healthy chain.
-        assert!(
-            outcome.last_processed_height >= last_height,
-            "the scan frontier regressed from {last_height} to {} (no reorg expected on a deep history scan)",
-            outcome.last_processed_height
-        );
-        last_height = outcome.last_processed_height;
-        if outcome.reached_chain_head {
-            reached_head = true;
-            break;
+/// Drive a [`ScanHandler`] forward until it has read every settled block, returning how
+/// many passes that took and the block it came to.
+async fn drive_to_head<G: ChainGateway + 'static>(handler: &ScanHandler<G>) -> (usize, u64) {
+    let mut last = 0;
+    for pass in 1..=MAX_ITERATIONS {
+        let outcome = handler.run_iteration().await.expect("a pass of the scan");
+        assert!(outcome.scanned_through >= last, "the scan went back");
+        last = outcome.scanned_through;
+        if outcome.caught_up() {
+            return (pass, last);
         }
     }
-    (iterations, productive, reached_head)
+    panic!("the scan must reach the chain head within {MAX_ITERATIONS} iterations");
 }
 
 #[tokio::test]
@@ -190,34 +157,27 @@ async fn live_preprod_forward_scan_indexes_known_records_via_koios_and_blockfros
     let db = TestDb::fresh().await.expect("test database");
     let koios =
         KoiosGateway::new(Network::Preprod, Default::default()).expect("build live Koios gateway");
-    let handler = ScanHandler::new(db.pool.clone(), koios, Network::Preprod, live_scan_config());
+    let handler = ScanHandler::new(
+        db.pool.clone(),
+        koios,
+        Network::Preprod,
+        ScanConfig::default(),
+    );
 
-    // The cursor self-heal is a no-op on a fresh index (cursor at genesis).
-    let heal = handler.self_heal_cursor().await.expect("self-heal");
-    assert!(!heal.healed, "a fresh index needs no self-heal");
-
-    let (iterations, productive, reached_head) = drive_to_head(&handler).await;
+    let (passes, scanned_through) = drive_to_head(&handler).await;
     let indexed = persisted_count(&db.pool).await;
-    let (cursor_height, cursor_hash_present) =
-        cursor_state(&db.pool).await.expect("cursor advanced");
-
     eprintln!(
-        "Koios live scan: {indexed} records indexed over {iterations} iterations ({productive} productive); \
-         reached_head={reached_head}; cursor at height {cursor_height} (hash_present={cursor_hash_present})"
+        "Koios live scan: {indexed} records indexed over {passes} passes, up to {scanned_through}"
     );
 
-    assert!(
-        reached_head,
-        "the scan must reach the chain head within {MAX_ITERATIONS} iterations"
-    );
     assert!(
         indexed > 0,
         "the live preprod scan must index at least one record"
     );
-    // Reaching the chain head jumps the cursor to the tip with a NULL hash.
-    assert!(
-        !cursor_hash_present,
-        "the caught-up cursor jumps to the tip with a null hash"
+    assert_eq!(
+        cursor_state(&db.pool).await,
+        Some((i64::try_from(scanned_through).unwrap(), true)),
+        "the cursor stands on the last settled block, by its hash"
     );
 
     // The two known published transactions must be indexed with the right columns,
@@ -312,37 +272,28 @@ async fn live_preprod_forward_scan_indexes_known_records_via_koios_and_blockfros
     let blockfrost = BlockfrostGateway::new(Network::Preprod, project_id.into())
         .expect("build live Blockfrost gateway");
 
-    // Run a bounded Blockfrost forward fetch over the full history (after_block = 0)
-    // and assert it returns the known records, byte-identical metadata to what the
-    // Koios scan indexed. Blockfrost paginates desc and re-sorts asc; the result is
-    // the same record set Koios produced.
-    let tip = blockfrost.get_tip().await.expect("Blockfrost tip");
-    let bf_result: Label309RecordsResult = blockfrost
-        .fetch_label309_records_since(
-            0,
-            &[],
-            tip.block_height,
-            ScanConfig::default().max_records_per_iteration,
-        )
+    // The same blocks in one page of Blockfrost have to hold the same records, byte for
+    // byte.
+    let bf_result = blockfrost
+        .fetch_label309_page(0, scanned_through, usize::MAX)
         .await
         .expect("Blockfrost forward fetch");
 
     eprintln!(
-        "Blockfrost leg: tip={}; fetched {} records, frontier={:?}",
-        tip.block_height,
-        bf_result.records.len(),
-        bf_result.frontier
+        "Blockfrost leg: fetched {} transactions up to {}",
+        bf_result.txs.len(),
+        bf_result.through.block_height
     );
     assert!(
-        !bf_result.records.is_empty(),
-        "Blockfrost must return at least one Label 309 record over the full history"
+        !bf_result.txs.is_empty(),
+        "Blockfrost must return at least one Label 309 transaction over the full history"
     );
 
     // Every Blockfrost record that the Koios scan also indexed must carry
     // byte-identical metadata and re-derive to the same columns the Koios row
     // stored: the two providers agree on the wire content.
     let mut consistent = 0;
-    for bf in &bf_result.records {
+    for bf in &bf_result.txs {
         let Some(row) = persisted_row(&db.pool, bf.tx_hash.as_slice()).await else {
             // Blockfrost may have paged to a record older than the Koios scan
             // reached if the histories differ at the margin; only assert on the
@@ -350,8 +301,8 @@ async fn live_preprod_forward_scan_indexes_known_records_via_koios_and_blockfros
             continue;
         };
         assert_eq!(
-            bf.metadata_cbor,
-            row.metadata_cbor,
+            bf.metadata_cbor.as_ref(),
+            Some(&row.metadata_cbor),
             "Blockfrost and Koios disagree on the metadata bytes for {}",
             hex::encode(bf.tx_hash)
         );
@@ -370,11 +321,7 @@ async fn live_preprod_forward_scan_indexes_known_records_via_koios_and_blockfros
 
     // At least one of the known transactions must appear in the Blockfrost set too,
     // closing the multi-provider parity item: both providers see the same publish.
-    let bf_hashes: BTreeSet<Vec<u8>> = bf_result
-        .records
-        .iter()
-        .map(|r| r.tx_hash.to_vec())
-        .collect();
+    let bf_hashes: BTreeSet<Vec<u8>> = bf_result.txs.iter().map(|r| r.tx_hash.to_vec()).collect();
     let known_in_blockfrost = KNOWN_TX_HASHES
         .iter()
         .filter(|h| bf_hashes.contains(&tx_hash_bytes(h)))

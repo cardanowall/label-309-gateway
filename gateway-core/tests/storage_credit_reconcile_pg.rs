@@ -15,9 +15,8 @@
 //!   - a landed operator top-up is absorbed into the believed balance BEFORE the
 //!     drift comparison, so a legitimate top-up never trips the drift alert;
 //!   - a live balance at or below the safety floor emits `storage.credit.low`;
-//!   - the cached-credit `affords` read refuses an unfunded source, a source below
-//!     the floor, and a chargeable size over the provider's fundable ceiling, and
-//!     admits an affordable one, all without any provider call;
+//!   - the cost of an upload is read from the cached credit, which covers nothing before
+//!     the first reconcile and never goes below the floor, all without any provider call;
 //!   - the winc journal append is idempotent on `(funding_source_id, kind, ref)`,
 //!     including the reconcile-only tolerance for a retried tick whose recomputed
 //!     delta moved.
@@ -27,13 +26,14 @@
 #![cfg(feature = "pg-tests")]
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 use gateway_core::storage::{
-    active_funding_sources, affords, insert_credit_entry, load_credit, run_reconcile,
-    AffordVerdict, CreditEntry, CreditKind, CreditOutcome, FundTxAck, FundTxRegistrar,
-    ReconcileConfig, StorageError, WincBalance, WincBalanceProvider, CREDIT_DRIFT_EVENT,
-    CREDIT_LOW_EVENT, FUNDING_SOURCE_SUBJECT_KIND,
+    credit_covers, insert_credit_entry, load_credit, reconciled_sources, run_reconcile,
+    ArweaveNodeClient, CreditCover, CreditEntry, CreditKind, CreditOutcome, CreditRemote,
+    FundTxAck, FundTxRegistrar, ReconcileConfig, StorageError, StoragePrice, TurboWincProvider,
+    WincBalance, WincBalanceProvider, CREDIT_DRIFT_EVENT, CREDIT_LOW_EVENT,
+    FUNDING_SOURCE_SUBJECT_KIND,
 };
 use gateway_core::testsupport::TestDb;
 use rust_decimal::Decimal;
@@ -76,6 +76,10 @@ async fn seed_funding_source(
     id
 }
 
+fn a_winc_per_byte() -> StoragePrice {
+    StoragePrice::per_gib(Decimal::from(StoragePrice::UNIT_BYTES)).expect("a price")
+}
+
 /// A scripted winc-balance provider: a map from Arweave address to either a live
 /// balance or an unreachable error, so a test fully controls what each source's
 /// provider read resolves to without any network.
@@ -86,12 +90,12 @@ struct StubWincProvider {
 }
 
 impl StubWincProvider {
-    fn with_balance(self, address: &str, winc: i64, fundable_bytes: Option<i64>) -> Self {
+    fn with_balance(self, address: &str, winc: i64) -> Self {
         self.answers.lock().unwrap().insert(
             address.to_string(),
             Ok(WincBalance {
                 winc: Decimal::from(winc),
-                fundable_bytes,
+                price: a_winc_per_byte(),
             }),
         );
         self
@@ -136,6 +140,24 @@ struct StubRegistrar {
 }
 
 impl StubRegistrar {
+    fn with_pending(self, tx_id: &str, winc: i64) -> Self {
+        self.answers.lock().unwrap().insert(
+            tx_id.to_string(),
+            FundTxAck::Accepted {
+                winc: Some(Decimal::from(winc)),
+                credited: false,
+            },
+        );
+        self
+    }
+
+    fn with_unseen(self, tx_id: &str) -> Self {
+        let mut answers = self.answers.lock().unwrap();
+        answers.insert(tx_id.to_string(), FundTxAck::Unknown);
+        drop(answers);
+        self
+    }
+
     fn with_credited(self, tx_id: &str, winc: i64) -> Self {
         self.answers.lock().unwrap().insert(
             tx_id.to_string(),
@@ -161,6 +183,20 @@ impl FundTxRegistrar for StubRegistrar {
                 StorageError::Unavailable(format!("no scripted verdict for {tx_id}"))
             })
         })
+    }
+}
+
+/// The remote side of a pass whose top-ups never have to ask the network.
+fn remote<'a>(
+    balances: &'a StubWincProvider,
+    payments: &'a StubRegistrar,
+) -> CreditRemote<'a, StubWincProvider, StubRegistrar> {
+    static NODE: LazyLock<ArweaveNodeClient> =
+        LazyLock::new(|| ArweaveNodeClient::new("http://node.invalid").expect("node client"));
+    CreditRemote {
+        balances,
+        payments,
+        node: &NODE,
     }
 }
 
@@ -227,13 +263,12 @@ async fn two_sources_reconciled_in_one_tick_do_not_collide() {
     let source_b = seed_funding_source(&db.pool, operator, "turbo", "addr-b").await;
 
     let provider = StubWincProvider::default()
-        .with_balance("addr-a", 50_000, Some(1_000_000))
-        .with_balance("addr-b", 70_000, Some(2_000_000));
+        .with_balance("addr-a", 50_000)
+        .with_balance("addr-b", 70_000);
 
     let summary = run_reconcile(
         &db.pool,
-        &provider,
-        &StubRegistrar::default(),
+        &remote(&provider, &StubRegistrar::default()),
         "turbo",
         "tick-shared",
         &config(1_000, 10_000),
@@ -283,12 +318,11 @@ async fn re_running_the_same_tick_is_idempotent() {
     let operator = seed_operator(&db.pool, "op").await;
     let source = seed_funding_source(&db.pool, operator, "turbo", "addr-a").await;
 
-    let provider = StubWincProvider::default().with_balance("addr-a", 50_000, Some(1_000_000));
+    let provider = StubWincProvider::default().with_balance("addr-a", 50_000);
 
     run_reconcile(
         &db.pool,
-        &provider,
-        &StubRegistrar::default(),
+        &remote(&provider, &StubRegistrar::default()),
         "turbo",
         "tick-1",
         &config(1_000, 10_000),
@@ -297,8 +331,7 @@ async fn re_running_the_same_tick_is_idempotent() {
     .expect("first pass");
     let summary = run_reconcile(
         &db.pool,
-        &provider,
-        &StubRegistrar::default(),
+        &remote(&provider, &StubRegistrar::default()),
         "turbo",
         "tick-1",
         &config(1_000, 10_000),
@@ -342,12 +375,11 @@ async fn provider_unavailable_keeps_the_prior_row_serving() {
 
     // First tick: both providers answer, both balances stamped.
     let up = StubWincProvider::default()
-        .with_balance("addr-stale", 40_000, Some(800_000))
-        .with_balance("addr-ok", 60_000, Some(900_000));
+        .with_balance("addr-stale", 40_000)
+        .with_balance("addr-ok", 60_000);
     run_reconcile(
         &db.pool,
-        &up,
-        &StubRegistrar::default(),
+        &remote(&up, &StubRegistrar::default()),
         "turbo",
         "tick-1",
         &config(1_000, 100_000),
@@ -359,11 +391,10 @@ async fn provider_unavailable_keeps_the_prior_row_serving() {
     // with a moved balance.
     let down = StubWincProvider::default()
         .with_unavailable("addr-stale", "connection reset")
-        .with_balance("addr-ok", 65_000, Some(900_000));
+        .with_balance("addr-ok", 65_000);
     let summary = run_reconcile(
         &db.pool,
-        &down,
-        &StubRegistrar::default(),
+        &remote(&down, &StubRegistrar::default()),
         "turbo",
         "tick-2",
         &config(1_000, 100_000),
@@ -437,27 +468,25 @@ async fn a_drift_beyond_the_threshold_alerts_and_self_corrects() {
     let operator = seed_operator(&db.pool, "op").await;
     let source = seed_funding_source(&db.pool, operator, "turbo", "addr-drift").await;
 
-    // The gateway believes it has spent down to 100_000 (a charge it appended for
-    // an upload it billed).
-    insert_credit_entry(
+    // The first comparison makes the balance known, which is no drift.
+    let provider = StubWincProvider::default().with_balance("addr-drift", 100_000);
+    let first = run_reconcile(
         &db.pool,
-        &CreditEntry {
-            funding_source_id: source,
-            kind: CreditKind::Charge,
-            winc_delta: Decimal::from(100_000),
-            r#ref: Some("attempt-1".into()),
-        },
+        &remote(&provider, &StubRegistrar::default()),
+        "turbo",
+        "tick-first",
+        &config(1_000, 10_000),
     )
     .await
-    .expect("seed believed charge");
+    .expect("first pass");
+    assert_eq!((first.corrected, first.drift_emitted), (1, 0));
 
     // The provider's ACTUAL balance is 70_000: 30_000 lower than believed, more
     // than the 10_000 drift threshold. (A second, unbilled provider-side spend.)
-    let provider = StubWincProvider::default().with_balance("addr-drift", 70_000, Some(700_000));
+    let provider = StubWincProvider::default().with_balance("addr-drift", 70_000);
     let summary = run_reconcile(
         &db.pool,
-        &provider,
-        &StubRegistrar::default(),
+        &remote(&provider, &StubRegistrar::default()),
         "turbo",
         "tick-drift",
         &config(1_000, 10_000),
@@ -487,6 +516,48 @@ async fn a_drift_beyond_the_threshold_alerts_and_self_corrects() {
     );
 }
 
+/// The alert about a drift comes with its correction, or neither does: a pass that is repeated
+/// finds a corrected balance right and has nothing to tell of.
+#[tokio::test]
+async fn a_pass_cut_off_before_its_alert_is_made_again() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let operator = seed_operator(&db.pool, "op").await;
+    let source = seed_funding_source(&db.pool, operator, "turbo", "addr").await;
+    let pass = async |tick: &str, live: i64| {
+        run_reconcile(
+            &db.pool,
+            &remote(
+                &StubWincProvider::default().with_balance("addr", live),
+                &StubRegistrar::default(),
+            ),
+            "turbo",
+            tick,
+            &config(1_000, 10_000),
+        )
+        .await
+    };
+    pass("first", 100_000).await.expect("first pass");
+
+    sqlx::raw_sql(
+        "CREATE FUNCTION no_event() RETURNS trigger LANGUAGE plpgsql AS \
+           $$ BEGIN RAISE EXCEPTION 'cut off'; END $$; \
+         CREATE TRIGGER no_event BEFORE INSERT ON cw_core.subject_event \
+           FOR EACH ROW EXECUTE FUNCTION no_event();",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("cut the next pass off");
+    pass("second", 70_000).await.expect_err("it is cut off");
+    sqlx::raw_sql("DROP TRIGGER no_event ON cw_core.subject_event")
+        .execute(&db.pool)
+        .await
+        .expect("let events through");
+
+    let again = pass("second", 70_000).await.expect("the pass again");
+    assert_eq!((again.corrected, again.drift_emitted), (1, 1));
+    assert_eq!(credit_events(&db.pool, source).await, [CREDIT_DRIFT_EVENT]);
+}
+
 /// A live balance that moved within the drift threshold reconciles WITHOUT a drift
 /// alert: ordinary believed-vs-live skew is not an anomaly.
 #[tokio::test]
@@ -495,24 +566,22 @@ async fn a_small_drift_reconciles_without_an_alert() {
     let operator = seed_operator(&db.pool, "op").await;
     let source = seed_funding_source(&db.pool, operator, "turbo", "addr-small").await;
 
-    insert_credit_entry(
+    let provider = StubWincProvider::default().with_balance("addr-small", 100_000);
+    run_reconcile(
         &db.pool,
-        &CreditEntry {
-            funding_source_id: source,
-            kind: CreditKind::Charge,
-            winc_delta: Decimal::from(100_000),
-            r#ref: Some("attempt-1".into()),
-        },
+        &remote(&provider, &StubRegistrar::default()),
+        "turbo",
+        "tick-first",
+        &config(1_000, 10_000),
     )
     .await
-    .expect("seed believed charge");
+    .expect("first pass");
 
     // Live is 95_000: a 5_000 delta, under the 10_000 threshold.
-    let provider = StubWincProvider::default().with_balance("addr-small", 95_000, Some(950_000));
+    let provider = StubWincProvider::default().with_balance("addr-small", 95_000);
     let summary = run_reconcile(
         &db.pool,
-        &provider,
-        &StubRegistrar::default(),
+        &remote(&provider, &StubRegistrar::default()),
         "turbo",
         "tick-small",
         &config(1_000, 10_000),
@@ -534,6 +603,107 @@ async fn a_small_drift_reconciles_without_an_alert() {
         !events.contains(&CREDIT_DRIFT_EVENT.to_string()),
         "no drift event for a within-threshold delta, got {events:?}"
     );
+}
+
+/// An upload under way is believed spent, and the provider takes the credit at some point of
+/// the send. Neither side of that is a drift, however often the balances are compared.
+#[tokio::test]
+async fn an_upload_under_way_is_no_drift() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let operator = seed_operator(&db.pool, "op").await;
+    let source = seed_funding_source(&db.pool, operator, "turbo", "addr").await;
+    let pass = async |tick: &str, live: i64| {
+        let provider = StubWincProvider::default().with_balance("addr", live);
+        let registrar = StubRegistrar::default();
+        let config = config(0, 0);
+        run_reconcile(
+            &db.pool,
+            &remote(&provider, &registrar),
+            "turbo",
+            tick,
+            &config,
+        )
+        .await
+        .expect("reconcile pass")
+    };
+    pass("tick-0", 100_000).await;
+
+    let account = Uuid::now_v7();
+    sqlx::query("INSERT INTO cw_api.account (id) VALUES ($1)")
+        .bind(account)
+        .execute(&db.pool)
+        .await
+        .expect("insert account");
+    let attempt = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO cw_core.storage_upload_attempt \
+           (id, account_id, operator_id, funding_source_id, backend, sha256, bytes, \
+            chargeable_bytes, charged_usd_micros, estimated_winc, data_item_id, \
+            data_item_signature, data_item_tag_bytes, staged_path, state) \
+         VALUES ($1, $2, $3, $4, 'turbo', $5, 30000, 30000, 1, 30000, 'item', \
+                 $6, '', '/staged', 'reserved')",
+    )
+    .bind(attempt)
+    .bind(account)
+    .bind(operator)
+    .bind(source)
+    .bind([7u8; 32].as_slice())
+    .bind([0u8; 512].as_slice())
+    .execute(&db.pool)
+    .await
+    .expect("insert attempt");
+    let charge = CreditEntry {
+        funding_source_id: source,
+        kind: CreditKind::Charge,
+        winc_delta: Decimal::from(-30_000),
+        r#ref: Some(attempt.to_string()),
+    };
+    insert_credit_entry(&db.pool, &charge)
+        .await
+        .expect("charge");
+
+    for (tick, live) in [("tick-1", 100_000), ("tick-2", 70_000)] {
+        let summary = pass(tick, live).await;
+        assert_eq!((summary.unchanged, summary.drift_emitted), (1, 0), "{tick}");
+    }
+    let credit = load_credit(&db.pool, source)
+        .await
+        .expect("load")
+        .expect("row");
+    assert_eq!(credit.winc_balance, Decimal::from(70_000));
+
+    // Credit that no upload explains is a drift.
+    assert_eq!(pass("tick-3", 69_999).await.drift_emitted, 1);
+}
+
+/// The Turbo payment service names the balance and the price in two resources, and knows no
+/// account for an address that never bought credit.
+#[tokio::test]
+async fn the_turbo_balance_comes_with_the_price() {
+    use axum::{extract::Query, http::StatusCode, routing::get, Json, Router};
+    use serde_json::json;
+
+    let balance = |Query(query): Query<HashMap<String, String>>| async move {
+        match query["address"].as_str() {
+            "funded" => Ok(Json(json!({ "winc": "55600478915755" }))),
+            _ => Err((StatusCode::NOT_FOUND, "User Not Found")),
+        }
+    };
+    let price = || async { Json(json!({ "winc": "11120095783151", "adjustments": [] })) };
+    let service = Router::new()
+        .route("/v1/account/balance/arweave", get(balance))
+        .route("/v1/price/bytes/1073741824", get(price));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let url = format!("http://{}/", listener.local_addr().expect("address"));
+    tokio::spawn(async move { axum::serve(listener, service).await });
+
+    let provider = TurboWincProvider::new(url).expect("provider");
+    let funded = provider.get_winc_balance("funded").await.expect("balance");
+    assert_eq!(funded.price.bytes_for(funded.winc), 5 << 30);
+    let fresh = provider.get_winc_balance("fresh").await.expect("balance");
+    assert_eq!(fresh.winc, Decimal::ZERO);
 }
 
 // ---------------------------------------------------------------------------
@@ -558,13 +728,12 @@ async fn a_landed_top_up_is_absorbed_instead_of_alerting_drift() {
 
     // Between ticks the credit landed: the live balance jumped by the full
     // top-up and the registration poll now reports it credited.
-    let provider = StubWincProvider::default().with_balance("addr-fund", winc, Some(1_000_000));
+    let provider = StubWincProvider::default().with_balance("addr-fund", winc);
     let registrar = StubRegistrar::default().with_credited("fund-tx-1", winc);
 
     let summary = run_reconcile(
         &db.pool,
-        &provider,
-        &registrar,
+        &remote(&provider, &registrar),
         "turbo",
         "tick-fund",
         &config(1_000, 10_000),
@@ -632,8 +801,7 @@ async fn a_landed_top_up_is_absorbed_instead_of_alerting_drift() {
     // terminal, so it is neither re-polled nor journalled twice.
     let second = run_reconcile(
         &db.pool,
-        &provider,
-        &registrar,
+        &remote(&provider, &registrar),
         "turbo",
         "tick-fund-2",
         &config(1_000, 10_000),
@@ -655,100 +823,300 @@ async fn a_landed_top_up_is_absorbed_instead_of_alerting_drift() {
     assert_eq!(topup_rows, 1, "the credit is journalled exactly once");
 }
 
+/// The provider may have added a top-up to the balance before it says so of the transfer.
+/// Taking that for a drift would count the top-up twice once it is credited.
+#[tokio::test]
+async fn a_top_up_seen_in_the_balance_first_is_no_drift() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let operator = seed_operator(&db.pool, "op").await;
+    let source = seed_funding_source(&db.pool, operator, "turbo", "addr").await;
+    let pass = async |tick: &str, live: i64, payments: StubRegistrar| {
+        let provider = StubWincProvider::default().with_balance("addr", live);
+        let summary = run_reconcile(
+            &db.pool,
+            &remote(&provider, &payments),
+            "turbo",
+            tick,
+            &config(1_000, 10_000),
+        )
+        .await
+        .expect("pass");
+        let credit = load_credit(&db.pool, source).await.expect("credit");
+        let believed = credit.expect("a stamped source").winc_balance;
+        (believed, summary.corrected, summary.drift_emitted)
+    };
+    let pending = || StubRegistrar::default().with_pending("transfer", 500_000);
+
+    pass("one", 100_000, StubRegistrar::default()).await;
+    seed_registered_topup(&db.pool, operator, source, "transfer", 500_000).await;
+    let believed = Decimal::from(100_000);
+    assert_eq!(pass("two", 600_000, pending()).await, (believed, 0, 0));
+    // Something else has come in with it, and that is a drift.
+    let believed = Decimal::from(120_000);
+    assert_eq!(pass("three", 620_000, pending()).await, (believed, 1, 1));
+    // The payment service may lose sight of a transfer it has accepted, and find it again.
+    assert_eq!(
+        pass(
+            "four",
+            620_000,
+            StubRegistrar::default().with_unseen("transfer")
+        )
+        .await,
+        (believed, 0, 0)
+    );
+    let status: String = sqlx::query_scalar("SELECT status FROM cw_core.storage_topup")
+        .fetch_one(&db.pool)
+        .await
+        .expect("status");
+    assert_eq!(status, "submitted");
+    sqlx::query("UPDATE cw_core.storage_topup SET status = 'registered'")
+        .execute(&db.pool)
+        .await
+        .expect("accepted again");
+    let credited = StubRegistrar::default().with_credited("transfer", 500_000);
+    let believed = Decimal::from(620_000);
+    assert_eq!(pass("five", 620_000, credited).await, (believed, 0, 0));
+}
+
+/// As long as the provider has not said how much a transfer buys, a balance that has grown may
+/// have grown by it. The growth is left alone until the top-up is credited under its own name.
+#[tokio::test]
+async fn a_top_up_of_unknown_size_is_not_counted_twice() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let operator = seed_operator(&db.pool, "op").await;
+    let source = seed_funding_source(&db.pool, operator, "turbo", "addr").await;
+    let pass = async |tick: &str, live: i64, payments: StubRegistrar| {
+        let provider = StubWincProvider::default().with_balance("addr", live);
+        let config = config(1_000, 10_000);
+        let summary = run_reconcile(
+            &db.pool,
+            &remote(&provider, &payments),
+            "turbo",
+            tick,
+            &config,
+        )
+        .await
+        .expect("pass");
+        let credit = load_credit(&db.pool, source).await.expect("credit");
+        let believed = credit.expect("a stamped source").winc_balance;
+        (believed, summary.drift_emitted)
+    };
+
+    pass("one", 100_000, StubRegistrar::default()).await;
+    seed_registered_topup(&db.pool, operator, source, "transfer", 500_000).await;
+    sqlx::query("UPDATE cw_core.storage_topup SET status = 'submitted', registered_winc = NULL")
+        .execute(&db.pool)
+        .await
+        .expect("a transfer nobody has priced");
+    let unseen = StubRegistrar::default().with_unseen("transfer");
+    assert_eq!(
+        pass("two", 600_000, unseen).await,
+        (Decimal::from(100_000), 0)
+    );
+    let credited = StubRegistrar::default().with_credited("transfer", 500_000);
+    assert_eq!(
+        pass("three", 600_000, credited).await,
+        (Decimal::from(600_000), 0)
+    );
+}
+
+/// A top-up that was given up on is part of the balance like anything unexplained, also when
+/// the provider then accepts it after all: its credit is never added under its own name.
+#[tokio::test]
+async fn a_top_up_that_was_given_up_on_is_not_waited_for() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let operator = seed_operator(&db.pool, "op").await;
+    let source = seed_funding_source(&db.pool, operator, "turbo", "addr").await;
+    seed_registered_topup(&db.pool, operator, source, "transfer", 500_000).await;
+    sqlx::query("UPDATE cw_core.storage_topup SET given_up_at = now()")
+        .execute(&db.pool)
+        .await
+        .expect("give up on it");
+    let pending = StubRegistrar::default().with_pending("transfer", 500_000);
+    let credited = StubRegistrar::default().with_credited("transfer", 500_000);
+    for (tick, live, payments) in [
+        ("one", 100_000, &pending),
+        ("two", 600_000, &pending),
+        ("three", 600_000, &credited),
+        ("four", 590_000, &credited),
+    ] {
+        let provider = StubWincProvider::default().with_balance("addr", live);
+        let config = config(1_000, 10_000);
+        run_reconcile(
+            &db.pool,
+            &remote(&provider, payments),
+            "turbo",
+            tick,
+            &config,
+        )
+        .await
+        .expect("pass");
+        let credit = load_credit(&db.pool, source).await.expect("credit");
+        let believed = credit.expect("a stamped source").winc_balance;
+        assert_eq!(believed, Decimal::from(live), "{tick}");
+    }
+}
+
+/// A balance provider that takes long: a top-up is credited while it is being asked, and its
+/// answer is from before that.
+struct SlowProvider {
+    pool: sqlx::PgPool,
+    source: Uuid,
+    live: Decimal,
+}
+
+impl WincBalanceProvider for SlowProvider {
+    fn get_winc_balance<'a>(
+        &'a self,
+        _address: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<WincBalance, StorageError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            sqlx::query(
+                "UPDATE cw_core.storage_topup SET status = 'credited', credited_at = now()",
+            )
+            .execute(&self.pool)
+            .await
+            .expect("credit the top-up");
+            let entry = CreditEntry {
+                funding_source_id: self.source,
+                kind: CreditKind::Topup,
+                winc_delta: Decimal::from(500_000),
+                r#ref: Some("transfer".into()),
+            };
+            insert_credit_entry(&self.pool, &entry)
+                .await
+                .expect("journal the credit");
+            Ok(WincBalance {
+                winc: self.live,
+                price: StoragePrice::per_gib(Decimal::from(1_000)).expect("a price"),
+            })
+        })
+    }
+}
+
+/// A top-up that another process credits while the balance is being read is not taken back,
+/// though the answer does not have it yet. What is missing beyond it is.
+#[tokio::test]
+async fn a_top_up_credited_during_the_pass_is_not_taken_back() {
+    for (live, believed) in [(100_000, 600_000), (90_000, 590_000)] {
+        let db = TestDb::fresh().await.expect("fresh db");
+        let operator = seed_operator(&db.pool, "op").await;
+        let source = seed_funding_source(&db.pool, operator, "turbo", "addr").await;
+        let start = CreditEntry {
+            funding_source_id: source,
+            kind: CreditKind::Reconcile,
+            winc_delta: Decimal::from(100_000),
+            r#ref: Some("start".into()),
+        };
+        insert_credit_entry(&db.pool, &start).await.expect("start");
+        seed_registered_topup(&db.pool, operator, source, "transfer", 500_000).await;
+        let provider = SlowProvider {
+            pool: db.pool.clone(),
+            source,
+            live: Decimal::from(live),
+        };
+        let payments = StubRegistrar::default().with_pending("transfer", 500_000);
+        let remote = CreditRemote {
+            balances: &provider,
+            payments: &payments,
+            node: &ArweaveNodeClient::new("http://node.invalid").expect("node client"),
+        };
+
+        run_reconcile(&db.pool, &remote, "turbo", "tick", &config(1_000, 10_000))
+            .await
+            .expect("pass");
+
+        let credit = load_credit(&db.pool, source).await.expect("credit");
+        let balance = credit.expect("a stamped source").winc_balance;
+        assert_eq!(balance, Decimal::from(believed), "live {live}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Low credit: a live balance below the floor alerts the operator.
 // ---------------------------------------------------------------------------
 
 /// A live balance at or below the safety floor emits `storage.credit.low`, off the
 /// LIVE balance, so an operator is warned the moment a provider read shows they must
-/// top up.
+/// top up. They are told once, reminded every day, and told again the next time.
 #[tokio::test]
 async fn a_live_balance_below_the_floor_emits_credit_low() {
     let db = TestDb::fresh().await.expect("fresh db");
     let operator = seed_operator(&db.pool, "op").await;
     let source = seed_funding_source(&db.pool, operator, "turbo", "addr-low").await;
+    let alerts = async |tick: &str, live: i64| {
+        let provider = StubWincProvider::default().with_balance("addr-low", live);
+        let payments = StubRegistrar::default();
+        let config = config(1_000, 10_000);
+        run_reconcile(
+            &db.pool,
+            &remote(&provider, &payments),
+            "turbo",
+            tick,
+            &config,
+        )
+        .await
+        .expect("reconcile pass")
+        .low_emitted
+    };
 
-    let provider = StubWincProvider::default().with_balance("addr-low", 500, Some(0));
-    let summary = run_reconcile(
-        &db.pool,
-        &provider,
-        &StubRegistrar::default(),
-        "turbo",
-        "tick-low",
-        &config(1_000, 10_000),
-    )
-    .await
-    .expect("reconcile pass");
-
-    assert_eq!(
-        summary.low_emitted, 1,
-        "the live balance is below the floor"
-    );
-
-    let events = credit_events(&db.pool, source).await;
-    assert!(
-        events.contains(&CREDIT_LOW_EVENT.to_string()),
-        "a storage.credit.low event fires, got {events:?}"
-    );
+    assert_eq!(alerts("low", 1_000).await, 1);
+    assert_eq!(credit_events(&db.pool, source).await, [CREDIT_LOW_EVENT]);
+    assert_eq!(alerts("still low", 900).await, 0);
+    let twelve_hours_pass = async || {
+        sqlx::query(
+            "UPDATE cw_core.storage_credit SET low_alerted_at = low_alerted_at - interval '12 h'",
+        )
+        .execute(&db.pool)
+        .await
+        .expect("time passes")
+    };
+    twelve_hours_pass().await;
+    assert_eq!(alerts("half a day later", 900).await, 0);
+    twelve_hours_pass().await;
+    assert_eq!(alerts("a day later", 900).await, 1);
+    assert_eq!(alerts("topped up", 1_001).await, 0);
+    assert_eq!(alerts("low again", 1_000).await, 1);
 }
 
 // ---------------------------------------------------------------------------
 // Cached-credit affordability: no provider call on the request path.
 // ---------------------------------------------------------------------------
 
-/// The cached-credit `affords` read refuses an unfunded source, a source at/below
-/// the floor, and a chargeable size over the provider's fundable ceiling, and
-/// admits an affordable one, reading only the materialized row.
+/// What an upload costs, and whether the credit covers it, is read from the materialized row
+/// alone.
 #[tokio::test]
-async fn affords_reads_the_cached_credit_only() {
+async fn the_cost_of_an_upload_is_read_from_the_cached_credit() {
     let db = TestDb::fresh().await.expect("fresh db");
     let operator = seed_operator(&db.pool, "op").await;
     let source = seed_funding_source(&db.pool, operator, "turbo", "addr-aff").await;
-
-    let floor = Decimal::from(1_000);
-
-    // No materialized row yet: unknown is unfunded.
-    assert_eq!(
-        affords(&db.pool, source, 100, floor)
+    let cost = async |bytes: u64, floor: i64| {
+        credit_covers(&db.pool, source, &[bytes], Decimal::from(floor))
             .await
-            .expect("affords unfunded"),
-        AffordVerdict::Unfunded
-    );
+            .expect("read the credit")
+    };
 
-    // Stamp a funded balance (above the floor) with a fundable-byte ceiling.
-    let provider = StubWincProvider::default().with_balance("addr-aff", 50_000, Some(1_000));
+    assert_eq!(cost(1, 0).await, CreditCover::Unknown);
+
+    let provider = StubWincProvider::default().with_balance("addr-aff", 50_000);
+    let config = config(1_000, 100_000);
     run_reconcile(
         &db.pool,
-        &provider,
-        &StubRegistrar::default(),
+        &remote(&provider, &StubRegistrar::default()),
         "turbo",
         "tick-aff",
-        &config(1_000, 100_000),
+        &config,
     )
     .await
-    .expect("reconcile to stamp the balance");
+    .expect("reconcile to stamp the balance and the price");
 
-    // Within the ceiling and above the floor: affordable.
-    assert_eq!(
-        affords(&db.pool, source, 500, floor)
-            .await
-            .expect("affords ok"),
-        AffordVerdict::Affordable
-    );
-    // Over the fundable-byte ceiling: refused.
-    assert_eq!(
-        affords(&db.pool, source, 1_001, floor)
-            .await
-            .expect("affords over-ceiling"),
-        AffordVerdict::InsufficientForBytes
-    );
-    // Raise the floor above the balance: refused.
-    assert_eq!(
-        affords(&db.pool, source, 1, Decimal::from(60_000))
-            .await
-            .expect("affords below floor"),
-        AffordVerdict::BelowSafetyFloor
-    );
+    let enough = CreditCover::Enough {
+        cost: Decimal::from(49_000),
+    };
+    assert_eq!(cost(49_000, 1_000).await, enough);
+    assert_eq!(cost(49_001, 1_000).await, CreditCover::TooLittle);
 }
 
 // ---------------------------------------------------------------------------
@@ -879,34 +1247,45 @@ async fn a_reconcile_retry_whose_live_balance_moved_is_a_benign_no_op() {
 }
 
 // ---------------------------------------------------------------------------
-// active_funding_sources scoping.
+// Which sources a pass covers.
 // ---------------------------------------------------------------------------
 
-/// The reconcile loop refreshes only ACTIVE sources for the backend: a draining or
-/// retired source, and a source on another backend, are excluded.
+/// A drained source still has uploads and top-ups to settle, so it is compared as well, but
+/// nobody is asked to buy credit for it.
 #[tokio::test]
-async fn active_funding_sources_scopes_to_active_rows_for_the_backend() {
+async fn a_draining_source_is_reconciled_without_a_low_credit_alert() {
     let db = TestDb::fresh().await.expect("fresh db");
     let operator = seed_operator(&db.pool, "op").await;
-    let active = seed_funding_source(&db.pool, operator, "turbo", "addr-active").await;
-    let draining = seed_funding_source(&db.pool, operator, "turbo", "addr-draining").await;
-    let other_backend = seed_funding_source(&db.pool, operator, "arlocal", "addr-other").await;
+    let source = async |status: &str| {
+        let id = seed_funding_source(&db.pool, operator, "turbo", status).await;
+        sqlx::query("UPDATE cw_core.storage_funding_source SET status = $2 WHERE id = $1")
+            .bind(id)
+            .bind(status)
+            .execute(&db.pool)
+            .await
+            .expect("set the status");
+        id
+    };
+    let active = source("active").await;
+    let draining = source("draining").await;
+    source("retired").await;
+    seed_funding_source(&db.pool, operator, "arlocal", "elsewhere").await;
 
-    sqlx::query("UPDATE cw_core.storage_funding_source SET status = 'draining' WHERE id = $1")
-        .bind(draining)
-        .execute(&db.pool)
+    let covered = reconciled_sources(&db.pool, "turbo")
         .await
-        .expect("drain a source");
+        .expect("sources");
+    let covered: Vec<_> = covered.iter().map(|s| (s.id, s.active)).collect();
+    assert_eq!(covered, [(active, true), (draining, false)]);
 
-    let sources = active_funding_sources(&db.pool, "turbo")
+    let provider = StubWincProvider::default()
+        .with_balance("active", 500)
+        .with_balance("draining", 500);
+    let registrar = StubRegistrar::default();
+    let remote = remote(&provider, &registrar);
+    let summary = run_reconcile(&db.pool, &remote, "turbo", "tick", &config(1_000, 0))
         .await
-        .expect("list active turbo sources");
-    let ids: Vec<Uuid> = sources.iter().map(|s| s.id).collect();
-
-    assert!(ids.contains(&active), "the active turbo source is listed");
-    assert!(!ids.contains(&draining), "a draining source is excluded");
-    assert!(
-        !ids.contains(&other_backend),
-        "a source on another backend is excluded"
-    );
+        .expect("reconcile pass");
+    assert_eq!(summary.corrected, 2);
+    assert_eq!(credit_events(&db.pool, active).await, [CREDIT_LOW_EVENT]);
+    assert!(credit_events(&db.pool, draining).await.is_empty());
 }

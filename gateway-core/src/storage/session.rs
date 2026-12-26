@@ -32,11 +32,15 @@
 //! existing attempt machinery owns logical-upload idempotency and billing. The
 //! first and only billing event is the attempt reserve at completion.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use super::lease;
+use super::staging::{self, discard_file, DiskMeter, StagingArea};
 use crate::{Error, Result};
 
 /// The on-disk suffix marking a session's assembling file. The file name IS the
@@ -50,7 +54,7 @@ const ASSEMBLING_SUFFIX: &str = "assembling";
 pub enum SessionState {
     /// Accepting chunks.
     Open,
-    /// `complete` is verifying the assembled file (a transient state).
+    /// The session is being completed, by the holder of its [`Completion`].
     Assembling,
     /// The assembled file entered the attempt pipeline; terminal.
     Completed,
@@ -319,7 +323,7 @@ pub fn bitmap_get(bitmap: &[u8], index: u32) -> bool {
 }
 
 /// The durable assembling path for a session id, under `assembling_dir`. The path
-/// is reproducible from the id alone, so the janitor derives it without a lookup.
+/// is reproducible from the id alone, and names the session the janitor asks about.
 #[must_use]
 pub fn assembling_path(assembling_dir: &Path, session_id: Uuid) -> PathBuf {
     assembling_dir.join(format!("{}.{ASSEMBLING_SUFFIX}", session_id.simple()))
@@ -342,10 +346,13 @@ pub struct CreateSessionSpec<'a> {
     /// ATOMICALLY in the same transaction that inserts this row so two concurrent
     /// creates cannot both pass a count check and overshoot the cap.
     pub max_open_sessions: u32,
+    /// The per-account cap on the bytes those sessions declare together, enforced in the
+    /// same transaction.
+    pub max_open_bytes: u64,
 }
 
 /// The outcome of an atomic session create: either the row landed, or the account
-/// already held the cap of open/assembling sessions (the backpressure refusal).
+/// already held as many open/assembling sessions, or as many bytes in them, as it may.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreateSessionOutcome {
     /// The session row was inserted.
@@ -356,12 +363,18 @@ pub enum CreateSessionOutcome {
         /// The open/assembling-session count observed under the serialising lock.
         open: u32,
     },
+    /// The account's open/assembling sessions already declare `open_bytes`, which leaves
+    /// no room for this one; no row was inserted.
+    BytesExceeded {
+        /// The declared bytes observed under the serialising lock.
+        open_bytes: u64,
+    },
 }
 
 /// Insert a fresh `open` session with an empty received bitmap, enforcing the
-/// per-account open-session cap atomically.
+/// per-account caps on open sessions and on their bytes atomically.
 ///
-/// The count and the insert are one transaction serialised on a per-account
+/// The check and the insert are one transaction serialised on a per-account
 /// transaction-scoped advisory lock, so two concurrent creates for the same account
 /// cannot both observe `open < cap` and both insert (the read-then-insert TOCTOU a
 /// separate count check would leave open). The lock is keyed on the account id, so
@@ -409,8 +422,9 @@ pub async fn create_session(
         .execute(&mut *txn)
         .await?;
 
-    let open: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM cw_core.storage_upload_session \
+    let (open, open_bytes): (i64, i64) = sqlx::query_as(
+        "SELECT count(*), COALESCE(sum(total_bytes), 0)::bigint \
+         FROM cw_core.storage_upload_session \
          WHERE account_id = $1 AND state IN ('open', 'assembling')",
     )
     .bind(spec.account_id)
@@ -422,6 +436,11 @@ pub async fn create_session(
         return Ok(CreateSessionOutcome::CapExceeded {
             open: u32::try_from(open).unwrap_or(u32::MAX),
         });
+    }
+    let open_bytes = u64::try_from(open_bytes).unwrap_or(0);
+    if open_bytes.saturating_add(spec.total_bytes) > spec.max_open_bytes {
+        txn.rollback().await?;
+        return Ok(CreateSessionOutcome::BytesExceeded { open_bytes });
     }
 
     sqlx::query(
@@ -503,6 +522,8 @@ pub enum ChunkIngestError {
     DigestMismatch,
     /// The source body stream yielded an error (a truncated or malformed body).
     Stream(String),
+    /// The staging disk is short of space.
+    Disk(crate::storage::StagingError),
     /// An I/O error writing or fsyncing the assembling file.
     Io(String),
 }
@@ -512,7 +533,7 @@ pub enum ChunkIngestError {
 /// caller is allowed to flip the received bit.
 ///
 /// This is the durable-write half of the crash-safe ordering. Peak memory is one
-/// read buffer (the `stage_stream` discipline): each yielded sub-chunk is written
+/// read buffer (as in [`StagingArea::stage`]): each yielded sub-chunk is written
 /// at its running positional offset and folded into the rolling hash before the next
 /// is read, so a 64 MiB chunk never lands in memory whole. The write is positional
 /// (`seek` then write at `offset + run`), so two PUTs for different indices touch
@@ -524,6 +545,7 @@ pub enum ChunkIngestError {
 /// already be on disk, but the bit is NOT flipped, so the index stays in the resume
 /// `missing` set and a corrected re-PUT overwrites them at the same offset.
 pub async fn ingest_chunk<S, B, E>(
+    staging: &StagingArea,
     assembling_path: &Path,
     offset: u64,
     expected_len: u64,
@@ -549,6 +571,7 @@ where
 
     let mut hasher = Sha256::new();
     let mut written: u64 = 0;
+    let mut disk = DiskMeter::new(staging);
     while let Some(chunk) = source.next().await {
         let chunk = chunk.map_err(|e| ChunkIngestError::Stream(e.to_string()))?;
         let bytes = chunk.as_ref();
@@ -562,6 +585,8 @@ where
                 actual: written,
             });
         }
+        disk.grow(bytes.len() as u64)
+            .map_err(ChunkIngestError::Disk)?;
         file.write_all(bytes)
             .await
             .map_err(|e| ChunkIngestError::Io(format!("writing the chunk: {e}")))?;
@@ -625,40 +650,9 @@ pub async fn create_assembling_file(
     // assembling file's existence is the floor that contract stands on, so its
     // directory entry must be durable before the first chunk bit can ever be flipped.
     if let Some(dir) = path.parent() {
-        fsync_dir(dir).await?;
+        crate::storage::staging::sync_dir(dir).await?;
     }
     Ok(())
-}
-
-/// fsync a directory so a newly created (or renamed) entry within it survives a
-/// power loss, not just the file's own contents.
-///
-/// `File::sync_all` persists a file's data and metadata, but the directory entry
-/// that names the file is a property of the PARENT directory's own on-disk
-/// structure; only fsyncing the directory guarantees the entry is durable. Opening a
-/// directory read-only and fsyncing its handle is the portable way to do this on
-/// Unix. A platform that rejects fsync on a directory handle (some non-Linux
-/// filesystems) is treated as success, since the file contents were already synced.
-async fn fsync_dir(dir: &Path) -> std::result::Result<(), crate::storage::StagingError> {
-    use crate::storage::StagingError;
-
-    match tokio::fs::File::open(dir).await {
-        Ok(handle) => match handle.sync_all().await {
-            Ok(()) => Ok(()),
-            // Some filesystems reject fsync on a directory handle (EINVAL, which Rust
-            // maps to InvalidInput); the file contents are already durable, so this is
-            // not a hard failure of the write.
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
-            Err(e) => Err(StagingError::Io(format!(
-                "fsyncing the assembling directory {}: {e}",
-                dir.display()
-            ))),
-        },
-        Err(e) => Err(StagingError::Io(format!(
-            "opening the assembling directory {} for fsync: {e}",
-            dir.display()
-        ))),
-    }
 }
 
 /// Flip the received bit for `index` under a CAS and record the chunk digest, in one
@@ -783,138 +777,205 @@ pub async fn recorded_chunk_digest(
     }
 }
 
-/// Transition an `open` session to `assembling` under a CAS, returning whether this
-/// caller won. Only the winner proceeds to verify + store; a racing re-`complete`
-/// loses and reads back the recorded outcome.
+/// The right to complete one session, held as a lease.
 ///
-/// Winning the CAS also pushes `expires_at` forward by a fresh `ttl_secs` window, so
-/// an in-flight `complete` (which may run a slow whole-file hash and a slow backend
-/// POST) is never CAS-expired by the session janitor mid-store and its assembling
-/// file is never reclaimed out from under the running store. The bound store deadline
-/// (`upload_timeout`) is far below the TTL, so the store always settles inside the
-/// refreshed window; a process that genuinely crashes mid-`complete` still reaches
-/// the refreshed TTL eventually and is reclaimed then. This is the structural
-/// guarantee that the working `assembling` state is not mistaken for an abandoned
-/// one; the create TTL alone would race a slow store that straddles it.
-pub async fn begin_assembling(
-    pool: &sqlx::PgPool,
-    session_id: Uuid,
-    ttl_secs: u64,
-) -> Result<bool> {
-    let won: Option<(Uuid,)> = sqlx::query_as(
-        "UPDATE cw_core.storage_upload_session \
-            SET state = 'assembling', expires_at = now() + make_interval(secs => $2) \
-          WHERE id = $1 AND state = 'open' RETURNING id",
-    )
-    .bind(session_id)
-    .bind(ttl_secs as f64)
-    .fetch_optional(pool)
-    .await?;
-    Ok(won.is_some())
+/// While someone holds it the session is `assembling`. Every statement is fenced on the token,
+/// so a holder that lost the lease can no longer decide how the session ends.
+pub struct Completion {
+    pool: sqlx::PgPool,
+    claim: CompletionClaim,
+    ttl: Duration,
 }
 
-/// Transition an `assembling` session back to `open` under a CAS, returning whether
-/// this caller reverted it.
-///
-/// `complete` wins the `open -> assembling` CAS before it verifies and stores the
-/// assembled file. A NON-TERMINAL store failure (a transient backend outage, an
-/// unfunded account, a slow dependency) must not strand the session in `assembling`
-/// forever: there is no path out of `assembling` except a winning store or the TTL
-/// janitor, so a stranded session would force a full chunk re-upload after the TTL.
-/// Reverting to `open` makes `/complete` genuinely retryable WITHOUT re-uploading a
-/// byte, because the assembling file and the received bitmap are untouched by a
-/// pre-store failure. The CAS is bound to `assembling` so it only ever undoes THIS
-/// caller's transition, never a concurrent winner's. A terminal failure
-/// (sha256-mismatch) uses [`mark_failed`] instead and stays terminal.
-pub async fn revert_to_open(pool: &sqlx::PgPool, session_id: Uuid) -> Result<bool> {
-    let reverted: Option<(Uuid,)> = sqlx::query_as(
-        "UPDATE cw_core.storage_upload_session SET state = 'open' \
-         WHERE id = $1 AND state = 'assembling' RETURNING id",
-    )
-    .bind(session_id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(reverted.is_some())
+/// What names the holder of a [`Completion`] to the reservation it makes.
+#[derive(Debug, Clone, Copy)]
+pub struct CompletionClaim {
+    /// The session being completed.
+    pub session_id: Uuid,
+    /// The token its holder is fenced on.
+    pub token: Uuid,
 }
 
-/// Mark a session `failed` with a reason and clear its assembling path (the caller
-/// deletes the file). Used when the assembled hash does not match the declaration.
-pub async fn mark_failed(pool: &sqlx::PgPool, session_id: Uuid, reason: &str) -> Result<()> {
-    sqlx::query(
-        "UPDATE cw_core.storage_upload_session \
-            SET state = 'failed', failure_reason = $2, assembling_path = NULL, settled_at = now() \
-          WHERE id = $1",
-    )
-    .bind(session_id)
-    .bind(reason)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-/// Stamp a session `completed` with its terminal outcome (the bridge attempt id, the
-/// resolved uri, the disposition, and the realized charge) and clear its assembling
-/// path: from reservation on, the attempt lifecycle owns the durable file. A
-/// re-`complete` reads these back instead of re-reserving.
-pub async fn mark_completed(
-    pool: &sqlx::PgPool,
-    session_id: Uuid,
-    attempt_id: Option<Uuid>,
-    uri: Option<&str>,
-    disposition: SessionDisposition,
-    charged_usd_micros: Option<i64>,
-) -> Result<()> {
-    sqlx::query(
-        "UPDATE cw_core.storage_upload_session \
-            SET state = 'completed', attempt_id = $2, uri = $3, settled_disposition = $4, \
-                charged_usd_micros = $5, assembling_path = NULL, settled_at = now() \
-          WHERE id = $1",
-    )
-    .bind(session_id)
-    .bind(attempt_id)
-    .bind(uri)
-    .bind(disposition.as_str())
-    .bind(charged_usd_micros)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-/// Delete a session (the explicit abandon path). The chunk rows CASCADE; the caller
-/// deletes the assembling file.
-pub async fn delete_session(pool: &sqlx::PgPool, session_id: Uuid) -> Result<()> {
-    sqlx::query("DELETE FROM cw_core.storage_upload_session WHERE id = $1")
+impl Completion {
+    /// Take the lease on an `open` session, or on one whose holder is gone without having
+    /// reserved an attempt. `None` when someone else is completing it or it is settled.
+    ///
+    /// The session gets a fresh lifetime of `session_ttl_secs` too, so one that goes back to
+    /// `open` leaves the client time to come again.
+    pub async fn begin(
+        pool: &sqlx::PgPool,
+        session_id: Uuid,
+        ttl: Duration,
+        session_ttl_secs: u64,
+    ) -> Result<Option<Self>> {
+        let token = Uuid::now_v7();
+        let taken = sqlx::query(
+            "UPDATE cw_core.storage_upload_session \
+                SET state = 'assembling', completion_token = $2, \
+                    completion_lapses_at = now() + make_interval(secs => $3), \
+                    expires_at = now() + make_interval(secs => $4) \
+              WHERE id = $1 \
+                AND (state = 'open' \
+                     OR (state = 'assembling' AND attempt_id IS NULL \
+                         AND coalesce(completion_lapses_at, '-infinity') < now()))",
+        )
         .bind(session_id)
+        .bind(token)
+        .bind(ttl.as_secs_f64())
+        .bind(session_ttl_secs as f64)
         .execute(pool)
-        .await?;
-    Ok(())
+        .await?
+        .rows_affected();
+        Ok((taken == 1).then(|| Self {
+            pool: pool.clone(),
+            claim: CompletionClaim { session_id, token },
+            ttl,
+        }))
+    }
+
+    /// What the reservation of the attempt is made under.
+    #[must_use]
+    pub fn claim(&self) -> CompletionClaim {
+        self.claim
+    }
+
+    /// Run `work` for as long as the lease is held. `None` means it no longer is.
+    pub async fn hold<T>(&self, work: impl Future<Output = T>) -> Result<Option<T>> {
+        lease::hold(self.ttl, || self.renew(), work).await
+    }
+
+    async fn renew(&self) -> Result<bool> {
+        let renewed = sqlx::query(
+            "UPDATE cw_core.storage_upload_session \
+                SET completion_lapses_at = now() + make_interval(secs => $3) \
+              WHERE id = $1 AND completion_token = $2 AND state = 'assembling'",
+        )
+        .bind(self.claim.session_id)
+        .bind(self.claim.token)
+        .bind(self.ttl.as_secs_f64())
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(renewed == 1)
+    }
+
+    /// End the holding and record how. `false` when the lease was lost before that, and the
+    /// session is not this holder's to end.
+    pub async fn end(self, end: CompletionEnd<'_>) -> Result<bool> {
+        let (mut attempt_id, mut uri, mut charged, mut disposition, mut failure) =
+            (None, None, None, None, None);
+        let state = match end {
+            CompletionEnd::Reopened => SessionState::Open,
+            CompletionEnd::Failed(reason) => {
+                failure = Some(reason);
+                SessionState::Failed
+            }
+            CompletionEnd::ContentLost => SessionState::Expired,
+            CompletionEnd::Stored(receipt) => {
+                attempt_id = receipt.attempt_id;
+                uri = Some(receipt.uri);
+                charged = Some(receipt.charged_usd_micros.unwrap_or(0));
+                disposition = Some(match receipt.charged_usd_micros {
+                    Some(_) => SessionDisposition::Committed,
+                    None => SessionDisposition::Deduplicated,
+                });
+                SessionState::Completed
+            }
+            CompletionEnd::UnderWay(attempt) => {
+                attempt_id = Some(attempt);
+                disposition = Some(SessionDisposition::Accepted);
+                SessionState::Completed
+            }
+        };
+        let ended = sqlx::query(
+            "UPDATE cw_core.storage_upload_session \
+                SET state = $3, attempt_id = $4, uri = $5, charged_usd_micros = $6, \
+                    settled_disposition = $7, failure_reason = $8, \
+                    assembling_path = CASE WHEN $9 THEN assembling_path END, \
+                    settled_at = CASE WHEN $9 THEN NULL ELSE now() END, \
+                    completion_token = NULL, completion_lapses_at = NULL \
+              WHERE id = $1 AND completion_token = $2 AND state = 'assembling'",
+        )
+        .bind(self.claim.session_id)
+        .bind(self.claim.token)
+        .bind(state.as_str())
+        .bind(attempt_id)
+        .bind(uri)
+        .bind(charged)
+        .bind(disposition.map(SessionDisposition::as_str))
+        .bind(failure)
+        .bind(state.is_live())
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(ended == 1)
+    }
 }
 
-/// Compute the whole-file SHA-256 of the assembled file in one bounded streaming
-/// pass (the integrity gate). SHA-256 is not composable across out-of-order chunks,
-/// so the authoritative whole-file digest is a single ordered pass over the
-/// assembled bytes; the per-chunk digests were the cheap early rejection.
-pub async fn assembled_sha256(path: &Path) -> Result<[u8; 32]> {
-    use tokio::io::AsyncReadExt;
+/// How the completion of a session ends.
+#[derive(Debug)]
+pub enum CompletionEnd<'a> {
+    /// Nothing was stored, for a reason that can change. The session is `open` again with
+    /// every chunk in place.
+    Reopened,
+    /// The assembled file is not the one that was declared.
+    Failed(&'a str),
+    /// The assembled file is gone, so the client has to start anew.
+    ContentLost,
+    /// The content is stored.
+    Stored(StoredContent),
+    /// The content belongs to this attempt, which is finished without the session.
+    UnderWay(Uuid),
+}
 
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .map_err(|e| Error::Config(format!("opening the assembled file for hashing: {e}")))?;
-    let mut hasher = Sha256::new();
-    // The same bounded read size the streamed POST body uses, so a multi-GB file is
-    // hashed with a fixed working set.
-    let mut buf = vec![0u8; crate::storage::body::STREAM_CHUNK_BYTES];
-    loop {
-        let n = file
-            .read(&mut buf)
-            .await
-            .map_err(|e| Error::Config(format!("reading the assembled file: {e}")))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
+/// The stored content a session ended with.
+#[derive(Debug)]
+pub struct StoredContent {
+    /// The attempt that stored it.
+    pub attempt_id: Option<Uuid>,
+    /// Where it is.
+    pub uri: String,
+    /// What storing it was charged, or `None` when it was stored before.
+    pub charged_usd_micros: Option<i64>,
+}
+
+/// Delete a session of an account, its chunk rows and its file. `false` when there is no
+/// such session, or when its upload is an attempt's to finish already: from the reservation
+/// on the account can be charged, so the session is there to tell what for.
+pub async fn abandon_session(
+    pool: &sqlx::PgPool,
+    session_id: Uuid,
+    account_id: Uuid,
+) -> Result<bool> {
+    let deleted: Option<Option<String>> = sqlx::query_scalar(
+        "DELETE FROM cw_core.storage_upload_session \
+          WHERE id = $1 AND account_id = $2 AND attempt_id IS NULL \
+          RETURNING assembling_path",
+    )
+    .bind(session_id)
+    .bind(account_id)
+    .fetch_optional(pool)
+    .await?;
+    if let Some(Some(file)) = &deleted {
+        // What is left behind by a failure here is an orphan for the janitor.
+        let _ = discard_file(Path::new(file)).await;
     }
-    Ok(hasher.finalize().into())
+    Ok(deleted.is_some())
+}
+
+/// Holds while the file of session `$1` is needed: by the session, which is still to be
+/// completed, or by the attempt that sends it from where it is.
+const FILE_IS_NEEDED: &str = "\
+    SELECT EXISTS (SELECT 1 FROM cw_core.storage_upload_session \
+                   WHERE id = $1 AND state IN ('open', 'assembling')) \
+        OR EXISTS (SELECT 1 FROM cw_core.storage_upload_attempt \
+                   WHERE state = 'reserved' \
+                     AND strpos(staged_path, replace($1::text, '-', '')) > 0)";
+
+/// Delete the file of a session that has ended, unless an attempt still sends it.
+pub async fn discard_session_file(pool: &sqlx::PgPool, session_id: Uuid, file: &Path) {
+    // The janitor makes up for a failure here.
+    let _ = staging::reclaim_orphan(pool, file, session_id, FILE_IS_NEEDED).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -924,8 +985,11 @@ pub async fn assembled_sha256(path: &Path) -> Result<[u8; 32]> {
 /// What one session-janitor sweep reclaimed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SessionJanitorSummary {
-    /// Sessions CAS-marked `expired` this pass (past their TTL, still live).
+    /// Sessions marked `expired` this pass: past their TTL and still `open`.
     pub sessions_expired: u64,
+    /// Sessions whose completion was abandoned: given back to their clients, or closed when
+    /// their content already belongs to an attempt.
+    pub completions_abandoned: u64,
     /// Engine-owned `.assembling` files inspected this pass.
     pub files_seen: u64,
     /// Files deleted because no live session still pointed at them.
@@ -934,94 +998,68 @@ pub struct SessionJanitorSummary {
 
 /// Reconcile abandoned sessions and their assembling files.
 ///
-/// Mirrors the staging-orphan janitor exactly: (a) CAS-mark sessions past
-/// `expires_at` that are still `open`/`assembling` as `expired` (a racing winning
-/// `complete` already left the live set, so it loses nothing); (b) delete the
-/// `<id>.assembling` file for any non-live session, the same way the staging janitor
-/// deletes `.stage` files no live `reserved` attempt points at. The live set (still
-/// `open`/`assembling` after the expiry CAS) is read FIRST, then the directory is
-/// scanned and only files absent from the live set are deleted, so the window only
-/// ever spares a file (the next pass reclaims it), never deletes a live one. An
-/// already-gone file is success.
+/// A session whose completion lost its holder is dealt with first. When it had reserved an
+/// attempt, the upload is the attempt's to finish, and the session ends pointing at it once
+/// the content is stored. Without an attempt, or when that was given up on, the session goes
+/// back to `open` with every chunk in place and a fresh lifetime of `session_ttl_secs`, and
+/// the next `complete` starts again. Then the `open` sessions past `expires_at` are marked
+/// `expired`, and every `<id>.assembling` file
+/// whose session is not live is deleted. A session's row is written before its file is, so a
+/// file is never taken from a session still being created.
 ///
-/// CLEAN PARTITION: this janitor owns ONLY pre-reservation assembling files. Once a
-/// session reserves its attempt at `complete`, its `assembling_path` is cleared (the
-/// file is adopted under the attempt-named `.stage` path), so it is no longer in the
-/// session live set NOR an `.assembling` file, and the existing staging janitor +
-/// attempt reconcile own it. No file is owned by both, none by neither.
+/// This janitor looks after the `.assembling` files only, and leaves those a reserved
+/// attempt still sends. The `.stage` files are the staging janitor's.
 pub async fn sweep_abandoned_sessions(
     pool: &sqlx::PgPool,
     assembling_dir: &Path,
+    session_ttl_secs: u64,
 ) -> Result<SessionJanitorSummary> {
-    let mut summary = SessionJanitorSummary::default();
+    let completions_abandoned = sqlx::query(
+        "UPDATE cw_core.storage_upload_session s \
+            SET completion_token = NULL, completion_lapses_at = NULL, \
+                state = CASE WHEN upload.stored THEN 'completed' ELSE 'open' END, \
+                settled_disposition = CASE WHEN upload.stored THEN 'accepted' END, \
+                attempt_id = CASE WHEN upload.stored THEN s.attempt_id END, \
+                assembling_path = CASE WHEN NOT upload.stored THEN s.assembling_path END, \
+                expires_at = CASE WHEN upload.stored THEN s.expires_at \
+                                  ELSE now() + make_interval(secs => $1) END, \
+                settled_at = CASE WHEN upload.stored THEN now() END \
+           FROM (SELECT ended.id, ended.attempt_id, \
+                        coalesce(a.state = 'committed', false) AS stored \
+                   FROM cw_core.storage_upload_session ended \
+                   LEFT JOIN cw_core.storage_upload_attempt a ON a.id = ended.attempt_id \
+                  WHERE ended.state = 'assembling' AND a.state IS DISTINCT FROM 'reserved') upload \
+          WHERE s.id = upload.id AND s.state = 'assembling' \
+            AND s.attempt_id IS NOT DISTINCT FROM upload.attempt_id \
+            AND coalesce(s.completion_lapses_at, '-infinity') < now()",
+    )
+    .bind(session_ttl_secs as f64)
+    .execute(pool)
+    .await?
+    .rows_affected();
 
-    // Expire sessions past their TTL. A CAS bound to the live states, so a session
-    // that a winning complete just moved out of the live set is untouched. A session
-    // that has already bridged to an attempt (`attempt_id` set) is excluded: from the
-    // reserve on, the attempt lifecycle owns the durable file (renamed to its
-    // `.stage` path), so the session janitor must not expire it out from under the
-    // attempt. An in-flight `complete` is protected by the refreshed `expires_at`
-    // that `begin_assembling` stamped, so a slow store is never expired mid-flight.
-    let expired: u64 = sqlx::query(
+    let sessions_expired = sqlx::query(
         "UPDATE cw_core.storage_upload_session \
             SET state = 'expired', assembling_path = NULL, settled_at = now() \
-          WHERE expires_at < now() AND state IN ('open', 'assembling') \
-            AND attempt_id IS NULL",
+          WHERE expires_at < now() AND state = 'open'",
     )
     .execute(pool)
     .await?
     .rows_affected();
-    summary.sessions_expired = expired;
 
-    // The set of assembling files a live session still points at. Read AFTER the
-    // expiry CAS and BEFORE the directory scan, so the scan only ever encounters a
-    // file that was already live (kept) or abandoned (reclaimed); a file created
-    // after this read is simply not seen this pass.
-    let live: std::collections::HashSet<String> = sqlx::query_scalar::<_, String>(
-        "SELECT assembling_path FROM cw_core.storage_upload_session \
-         WHERE state IN ('open', 'assembling') AND assembling_path IS NOT NULL",
+    let (files_seen, files_reclaimed) = crate::storage::staging::reclaim_orphans(
+        pool,
+        assembling_dir,
+        ASSEMBLING_SUFFIX,
+        FILE_IS_NEEDED,
     )
-    .fetch_all(pool)
-    .await?
-    .into_iter()
-    .collect();
-
-    let mut entries = match tokio::fs::read_dir(assembling_dir).await {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(summary),
-        Err(e) => {
-            return Err(Error::Config(format!(
-                "reading the assembling dir {}: {e}",
-                assembling_dir.display()
-            )))
-        }
-    };
-
-    while let Some(entry) = entries
-        .next_entry()
-        .await
-        .map_err(|e| Error::Config(format!("scanning the assembling dir: {e}")))?
-    {
-        let path = entry.path();
-        // Only engine-owned `.assembling` files are candidates; the attempt
-        // lifecycle's `.stage` files (and any unrelated operator file in the shared
-        // durable dir) are left alone, which is what keeps the two janitors'
-        // ownership disjoint.
-        if path.extension().and_then(|e| e.to_str()) != Some(ASSEMBLING_SUFFIX) {
-            continue;
-        }
-        summary.files_seen += 1;
-        let path_str = path.to_string_lossy().into_owned();
-        if live.contains(&path_str) {
-            continue;
-        }
-        crate::storage::delete_durable(&path)
-            .await
-            .map_err(|e| Error::Config(e.to_string()))?;
-        summary.files_reclaimed += 1;
-    }
-
-    Ok(summary)
+    .await?;
+    Ok(SessionJanitorSummary {
+        sessions_expired,
+        completions_abandoned,
+        files_seen,
+        files_reclaimed,
+    })
 }
 
 /// The queue the session janitor runs on.
@@ -1034,16 +1072,19 @@ pub const SESSION_JANITOR_QUEUE: &str = "storage_session_janitor";
 pub struct SessionJanitor {
     pool: sqlx::PgPool,
     assembling_dir: PathBuf,
+    session_ttl_secs: u64,
 }
 
 impl SessionJanitor {
     /// Build a janitor over a pool and the assembling directory (the durable staging
-    /// directory the attempt promotion also uses).
+    /// directory the attempt promotion also uses). A session it gives back to its client has
+    /// `session_ttl_secs` to be completed.
     #[must_use]
-    pub fn new(pool: sqlx::PgPool, assembling_dir: PathBuf) -> Self {
+    pub fn new(pool: sqlx::PgPool, assembling_dir: PathBuf, session_ttl_secs: u64) -> Self {
         Self {
             pool,
             assembling_dir,
+            session_ttl_secs,
         }
     }
 
@@ -1055,7 +1096,7 @@ impl SessionJanitor {
 
     /// Run one expire-and-reclaim pass. Idempotent.
     pub async fn run_once(&self) -> Result<SessionJanitorSummary> {
-        sweep_abandoned_sessions(&self.pool, &self.assembling_dir).await
+        sweep_abandoned_sessions(&self.pool, &self.assembling_dir, self.session_ttl_secs).await
     }
 }
 
@@ -1077,6 +1118,7 @@ impl crate::runtime::JobHandler for SessionJanitor {
             Ok(summary) => {
                 tracing::info!(
                     sessions_expired = summary.sessions_expired,
+                    completions_abandoned = summary.completions_abandoned,
                     files_seen = summary.files_seen,
                     files_reclaimed = summary.files_reclaimed,
                     "abandoned-session janitor pass complete"

@@ -277,6 +277,83 @@ fn flipping_a_signature_bit_fails_verification() {
     }
 }
 
+/// A signer over the fixture key that uses a caller-chosen PSS salt length
+/// instead of the Arweave maximum, standing in for other conforming tooling.
+struct FixedSaltSigner {
+    key: rsa::PrivateKey,
+    owner: Vec<u8>,
+    salt_len: usize,
+}
+
+impl FixedSaltSigner {
+    fn from_fixture(salt_len: usize) -> Self {
+        let text = std::fs::read_to_string(fixtures_dir().join("arbundles-reference.json"))
+            .expect("read fixture");
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let field = |name: &str, bits: u32| {
+            let bytes = ans104::base64url::decode(v["jwk"][name].as_str().unwrap()).unwrap();
+            rsa::BoxedUint::from_be_slice(&bytes, bits).expect("fixture field fits")
+        };
+        let owner = ans104::base64url::decode(v["jwk"]["n"].as_str().unwrap()).unwrap();
+        let key = rsa::PrivateKey::from_components(
+            field("n", 4096),
+            field("e", 64),
+            field("d", 4096),
+            vec![field("p", 2048), field("q", 2048)],
+        )
+        .expect("fixture key imports");
+        Self {
+            key,
+            owner,
+            salt_len,
+        }
+    }
+}
+
+impl Ans104Signer for FixedSaltSigner {
+    fn signature_type(&self) -> u16 {
+        ans104::SIGNATURE_TYPE_ARWEAVE
+    }
+
+    fn owner(&self) -> Vec<u8> {
+        self.owner.clone()
+    }
+
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, Ans104Error> {
+        use sha2::{Digest, Sha256};
+        let scheme = rsa::pss::Pss::<Sha256>::new_with_salt(self.salt_len);
+        self.key
+            .sign(scheme, &Sha256::digest(message))
+            .map_err(|err| Ans104Error::Rsa(err.to_string()))
+    }
+}
+
+#[test]
+fn signatures_with_any_valid_salt_length_verify() {
+    // The salt length is recoverable from the encoded message, so a verifier
+    // must not insist on the maximum this crate's own signer uses: an empty
+    // salt, the digest-length salt RFC 8017 defaults to, and an arbitrary
+    // length in between all have to verify.
+    for salt_len in [0, 32, 200, ans104::ARWEAVE_PSS_SALT_LEN] {
+        let signed = DataItemBuilder::new(b"any salt length".to_vec())
+            .sign(&FixedSaltSigner::from_fixture(salt_len))
+            .expect("sign");
+        let view = verify(&signed.bytes)
+            .unwrap_or_else(|err| panic!("salt length {salt_len} must verify, got {err:?}"));
+        assert_eq!(view.id, signed.id);
+
+        // The salt-length freedom must not loosen the check itself: the same
+        // signature over different data is still refused.
+        let mut tampered = signed.bytes.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert!(
+            matches!(verify(&tampered), Err(Ans104Error::BadSignature)),
+            "a tampered item signed with salt length {salt_len} must not verify"
+        );
+    }
+}
+
 #[test]
 fn signer_owner_is_the_raw_modulus_bytes() {
     // The owner field must be the raw 512-byte big-endian modulus, the value a
@@ -288,6 +365,20 @@ fn signer_owner_is_the_raw_modulus_bytes() {
     let (signed, _) = sign_and_parse(b"owner".to_vec(), None, None, &[]);
     assert_eq!(signed.item.owner, owner);
     verify(&signed.bytes).expect("verify against embedded owner");
+}
+
+#[test]
+fn a_jwk_whose_primes_do_not_multiply_to_its_modulus_is_rejected() {
+    let text = std::fs::read_to_string(fixtures_dir().join("arbundles-reference.json"))
+        .expect("read fixture");
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let mut jwk = v["jwk"].clone();
+    ArweaveJwkSigner::from_jwk_json(&jwk.to_string()).expect("the fixture key imports");
+    jwk["q"] = jwk["p"].clone();
+    assert!(matches!(
+        ArweaveJwkSigner::from_jwk_json(&jwk.to_string()),
+        Err(Ans104Error::Rsa(_))
+    ));
 }
 
 #[test]

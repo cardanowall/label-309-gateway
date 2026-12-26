@@ -15,6 +15,9 @@
 //! caller does not own returns `404` indistinguishably from a non-existent one, the
 //! same non-oracle rule the attempt poll uses.
 
+use std::path::PathBuf;
+use std::time::Duration;
+
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -22,20 +25,25 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::api::middleware::{idempotency, scope};
+use crate::api::middleware::scope;
 use crate::api::problem::Problem;
 use crate::api::routes::guard;
-use crate::api::routes::uploads::{store_one, StoreOutcome, UploadContext};
-use crate::api::state::{AppState, StorageState};
+use crate::api::routes::uploads::{
+    checked_content_type, refuse_uncovered_charge, staging_problem, store_one, StoreOutcome,
+    UploadContext, RECEIPT_MISSING,
+};
+use crate::api::state::{AppState, StorageState, UploadSigning};
 use crate::ledger::account::operator_for_account;
+use crate::ledger::charge::chargeable_bytes;
 use crate::storage::{
-    assembling_path, begin_assembling, chunk_count_for, create_assembling_file, create_session,
-    delete_durable, delete_session, ingest_chunk, load_session_for_account, lookup_receipt,
-    mark_completed, mark_failed, record_chunk, recorded_chunk_digest, revert_to_open,
-    ChunkIngestError, CreateSessionOutcome, CreateSessionSpec, RecordOutcome, SessionDisposition,
-    SessionState, StagedFile, UploadSession,
+    abandon_session, assembling_path, chunk_count_for, create_assembling_file, create_session,
+    discard_session_file, ingest_chunk, load_attempt, load_live_attempt, load_session_for_account,
+    lookup_receipt, record_chunk, recorded_chunk_digest, AttemptState, ChunkIngestError,
+    Completion, CompletionClaim, CompletionEnd, CreateSessionOutcome, CreateSessionSpec,
+    RecordOutcome, SessionDisposition, SessionState, StagedFile, StoredContent, UploadSession,
 };
 
 /// The JSON body of a session-create request.
@@ -81,6 +89,14 @@ pub async fn create(State(state): State<AppState>, headers: HeaderMap, body: Bod
             "content storage is not configured",
         );
     };
+    let Some(staging) = storage.signing().map(UploadSigning::staging) else {
+        return problem(
+            base,
+            trace,
+            "service-unavailable",
+            "the upload signing seam is not configured for this deployment",
+        );
+    };
 
     let req: CreateRequest = match read_json(body).await {
         Ok(r) => r,
@@ -107,6 +123,12 @@ pub async fn create(State(state): State<AppState>, headers: HeaderMap, body: Bod
             "sha256 must be 64 lowercase hex characters",
         );
     };
+
+    let content_type =
+        match checked_content_type(req.content_type.as_deref().unwrap_or_default().as_bytes()) {
+            Ok(content_type) => content_type,
+            Err(p) => return p.into_response_with(base, trace),
+        };
 
     let limits = state.config.upload_limits;
     if req.total_bytes > limits.max_file_bytes {
@@ -139,40 +161,44 @@ pub async fn create(State(state): State<AppState>, headers: HeaderMap, body: Bod
             return ok_json(body, &decision);
         }
         Ok(None) => {}
-        Err(_) => {
-            return problem(
-                base,
-                trace,
-                "internal-error",
-                "the upload dedup lookup failed",
-            )
-        }
+        Err(e) => return failure(base, trace, "the upload dedup lookup failed", &e),
     }
 
     // Resolve the funding/pricing context (the same seam the single-shot route
     // resolves). This is also where a not-provisioned account or a missing pricing
     // seam surfaces as a 503.
-    let ctx = match UploadContext::resolve(&state, storage, account_id).await {
+    let ctx = match UploadContext::resolve(&state, account_id).await {
         Ok(ctx) => ctx,
         Err(p) => return p.into_response_with(base, trace),
     };
 
-    // Short-circuit 2: affordability at create. A chargeable upload an entitled
-    // account cannot fund is rejected before the first chunk, with the same problem
-    // codes the billed path emits. A free-window upload skips this (no charge).
-    let chargeable = req
-        .total_bytes
-        .saturating_sub(state.config.free_storage_bytes);
-    if chargeable > 0 {
-        if let Some(p) = check_affordability(&state, storage, &ctx, chargeable).await {
+    // Short-circuit 2: affordability at create. A chargeable upload that no funding
+    // source entitles, that the operator's storage credit cannot carry, or that the
+    // account's own balance does not cover is rejected before the first chunk, with
+    // the same problem codes the billed path emits. Nothing is asked for a free-window
+    // upload, nor for content already being stored: that attempt holds what it costs, and
+    // this session will end with it.
+    let under_way = match load_live_attempt(&state.pool, account_id, backend, &sha256).await {
+        Ok(attempt) => attempt.is_some(),
+        Err(e) => return failure(base, trace, "the upload attempt lookup failed", &e),
+    };
+    let chargeable = chargeable_bytes(req.total_bytes, state.config.free_storage_bytes);
+    if chargeable > 0 && !under_way {
+        if let Some(p) = check_affordability(&state, storage, &ctx, req.total_bytes).await {
             return p.into_response_with(base, trace);
         }
     }
 
-    // The per-account open-session backpressure cap is enforced ATOMICALLY inside
-    // create_session (count + insert under one per-account lock), so two concurrent
-    // creates cannot both pass the check and overshoot it. The value is read here and
-    // carried into the spec.
+    // Refuse now what could not be received anyway. Nothing is set aside for the
+    // session: every chunk asks again when it arrives.
+    if let Err(refused) = staging.admit(req.total_bytes) {
+        return staging_problem(&refused).into_response_with(base, trace);
+    }
+
+    // The per-account backpressure caps are enforced ATOMICALLY inside create_session
+    // (check + insert under one per-account lock), so two concurrent creates cannot both
+    // pass the check and overshoot them. The values are read here and carried into the
+    // spec.
     let session_limits = state.config.upload_session_limits;
 
     // Resolve the authoritative, server-clamped chunk size (into the configured
@@ -211,26 +237,8 @@ pub async fn create(State(state): State<AppState>, headers: HeaderMap, body: Bod
     };
 
     let session_id = Uuid::now_v7();
-    let assembling = assembling_path(signing_dir(storage), session_id);
+    let assembling = assembling_path(staging.dir(), session_id);
     let assembling_str = assembling.to_string_lossy().into_owned();
-
-    // Create the durable assembling file FIRST, then the row that points at it: a
-    // crash after the file but before the row leaves an orphan the janitor reclaims
-    // (the file's name is its session id, but no session row references it), never a
-    // row pointing at a missing file.
-    if let Err(e) = create_assembling_file(&assembling, req.total_bytes).await {
-        return problem(
-            base,
-            trace,
-            "internal-error",
-            format!("the assembling file could not be created: {e}"),
-        );
-    }
-
-    let content_type = req
-        .content_type
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "application/octet-stream".to_string());
 
     let spec = CreateSessionSpec {
         id: session_id,
@@ -245,14 +253,12 @@ pub async fn create(State(state): State<AppState>, headers: HeaderMap, body: Bod
         assembling_path: &assembling_str,
         ttl_secs: session_limits.session_ttl_secs,
         max_open_sessions: session_limits.max_open_sessions_per_account,
+        max_open_bytes: staging.limits().max_bytes_per_account,
     };
     match create_session(&state.pool, &spec).await {
         Ok(CreateSessionOutcome::Created) => {}
         Ok(CreateSessionOutcome::CapExceeded { open }) => {
-            // The backpressure cap was hit (checked atomically with the insert). Roll
-            // back the assembling file we created before the insert so a refused create
-            // leaves no orphan.
-            let _ = delete_durable(&assembling).await;
+            // The backpressure cap was hit (checked atomically with the insert).
             return problem(
                 base,
                 trace,
@@ -263,30 +269,37 @@ pub async fn create(State(state): State<AppState>, headers: HeaderMap, body: Bod
                 ),
             );
         }
-        Err(_) => {
-            // Roll back the assembling file we just created so a failed insert leaves no
-            // orphan beyond what the janitor would anyway reclaim.
-            let _ = delete_durable(&assembling).await;
+        Ok(CreateSessionOutcome::BytesExceeded { open_bytes }) => {
             return problem(
                 base,
                 trace,
-                "internal-error",
-                "the session could not be created",
+                "too-many-open-sessions",
+                format!(
+                    "this account's open upload sessions already hold {open_bytes} bytes, and \
+                     {} more would exceed the {} byte limit",
+                    req.total_bytes,
+                    staging.limits().max_bytes_per_account
+                ),
             );
         }
+        Err(e) => {
+            return failure(base, trace, "the session could not be created", &e);
+        }
+    }
+
+    // The row exists before the file it names, so the janitor never meets a file without
+    // an owner while its session is being created. The client learns the session id only
+    // from the response below, so nobody can use the session until its file is there.
+    if let Err(e) = create_assembling_file(&assembling, req.total_bytes).await {
+        let _ = abandon_session(&state.pool, session_id, account_id).await;
+        return failure(base, trace, "the assembling file could not be created", &e);
     }
 
     // Read the created row back so the response carries the authoritative expires_at.
     let session = match load_session_for_account(&state.pool, session_id, account_id).await {
         Ok(Some(s)) => s,
-        _ => {
-            return problem(
-                base,
-                trace,
-                "internal-error",
-                "the session vanished after create",
-            )
-        }
+        Ok(None) => return failure(base, trace, VANISHED, &"no such row"),
+        Err(e) => return failure(base, trace, "the session lookup failed", &e),
     };
 
     let body = json!({
@@ -310,7 +323,7 @@ pub async fn create(State(state): State<AppState>, headers: HeaderMap, body: Bod
 /// `PUT /api/v1/poe/uploads/sessions/{sid}/chunks/{index}` — send one chunk.
 ///
 /// The raw `application/octet-stream` body is streamed to the chunk's deterministic
-/// offset through a rolling SHA-256 (the `stage_stream` discipline) and `fsync`ed
+/// offset through a rolling SHA-256 (as a single-call upload is) and `fsync`ed
 /// BEFORE the received bit is flipped (the crash-safe ordering, guardrail 3). A
 /// `Content-Length` over the per-chunk ceiling is `413` before the body is read; a
 /// length not equal to the implied range is `400 chunk-size-mismatch`; a digest
@@ -330,14 +343,15 @@ pub async fn put_chunk(
             Ok(v) => v,
             Err(resp) => return resp,
         };
-    if state.storage.is_none() {
+    let signing = state.storage.as_ref().and_then(StorageState::signing);
+    let Some(staging) = signing.map(UploadSigning::staging) else {
         return problem(
             base,
             trace,
             "service-unavailable",
             "content storage is not configured",
         );
-    }
+    };
 
     let Ok(session_id) = Uuid::parse_str(&sid) else {
         return problem(base, trace, "not-found", "no such upload session");
@@ -369,7 +383,7 @@ pub async fn put_chunk(
     let session = match load_session_for_account(&state.pool, session_id, viewer.account_id).await {
         Ok(Some(s)) => s,
         Ok(None) => return problem(base, trace, "not-found", "no such upload session"),
-        Err(_) => return problem(base, trace, "internal-error", "the session lookup failed"),
+        Err(e) => return failure(base, trace, "the session lookup failed", &e),
     };
 
     // A non-open session takes no more chunks; report a stable terminal signal.
@@ -426,7 +440,15 @@ pub async fn put_chunk(
     if session.is_received(index) {
         return match recorded_chunk_digest(&state.pool, session_id, index).await {
             Ok(Some(recorded)) if recorded == declared_digest => {
-                received_chunk_ok(&state, viewer.account_id, session_id, index, &decision).await
+                received_chunk_ok(
+                    &state,
+                    viewer.account_id,
+                    session_id,
+                    index,
+                    &decision,
+                    trace,
+                )
+                .await
             }
             Ok(_) => problem(
                 base,
@@ -434,7 +456,7 @@ pub async fn put_chunk(
                 "chunk-conflict",
                 format!("chunk {index} was already received with a different digest"),
             ),
-            Err(_) => problem(base, trace, "internal-error", "the chunk lookup failed"),
+            Err(e) => failure(base, trace, "the chunk lookup failed", &e),
         };
     }
 
@@ -443,6 +465,7 @@ pub async fn put_chunk(
     // index claimed.
     let stream = body.into_data_stream();
     match ingest_chunk(
+        staging,
         std::path::Path::new(assembling),
         offset,
         expected_len,
@@ -476,8 +499,11 @@ pub async fn put_chunk(
                 format!("the chunk stream was truncated or malformed: {detail}"),
             );
         }
+        Err(ChunkIngestError::Disk(refused)) => {
+            return staging_problem(&refused).into_response_with(base, trace);
+        }
         Err(ChunkIngestError::Io(detail)) => {
-            return problem(base, trace, "internal-error", detail);
+            return failure(base, trace, "the chunk could not be written", &detail);
         }
     }
 
@@ -506,14 +532,23 @@ pub async fn put_chunk(
             return match load_session_for_account(&state.pool, session_id, viewer.account_id).await
             {
                 Ok(Some(s)) => session_not_open(base, trace, &s),
-                _ => problem(base, trace, "not-found", "no such upload session"),
+                Ok(None) => problem(base, trace, "not-found", "no such upload session"),
+                Err(e) => failure(base, trace, "the session lookup failed", &e),
             };
         }
-        Err(_) => return problem(base, trace, "internal-error", "recording the chunk failed"),
+        Err(e) => return failure(base, trace, "recording the chunk failed", &e),
     }
 
     // Read back the authoritative received set for the response.
-    received_chunk_ok(&state, viewer.account_id, session_id, index, &decision).await
+    received_chunk_ok(
+        &state,
+        viewer.account_id,
+        session_id,
+        index,
+        &decision,
+        trace,
+    )
+    .await
 }
 
 /// `GET /api/v1/poe/uploads/sessions/{sid}` — the resume contract.
@@ -545,7 +580,7 @@ pub async fn status(
     let session = match load_session_for_account(&state.pool, session_id, viewer.account_id).await {
         Ok(Some(s)) => s,
         Ok(None) => return problem(base, trace, "not-found", "no such upload session"),
-        Err(_) => return problem(base, trace, "internal-error", "the session lookup failed"),
+        Err(e) => return failure(base, trace, "the session lookup failed", &e),
     };
 
     // The `received`/`missing` sets are materialized per read, but they are
@@ -571,274 +606,312 @@ pub async fn status(
 
 /// `POST /api/v1/poe/uploads/sessions/{sid}/complete` — finalise the session.
 ///
-/// Preconditions: all chunks received (else `409 incomplete-upload` + missing). On
-/// success: `open -> assembling`, verify the assembled whole-file SHA-256 against the
-/// declaration (else `400 sha256-mismatch`, session `failed`, file deleted, no
-/// attempt, no charge), then hand the assembled durable file into the EXISTING
-/// `store_one` via [`StagedFile::adopt_durable`] (Option A). The response mirrors the
-/// single-shot per-file disposition. A re-`complete` of a completed session replays
-/// the recorded terminal outcome.
+/// Requires every chunk received (else `409 incomplete-upload` with the missing indices).
+/// The assembled file is verified against the declared SHA-256 (else `400 sha256-mismatch`,
+/// with no attempt and no charge) and handed to the `store_one` of the single-shot route, whose
+/// per-file disposition the response mirrors.
+///
+/// The session itself says what a repeated request gets, so it can be repeated at will: a
+/// settled session answers with its outcome, and one being completed by another request is
+/// waited for.
 pub async fn complete(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(sid): Path<String>,
 ) -> Response {
     let trace = guard::new_trace_id();
+    let base = &state.config.problem_type_base;
 
-    // Authorize EXACTLY ONCE for the whole request: resolve the principal, check the
-    // account is active, enforce `poe:create`, and reserve one rate token. The
-    // resolved viewer and rate decision are threaded into `complete_inner` so the
-    // inner body never re-authorizes. (A replayed `/complete` short-circuits below
-    // BEFORE the handler runs, so it too consumes exactly this one token — the fresh
-    // and replay paths are symmetric.)
     let (viewer, decision) =
         match guard::authorize(&state, &headers, scope::SCOPE_POE_CREATE, 1, trace).await {
             Ok(v) => v,
             Err(resp) => return resp,
         };
-
-    // Request-replay idempotency, the same layer the single-shot POST /uploads uses
-    // (`resolve_idempotency`): a `/complete` carrying an `Idempotency-Key` whose
-    // (account, key) already committed replays the recorded terminal body verbatim,
-    // and a key reused for a DIFFERENT session is a conflict. The request hash binds
-    // the concrete `{sid}` path so the same key on two sessions never aliases. This is
-    // layered on top of the session-state replay (a re-`complete` of a `completed`
-    // session also replays): the key layer additionally covers the in-flight retry
-    // window, exactly as it does for the single-shot batch.
-    let idem = match resolve_complete_idempotency(&state, viewer.account_id, &sid, &headers, trace)
-        .await
-    {
-        Ok(idem) => idem,
-        Err(resp) => return resp,
-    };
-    let store_ctx = match idem {
-        CompleteIdempotency::Replay(response) => return response,
-        CompleteIdempotency::Fresh(ctx) => ctx,
-    };
-
-    let response = complete_inner(&state, &sid, &viewer, decision, trace).await;
-
-    // With no key supplied there is nothing to record; return the response untouched.
-    let Some(ctx) = store_ctx else {
-        return response;
-    };
-
-    // Buffer the terminal body so it can be both recorded under the key and returned
-    // to the client. The `/complete` body is a small JSON document, so buffering it is
-    // fine (the multi-GB content never flows through this response). The response is
-    // rebuilt from the buffered bytes, preserving status and content type.
-    let (status, body) = match split_response_body(response).await {
-        Ok(parts) => parts,
-        Err(response) => return response,
-    };
-    ctx.store(status, &body).await;
-    rebuild_json_response(status, body)
-}
-
-/// Split a response into its status and buffered body bytes, or return the original
-/// response unchanged when the body cannot be buffered (a defensive guard for an
-/// unexpectedly large/streaming body, which `/complete` never produces).
-async fn split_response_body(
-    response: Response,
-) -> std::result::Result<(StatusCode, Vec<u8>), Response> {
-    let status = response.status();
-    let (parts, body) = response.into_parts();
-    match axum::body::to_bytes(body, 64 * 1024).await {
-        Ok(bytes) => Ok((status, bytes.to_vec())),
-        Err(_) => Err(Response::from_parts(parts, Body::empty())),
-    }
-}
-
-/// Rebuild a JSON response from a buffered body and status.
-fn rebuild_json_response(status: StatusCode, body: Vec<u8>) -> Response {
-    (status, [(header::CONTENT_TYPE, "application/json")], body).into_response()
-}
-
-/// The body of `/complete`, returning the terminal `Response` so the idempotency
-/// wrapper above can record/replay it. Split out so the request-replay layer wraps
-/// one entry/exit point rather than threading a store through every early return.
-///
-/// Authorization (principal resolve, account-status, scope, and the single rate-token
-/// reservation) is done ONCE by the wrapper and threaded in as `viewer` + `decision`;
-/// this body never re-authorizes, so a fresh `/complete` reserves exactly one token,
-/// matching the one a replayed `/complete` costs.
-async fn complete_inner(
-    state: &AppState,
-    sid: &str,
-    viewer: &crate::api::middleware::auth::Viewer,
-    decision: crate::api::middleware::rate_limit::RateDecision,
-    trace: Uuid,
-) -> Response {
-    let base = &state.config.problem_type_base;
-
-    let Some(storage) = state.storage.as_ref() else {
-        return problem(
-            base,
-            trace,
-            "service-unavailable",
-            "content storage is not configured",
-        );
-    };
-
-    let Ok(session_id) = Uuid::parse_str(sid) else {
+    let Ok(session_id) = Uuid::parse_str(&sid) else {
         return problem(base, trace, "not-found", "no such upload session");
     };
+    match conclude(&state, session_id, viewer.account_id).await {
+        Ok(Concluded::Stored {
+            uri,
+            sha256,
+            bytes,
+            charged_usd_micros,
+        }) => ok_json(
+            json!({
+                "ok": true,
+                "uri": uri,
+                "sha256": hex::encode(sha256),
+                "bytes": bytes,
+                "charged_usd_micros": charged_usd_micros,
+            }),
+            &decision,
+        ),
+        Ok(Concluded::UnderWay(attempt_id)) => ok_json(
+            json!({ "accepted": true, "attempt_id": attempt_id.to_string() }),
+            &decision,
+        ),
+        Err(problem) => problem.into_response_with(base, trace),
+    }
+}
 
-    let session = match load_session_for_account(&state.pool, session_id, viewer.account_id).await {
-        Ok(Some(s)) => s,
-        Ok(None) => return problem(base, trace, "not-found", "no such upload session"),
-        Err(_) => return problem(base, trace, "internal-error", "the session lookup failed"),
+/// How long a request waits for another one that is completing the same session. Once the file
+/// is read and signed the attempt is known, and the request is answered with that.
+const COMPLETION_WAIT: Duration = Duration::from_secs(20);
+const COMPLETION_POLL: Duration = Duration::from_millis(250);
+
+/// What a session came to.
+enum Concluded {
+    /// The content is stored.
+    Stored {
+        uri: String,
+        sha256: [u8; 32],
+        bytes: u64,
+        charged_usd_micros: i64,
+    },
+    /// The upload is under way and is finished without the session. The caller polls the
+    /// attempt.
+    UnderWay(Uuid),
+}
+
+/// Complete the session, or find out how it was completed.
+async fn conclude(
+    state: &AppState,
+    session_id: Uuid,
+    account_id: Uuid,
+) -> Result<Concluded, Problem> {
+    let Some(storage) = state.storage.as_ref() else {
+        return Err(Problem::of(
+            "service-unavailable",
+            "content storage is not configured",
+        ));
     };
-
-    // A re-complete of a settled session replays the recorded terminal outcome rather
-    // than re-reserving.
-    match session.state {
-        SessionState::Open => {}
-        SessionState::Completed => return completed_replay(&session, &decision),
-        SessionState::Failed => {
-            return problem(
-                base,
-                trace,
-                "sha256-mismatch",
-                session
-                    .failure_reason
-                    .clone()
-                    .unwrap_or_else(|| "the session previously failed".to_string()),
+    let Some(signing) = storage.signing() else {
+        return Err(Problem::of(
+            "service-unavailable",
+            "the upload signing seam is not configured for this deployment",
+        ));
+    };
+    let lookup_failed =
+        |e| Problem::of("internal-error", "the session lookup failed").caused_by(&e);
+    let gives_up_at = Instant::now() + COMPLETION_WAIT;
+    loop {
+        let session = load_session_for_account(&state.pool, session_id, account_id)
+            .await
+            .map_err(lookup_failed)?
+            .ok_or_else(|| Problem::of("not-found", "no such upload session"))?;
+        if let Some(concluded) = recorded(state, &session).await? {
+            return Ok(concluded);
+        }
+        if !session.is_complete() {
+            return Err(
+                Problem::of("incomplete-upload", "not every chunk has been received")
+                    .with_extension("missing", json!(session.missing_indices())),
             );
         }
-        SessionState::Expired => {
-            return problem(
-                base,
-                trace,
-                "session-expired",
-                "the upload session has expired",
-            );
+        let completion = Completion::begin(
+            &state.pool,
+            session_id,
+            signing.upload_claim_lease_ttl(),
+            state.config.upload_session_limits.session_ttl_secs,
+        )
+        .await
+        .map_err(|e| {
+            Problem::of("internal-error", "the session transition failed").caused_by(&e)
+        })?;
+        if let Some(completion) = completion {
+            // A task of its own: storing a large file takes longer than a connection lasts on
+            // its way through a proxy, and what was begun is finished whether or not anyone
+            // still waits for the answer.
+            let work = tokio::spawn(finish(state.clone(), storage.clone(), session, completion));
+            return work
+                .await
+                .unwrap_or_else(|e| Err(being_finalised().caused_by(&e)));
         }
-        SessionState::Assembling => {
-            // A `/complete` arriving on an already-`assembling` session must BRIDGE to a
-            // live attempt if `store_one` already reserved one (the common post-reserve
-            // case: a prior `/complete` reserved the attempt, which renamed the file to
-            // its `.stage` path, then returned a retryable uncertainty). Returning a
-            // permanent `409 incomplete-upload` here would mislead the client into
-            // thinking chunks are missing when the upload is actually in flight, and
-            // re-running `store_one` against the renamed-away file would 500. When there
-            // is genuinely no attempt yet (a concurrent winner is mid-store before its
-            // reserve), report finalisation-in-progress (retryable), never a permanent
-            // 409.
-            return assembling_bridge_or_in_progress(state, &session, &decision, base, trace).await;
+        if Instant::now() >= gives_up_at {
+            return Err(being_finalised());
         }
+        tokio::time::sleep(COMPLETION_POLL).await;
     }
+}
 
-    // Precondition: every chunk received.
-    if !session.is_complete() {
-        return Problem::of("incomplete-upload", "not every chunk has been received")
-            .with_extension("missing", json!(session.missing_indices()))
-            .into_response_with(base, trace);
-    }
-
-    let Some(assembling) = session.assembling_path.clone() else {
-        return problem(
-            base,
-            trace,
-            "internal-error",
-            "the session has no assembling file",
-        );
-    };
-    let assembling = std::path::PathBuf::from(assembling);
-
-    // open -> assembling under a CAS: the single winner verifies + stores; a racing
-    // re-complete loses and (on its next read) replays the recorded outcome. Winning
-    // also refreshes the session's TTL so the in-flight store is never expired by the
-    // janitor mid-flight (the working `assembling` state is not an abandoned one).
-    let ttl_secs = state.config.upload_session_limits.session_ttl_secs;
-    match begin_assembling(&state.pool, session_id, ttl_secs).await {
-        Ok(true) => {}
-        Ok(false) => {
-            // Lost the `open -> assembling` CAS to a concurrent `/complete`. Re-read the
-            // session: a winner that already settled replays its terminal outcome; a
-            // winner still mid-store bridges to its live attempt if one is reserved, or
-            // reports finalisation-in-progress (retryable), never a permanent 409.
-            return match load_session_for_account(&state.pool, session_id, viewer.account_id).await
-            {
-                Ok(Some(s)) if s.state == SessionState::Completed => {
-                    completed_replay(&s, &decision)
-                }
-                Ok(Some(s)) => {
-                    assembling_bridge_or_in_progress(state, &s, &decision, base, trace).await
-                }
-                _ => problem(base, trace, "not-found", "no such upload session"),
-            };
-        }
-        Err(_) => {
-            return problem(
-                base,
-                trace,
-                "internal-error",
-                "the session transition failed",
-            )
-        }
-    }
-
-    // The integrity gate: the assembled whole-file hash must equal the declaration.
-    let assembled = match crate::storage::assembled_sha256(&assembling).await {
-        Ok(h) => h,
-        Err(_) => {
-            // A transient I/O fault reading a file we just assembled is NOT terminal:
-            // the chunks are still durably on disk and the bitmap is intact. Revert to
-            // `open` (keeping the file) so a retried `/complete` re-reads it without a
-            // single chunk re-upload, rather than failing the session and deleting it.
-            let _ = revert_to_open(&state.pool, session_id).await;
-            return problem(
-                base,
-                trace,
-                "internal-error",
-                "the assembled file could not be read; retry complete",
-            );
-        }
-    };
-    if assembled != session.sha256 {
-        let _ = mark_failed(&state.pool, session_id, "sha256_mismatch").await;
-        let _ = delete_durable(&assembling).await;
-        return problem(
-            base,
-            trace,
+/// How the session ended, or the attempt it has come to. `None` while it is still to be
+/// completed, or before whoever completes it has got that far.
+async fn recorded(state: &AppState, session: &UploadSession) -> Result<Option<Concluded>, Problem> {
+    match (session.state, session.settled_disposition) {
+        (SessionState::Open, _) => Ok(None),
+        (SessionState::Failed, _) => Err(Problem::of(
             "sha256-mismatch",
-            "the assembled file does not match the declared sha256",
-        );
+            session
+                .failure_reason
+                .clone()
+                .unwrap_or_else(|| "the session previously failed".to_string()),
+        )),
+        (SessionState::Expired, _) => Err(Problem::of(
+            "session-expired",
+            "the upload session has expired",
+        )),
+        (SessionState::Completed, Some(disposition))
+            if disposition != SessionDisposition::Accepted =>
+        {
+            let uri = session.uri.clone().ok_or_else(|| {
+                Problem::of("internal-error", RECEIPT_MISSING).caused_by(&"the session has no uri")
+            })?;
+            Ok(Some(Concluded::Stored {
+                uri,
+                sha256: session.sha256,
+                bytes: session.total_bytes,
+                charged_usd_micros: session.charged_usd_micros.unwrap_or(0),
+            }))
+        }
+        (SessionState::Completed | SessionState::Assembling, _) => match session.attempt_id {
+            Some(attempt_id) => outcome_of(state, attempt_id).await.map(Some),
+            None => Ok(None),
+        },
     }
+}
 
-    // Hand the already-durable assembled file into the EXISTING pipeline. No re-stage,
-    // no re-hash beyond the gate; the source of the staged file is invisible to
-    // store_one. From here the dedup / free-window / billed saga is byte-identical to
-    // the single-shot path.
-    let ctx = match UploadContext::resolve(state, storage, viewer.account_id).await {
-        Ok(ctx) => ctx,
-        Err(p) => {
-            // A transient dependency failure (pricing/operator not resolvable yet),
-            // reached BEFORE any attempt is reserved. Revert the session to `open`,
-            // keeping the assembling file and the received bitmap intact, so a retried
-            // `/complete` re-runs from a clean state with NO chunk re-upload. Leaving
-            // it `assembling` would strand it until the TTL janitor, forcing a full
-            // re-upload; there is no other path out of `assembling`.
-            let _ = revert_to_open(&state.pool, session_id).await;
-            return p.into_response_with(base, trace);
+/// What has become of an attempt: stored, or still for the caller to follow.
+async fn outcome_of(state: &AppState, attempt_id: Uuid) -> Result<Concluded, Problem> {
+    let under_way = Ok(Concluded::UnderWay(attempt_id));
+    let Ok(Some(attempt)) = load_attempt(&state.pool, attempt_id).await else {
+        return under_way;
+    };
+    let Some(charged_usd_micros) = attempt.settled_charge_usd_micros else {
+        return under_way;
+    };
+    if attempt.state != AttemptState::Committed {
+        return under_way;
+    }
+    let (account_id, sha256) = (attempt.account_id, attempt.sha256);
+    match lookup_receipt(&state.pool, account_id, &attempt.backend, &sha256).await {
+        Ok(Some(receipt)) => Ok(Concluded::Stored {
+            uri: receipt.uri,
+            sha256,
+            bytes: receipt.bytes,
+            charged_usd_micros,
+        }),
+        Ok(None) => Err(Problem::of("internal-error", RECEIPT_MISSING)
+            .caused_by(&"the attempt is committed and has no receipt")),
+        Err(_) => under_way,
+    }
+}
+
+/// Complete a session and record how it ended.
+async fn finish(
+    state: AppState,
+    storage: StorageState,
+    session: UploadSession,
+    completion: Completion,
+) -> Result<Concluded, Problem> {
+    let Some(file) = session.assembling_path.clone().map(PathBuf::from) else {
+        let _ = completion.end(CompletionEnd::ContentLost).await;
+        return Err(Problem::of(
+            "session-expired",
+            "the assembled file is gone; start a new session",
+        ));
+    };
+    let work = store_assembled(&state, &storage, &session, &file, completion.claim());
+    // Without the lease someone else is completing the session, or it is about to be given
+    // back to its client.
+    let outcome = match completion.hold(work).await {
+        Ok(Some(outcome)) => outcome,
+        Ok(None) => return Err(being_finalised()),
+        Err(e) => return Err(being_finalised().caused_by(&e)),
+    };
+    let (end, answer) = match outcome {
+        Err(problem) => (CompletionEnd::Reopened, Err(problem)),
+        Ok(StoreOutcome::Mismatch) => (
+            CompletionEnd::Failed("sha256_mismatch"),
+            Err(Problem::of(
+                "sha256-mismatch",
+                "the assembled file does not match the declared sha256",
+            )),
+        ),
+        Ok(StoreOutcome::Ok {
+            upload,
+            charged_usd_micros,
+        }) => (
+            CompletionEnd::Stored(StoredContent {
+                attempt_id: upload.attempt_id,
+                uri: upload.uri.clone(),
+                charged_usd_micros,
+            }),
+            Ok(Concluded::Stored {
+                uri: upload.uri,
+                sha256: upload.sha256,
+                bytes: upload.bytes,
+                charged_usd_micros: charged_usd_micros.unwrap_or(0),
+            }),
+        ),
+        Ok(StoreOutcome::Accepted { attempt_id }) => (
+            CompletionEnd::UnderWay(attempt_id),
+            Ok(Concluded::UnderWay(attempt_id)),
+        ),
+        Ok(StoreOutcome::Error {
+            code,
+            detail,
+            extensions,
+        }) => {
+            let problem = extensions
+                .into_iter()
+                .fold(Problem::of(&code, detail), |p, (name, value)| {
+                    p.with_extension(name, value)
+                });
+            let (account_id, backend) = (session.account_id, storage.backend_name());
+            match load_live_attempt(&state.pool, account_id, backend, &session.sha256).await {
+                // The attempt could not be released, so it is still to be settled.
+                Ok(Some(live)) => (
+                    CompletionEnd::UnderWay(live.id),
+                    Ok(Concluded::UnderWay(live.id)),
+                ),
+                Ok(None) if tokio::fs::try_exists(&file).await.unwrap_or(true) => {
+                    (CompletionEnd::Reopened, Err(problem))
+                }
+                Ok(None) => (CompletionEnd::ContentLost, Err(problem)),
+                Err(e) => return Err(being_finalised().caused_by(&e)),
+            }
         }
     };
+    let keeps_file = matches!(end, CompletionEnd::Reopened);
+    match completion.end(end).await {
+        Ok(true) if !keeps_file => {
+            discard_session_file(&state.pool, session.id, &file).await;
+        }
+        Ok(true) => {}
+        // The answer stands either way: what is stored and charged is recorded with the
+        // attempt. The session janitor closes the session, and its file goes with that.
+        Ok(false) => {
+            tracing::warn!(session_id = %session.id, "an upload session was taken over while it was completed");
+        }
+        Err(e) => {
+            tracing::warn!(session_id = %session.id, error = %e, "the end of an upload session could not be recorded");
+        }
+    }
+    answer
+}
 
-    let staged = StagedFile::adopt_durable(assembling.clone(), session.sha256, session.total_bytes);
-    let outcome = store_one(state, storage, &ctx, &session.content_type, staged).await;
+/// Store the assembled file, or say why that cannot be tried now.
+async fn store_assembled(
+    state: &AppState,
+    storage: &StorageState,
+    session: &UploadSession,
+    file: &std::path::Path,
+    claim: CompletionClaim,
+) -> Result<StoreOutcome, Problem> {
+    let ctx = UploadContext::resolve(state, session.account_id).await?;
+    // Where the file came from makes no difference from here on.
+    let staged = StagedFile::adopt_durable(file.into(), session.sha256, session.total_bytes);
+    let content_type = &session.content_type;
+    Ok(store_one(state, storage, &ctx, content_type, staged, Some(claim)).await)
+}
 
-    finalize_complete(
-        state,
-        session_id,
-        &session,
-        outcome,
-        &assembling,
-        &decision,
-        base,
-        trace,
+/// The answer while the session is being completed and nothing can be said about it yet: ask
+/// again.
+fn being_finalised() -> Problem {
+    Problem::of(
+        "service-unavailable",
+        "the upload is being finalised; retry complete",
     )
-    .await
 }
 
 /// `DELETE /api/v1/poe/uploads/sessions/{sid}` — abandon a session.
@@ -867,25 +940,22 @@ pub async fn abandon(
     let Ok(session_id) = Uuid::parse_str(&sid) else {
         return problem(base, trace, "not-found", "no such upload session");
     };
-    let session = match load_session_for_account(&state.pool, session_id, viewer.account_id).await {
-        Ok(Some(s)) => s,
-        Ok(None) => return problem(base, trace, "not-found", "no such upload session"),
-        Err(_) => return problem(base, trace, "internal-error", "the session lookup failed"),
-    };
-
-    // Only a pre-reservation session's file is ours to delete here; a completed
-    // session's file is already adopted by the attempt lifecycle (assembling_path is
-    // NULL), so deleting the row leaves it for the attempt's owner.
-    if let Some(path) = session.assembling_path.as_deref() {
-        let _ = delete_durable(std::path::Path::new(path)).await;
-    }
-    if delete_session(&state.pool, session_id).await.is_err() {
-        return problem(
-            base,
-            trace,
-            "internal-error",
-            "the session could not be abandoned",
-        );
+    let account_id = viewer.account_id;
+    match abandon_session(&state.pool, session_id, account_id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return match load_session_for_account(&state.pool, session_id, account_id).await {
+                Ok(Some(_)) => problem(
+                    base,
+                    trace,
+                    "validation-failed",
+                    "the upload has gone to storage and can no longer be abandoned",
+                ),
+                Ok(None) => problem(base, trace, "not-found", "no such upload session"),
+                Err(e) => failure(base, trace, "the session lookup failed", &e),
+            };
+        }
+        Err(e) => return failure(base, trace, "the session could not be abandoned", &e),
     }
 
     let mut response = StatusCode::NO_CONTENT.into_response();
@@ -894,509 +964,37 @@ pub async fn abandon(
 }
 
 // ---------------------------------------------------------------------------
-// Completion finalisation: stamp the session, mirror the single-shot disposition.
-// ---------------------------------------------------------------------------
-
-#[allow(clippy::too_many_arguments)]
-async fn finalize_complete(
-    state: &AppState,
-    session_id: Uuid,
-    session: &UploadSession,
-    outcome: StoreOutcome,
-    assembling: &std::path::Path,
-    decision: &crate::api::middleware::rate_limit::RateDecision,
-    base: &str,
-    trace: Uuid,
-) -> Response {
-    match outcome {
-        StoreOutcome::Ok {
-            uri,
-            sha256_hex,
-            bytes,
-            charged_usd_micros,
-        } => {
-            // A committed or deduped upload. The disposition records whether a charge
-            // was made: a dedup hit (charge absent) replays as 'deduplicated', a fresh
-            // or settled upload as 'committed'. The bridge attempt id is read back
-            // from the receipt's paying attempt when present.
-            let disposition = if charged_usd_micros.is_none() {
-                SessionDisposition::Deduplicated
-            } else {
-                SessionDisposition::Committed
-            };
-            let attempt_id = receipt_attempt_id(state, session).await;
-            // The committed attempt + its receipt are the authoritative record of this
-            // upload; the session row is a best-effort bridge cache for the resume/poll
-            // contract. Do not fail the (correct) 200 if stamping the row loses: the
-            // upload genuinely committed and was charged exactly once, and the ar:// URI
-            // came from `store_one`, not the row. A row left in `assembling` self-heals
-            // on the next retry (the assembling bridge resolves it from the attempt), on
-            // an idempotency-key replay, or via the abandoned-session janitor. Log the
-            // swallowed write so an operator can see when the cache lagged the truth.
-            if let Err(e) = mark_completed(
-                &state.pool,
-                session_id,
-                attempt_id,
-                Some(&uri),
-                disposition,
-                charged_usd_micros.or(Some(0)),
-            )
-            .await
-            {
-                tracing::warn!(
-                    session_id = %session_id,
-                    attempt_id = ?attempt_id,
-                    error = %e,
-                    "stamping the committed session row failed; the attempt + receipt remain authoritative and the stale row self-heals on retry/replay/janitor"
-                );
-            }
-            // store_one already deleted the durable staged file on a committed path;
-            // a dedup-before-reserve path leaves the adopted assembling file, so
-            // reclaim it here. delete is idempotent.
-            let _ = delete_durable(assembling).await;
-            let mut body = json!({
-                "ok": true,
-                "uri": uri,
-                "sha256": sha256_hex,
-                "bytes": bytes,
-            });
-            if let Some(charge) = charged_usd_micros.or(Some(0)) {
-                body["charged_usd_micros"] = json!(charge);
-            }
-            ok_json(body, decision)
-        }
-        StoreOutcome::Accepted { attempt_id } => {
-            // The bytes are in flight under a concurrent attempt for the same content;
-            // the session bridges to it. The assembling file was adopted as the
-            // attempt's staged content (or dropped by the losing reserve), so it is
-            // out of the session's hands now. delete is idempotent and only reclaims a
-            // leftover.
-            //
-            // The reserved attempt is the authoritative record; the session row is a
-            // best-effort bridge cache. A failed `accepted` stamp does not invalidate the
-            // (correct) 200: a row left in `assembling` self-heals on the next `/complete`
-            // retry (the assembling bridge re-finds the live attempt), on an
-            // idempotency-key replay, or via the abandoned-session janitor. Log it.
-            if let Err(e) = mark_completed(
-                &state.pool,
-                session_id,
-                Some(attempt_id),
-                None,
-                SessionDisposition::Accepted,
-                None,
-            )
-            .await
-            {
-                tracing::warn!(
-                    session_id = %session_id,
-                    attempt_id = %attempt_id,
-                    error = %e,
-                    "stamping the bridged session row failed; the reserved attempt remains authoritative and the stale row self-heals on retry/replay/janitor"
-                );
-            }
-            let _ = delete_durable(assembling).await;
-            let body = json!({ "accepted": true, "attempt_id": attempt_id.to_string() });
-            ok_json(body, decision)
-        }
-        StoreOutcome::Error { code, detail, .. } => {
-            // A non-terminal store failure: sign / affordability / transport / commit.
-            // The session must not be stranded in `assembling` (its only other exits are
-            // a winning store or the TTL janitor), but the recovery must be SAFE against
-            // the fact that `store_one` may have ALREADY renamed the assembling file to
-            // the attempt's `.stage` path (`promote_to_durable` runs before
-            // `reserve_attempt`). The recovery is decided by two observations:
-            //
-            //   1. A live (reserved) attempt for this content -> BRIDGE: the file is now
-            //      the attempt's, under its `.stage` name; stamp the attempt on the
-            //      session and return `accepted`, so the client polls the attempt for the
-            //      terminal outcome and never re-uploads a chunk. The attempt reconcile
-            //      sweep owns finishing or releasing it.
-            //   2. No live attempt to bridge to: whether reverting to `open` is safe
-            //      turns ENTIRELY on whether the assembling file is still on disk. It is
-            //      provably intact only when `store_one` failed BEFORE it renamed it (a
-            //      pre-promote failure: a transient affordability/sign/dependency fault).
-            //      So:
-            //        * file present  -> revert to `open`; a retried `/complete`
-            //          re-assembles from the intact file + bitmap with no chunk
-            //          re-upload, then returns the original transient error.
-            //        * file gone, OR its existence cannot be determined (the bridge
-            //          readback itself errored, so we also cannot trust a "no attempt"
-            //          read) -> the file may have been renamed away; reverting would
-            //          point the session at a vanished path. Leave the session
-            //          `assembling` and return a RETRYABLE 503: a retried `/complete`
-            //          re-enters the assembling-bridge below, picking up the attempt once
-            //          it (or its reconcile) surfaces, never re-running `store_one`
-            //          against a vanished file.
-            //
-            // sha256-mismatch (terminal `failed`) is handled before this point and never
-            // reaches here.
-            let backend = storage_backend_name(state);
-            let live = crate::storage::load_live_attempt(
-                &state.pool,
-                session.account_id,
-                &backend,
-                &session.sha256,
-            )
-            .await;
-            match live {
-                Ok(Some(attempt)) => {
-                    bridge_to_attempt(state, session_id, attempt.id, decision).await
-                }
-                Ok(None) => match assembling_file_present(assembling).await {
-                    Some(true) => {
-                        // Pre-promote failure: the assembling file is provably intact, so
-                        // reverting to `open` is safe and a retry needs no re-upload.
-                        let _ = revert_to_open(&state.pool, session_id).await;
-                        problem(base, trace, &code, detail)
-                    }
-                    // The file is gone (renamed away) or its presence is unknown: never
-                    // revert to a vanished-file `open`. Leave `assembling` and ask the
-                    // client to retry, where the bridge resolves it.
-                    _ => finalisation_in_progress(base, trace),
-                },
-                Err(_) => {
-                    // The bridge readback transiently errored: we cannot tell whether an
-                    // attempt was reserved, and `store_one` may have renamed the file.
-                    // Leave `assembling` and return a retryable 503 so the retried bridge
-                    // resolves it, rather than risk reverting to a vanished file.
-                    finalisation_in_progress(base, trace)
-                }
-            }
-        }
-    }
-}
-
-/// Resolve a `/complete` that arrived on an `assembling` session: bridge to the live
-/// attempt `store_one` already reserved (returning `accepted`), or, when there is
-/// genuinely no attempt yet (a concurrent winner is mid-store before its reserve),
-/// return a retryable finalisation-in-progress signal. Never returns a permanent 409
-/// for an assembling session, and never re-runs `store_one` against a file the winner
-/// may already have renamed to its attempt's `.stage` path.
-async fn assembling_bridge_or_in_progress(
-    state: &AppState,
-    session: &UploadSession,
-    decision: &crate::api::middleware::rate_limit::RateDecision,
-    base: &str,
-    trace: Uuid,
-) -> Response {
-    // A session that already stamped its bridge attempt resolves from the row alone,
-    // with no readback. That `attempt_id` is written by `finalize_complete` /
-    // `bridge_to_attempt` (the `mark_completed` accepted-bridge stamp), as early as the
-    // route can learn the attempt id from the prior `/complete` that reserved it; it is
-    // NOT stamped adjacent to `reserve_attempt` inside `store_one`.
-    if let Some(attempt_id) = session.attempt_id {
-        return bridge_to_attempt(state, session.id, attempt_id, decision).await;
-    }
-    let backend = storage_backend_name(state);
-    match crate::storage::load_live_attempt(
-        &state.pool,
-        session.account_id,
-        &backend,
-        &session.sha256,
-    )
-    .await
-    {
-        Ok(Some(attempt)) => bridge_to_attempt(state, session.id, attempt.id, decision).await,
-        // No attempt reserved yet, or the readback errored: the winner is still mid-store
-        // (or the read blipped). Retryable, never a permanent 409.
-        _ => finalisation_in_progress(base, trace),
-    }
-}
-
-/// Stamp a reserved attempt onto a session as the `accepted` bridge and clear the
-/// assembling path (the file is the attempt's now, under its `.stage` name). The
-/// client polls `GET /uploads/attempts/{attempt_id}` for the terminal outcome.
-async fn bridge_to_attempt(
-    state: &AppState,
-    session_id: Uuid,
-    attempt_id: Uuid,
-    decision: &crate::api::middleware::rate_limit::RateDecision,
-) -> Response {
-    // The reserved attempt is the authoritative record; the session row is a
-    // best-effort bridge cache pointing the resume/poll contract at it. A failed
-    // `accepted` stamp does not invalidate the (correct) 200: a row left in
-    // `assembling` self-heals on the next `/complete` retry (this same bridge re-finds
-    // the live attempt), on an idempotency-key replay, or via the abandoned-session
-    // janitor. Log the swallowed write so the cache-vs-truth lag is observable.
-    if let Err(e) = mark_completed(
-        &state.pool,
-        session_id,
-        Some(attempt_id),
-        None,
-        SessionDisposition::Accepted,
-        None,
-    )
-    .await
-    {
-        tracing::warn!(
-            session_id = %session_id,
-            attempt_id = %attempt_id,
-            error = %e,
-            "stamping the bridged session row failed; the reserved attempt remains authoritative and the stale row self-heals on retry/replay/janitor"
-        );
-    }
-    let body = json!({ "accepted": true, "attempt_id": attempt_id.to_string() });
-    ok_json(body, decision)
-}
-
-/// Whether the assembling file is still on disk: `Some(true)` present, `Some(false)`
-/// provably absent, `None` when the check itself failed (treat as "unknown", never
-/// "intact"). The caller reverts to `open` only on `Some(true)`.
-///
-/// This is a deliberate, currently-unreachable TOCTOU residual: a `false`/`None` here
-/// guards a revert-to-`open` decision against a missing file, but in the present design
-/// no other code path removes the assembling file between this check and the revert.
-/// The only deleter is `store_one`, which renames (not deletes) the file to its
-/// attempt's `.stage` path before reserving, and that case is already caught by the
-/// live-attempt bridge above this check. The revert itself is a CAS gated on
-/// `state = 'assembling'`, so it can only ever undo this caller's own transition. Even
-/// if a future change did let the file vanish under a revert, the whole-file SHA-256
-/// gate re-run on any `/complete` retry plus the abandoned-session janitor make a
-/// missing-file revert safe (a retry against a vanished file fails the gate rather than
-/// charging or corrupting; the janitor reclaims the orphaned row). The check is kept as
-/// defence in depth, not because the unsafe path is reachable today.
-async fn assembling_file_present(assembling: &std::path::Path) -> Option<bool> {
-    tokio::fs::try_exists(assembling).await.ok()
-}
-
-/// A retryable signal for a `/complete` whose finalisation is in flight (a concurrent
-/// winner is mid-store before it reserved, or a transient fault left the outcome
-/// unresolved). The client retries `/complete`, where the assembling-session bridge
-/// picks up the live attempt once it surfaces. 503 (not a permanent 409) so the client
-/// knows to retry rather than treat the upload as failed.
-fn finalisation_in_progress(base: &str, trace: Uuid) -> Response {
-    Problem::of(
-        "service-unavailable",
-        "the upload is being finalised; retry complete",
-    )
-    .into_response_with(base, trace)
-}
-
-/// The backend identifier the session's content is keyed under for an attempt
-/// lookup, read from the resolved storage seam (the same value `store_one` keys the
-/// attempt and receipt rows on).
-fn storage_backend_name(state: &AppState) -> String {
-    state
-        .storage
-        .as_ref()
-        .map(|s| s.backend_name().to_string())
-        .unwrap_or_default()
-}
-
-/// Read the paying attempt id linked to a committed receipt for this session's
-/// content, so the completed session bridges to the existing attempt poll. Best
-/// effort: a free-window upload has no attempt, so this is `None`.
-async fn receipt_attempt_id(state: &AppState, session: &UploadSession) -> Option<Uuid> {
-    sqlx::query_scalar::<_, Option<Uuid>>(
-        "SELECT attempt_id FROM cw_core.storage_upload \
-         WHERE account_id = $1 AND backend = $2 AND sha256 = $3 LIMIT 1",
-    )
-    .bind(session.account_id)
-    .bind(&session.backend)
-    .bind(session.sha256.as_slice())
-    .fetch_optional(&state.pool)
-    .await
-    .ok()
-    .flatten()
-    .flatten()
-}
-
-// ---------------------------------------------------------------------------
-// Request-replay idempotency for /complete (the same layer single-shot uses).
-// ---------------------------------------------------------------------------
-
-/// The idempotency decision for a `/complete` request.
-enum CompleteIdempotency {
-    /// Replay this stored terminal body verbatim (a same-key retry that already
-    /// committed).
-    Replay(Response),
-    /// Run the handler; the context (when `Some`) records the committing terminal
-    /// body under the key.
-    Fresh(Option<CompleteIdempotencyContext>),
-}
-
-/// The context that records a `/complete` terminal body under its idempotency key.
-struct CompleteIdempotencyContext {
-    pool: sqlx::PgPool,
-    account_id: Uuid,
-    key: String,
-    request_hash: Vec<u8>,
-}
-
-impl CompleteIdempotencyContext {
-    /// Record a TERMINAL `/complete` body for replay. Best-effort: a store failure
-    /// never fails the already-produced response. A NON-FINAL outcome is skipped so a
-    /// same-key retry runs fresh: a `/complete` called before every chunk arrived
-    /// (`409 incomplete-upload`), a transient dependency outage (`503`/`500`), an
-    /// affordability rejection (`402`), or a validation failure (`422`) must NOT poison
-    /// the key, because uploading the remaining chunks, topping up, or waiting out a
-    /// blip and retrying the SAME key has to succeed. Only a settled (`200`),
-    /// permanently failed (`400`), or expired (`410`) outcome is committing.
-    async fn store(&self, status: StatusCode, body: &[u8]) {
-        if !idempotency::complete_outcome_is_committing(status.as_u16()) {
-            return;
-        }
-        let stored = idempotency::StoredResponse {
-            status: status.as_u16(),
-            body: body.to_vec(),
-            content_type: "application/json".into(),
-        };
-        let _ = idempotency::store(
-            &self.pool,
-            self.account_id,
-            &self.key,
-            &self.request_hash,
-            &stored,
-            chrono::Utc::now(),
-        )
-        .await;
-    }
-}
-
-/// Resolve the `/complete` request-replay state from the `Idempotency-Key` header.
-///
-/// The request hash binds the concrete `{sid}` path, so a key reused across two
-/// sessions is a conflict (never a false replay of a different session's outcome).
-/// Mirrors `resolve_idempotency` on the single-shot route, using the same public
-/// idempotency primitives and the same `idempotency_keys` table.
-async fn resolve_complete_idempotency(
-    state: &AppState,
-    account_id: Uuid,
-    sid: &str,
-    headers: &HeaderMap,
-    trace: Uuid,
-) -> Result<CompleteIdempotency, Response> {
-    let base = &state.config.problem_type_base;
-    let Some(key) = headers
-        .get("idempotency-key")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-    else {
-        return Ok(CompleteIdempotency::Fresh(None));
-    };
-
-    let path = format!("/api/v1/poe/uploads/sessions/{sid}/complete");
-    let request_hash = idempotency::request_hash("POST", &path, b"");
-
-    match idempotency::lookup(
-        &state.pool,
-        account_id,
-        &key,
-        &request_hash,
-        chrono::Utc::now(),
-    )
-    .await
-    {
-        Ok(idempotency::Lookup::Miss) => Ok(CompleteIdempotency::Fresh(Some(
-            CompleteIdempotencyContext {
-                pool: state.pool.clone(),
-                account_id,
-                key,
-                request_hash,
-            },
-        ))),
-        Ok(idempotency::Lookup::Hit(stored)) => {
-            Ok(CompleteIdempotency::Replay(replay_stored(stored)))
-        }
-        Ok(idempotency::Lookup::Conflict) => Err(problem(
-            base,
-            trace,
-            "idempotency-key-conflict",
-            "the idempotency key was reused with a different request",
-        )),
-        Err(_) => Err(problem(
-            base,
-            trace,
-            "service-unavailable",
-            "the idempotency store is temporarily unavailable",
-        )),
-    }
-}
-
-/// Replay a stored terminal body, stamping `Idempotent-Replayed`.
-fn replay_stored(stored: idempotency::StoredResponse) -> Response {
-    let status = StatusCode::from_u16(stored.status).unwrap_or(StatusCode::OK);
-    let content_type = header::HeaderValue::from_str(&stored.content_type)
-        .unwrap_or_else(|_| header::HeaderValue::from_static("application/json"));
-    let mut response = (status, stored.body).into_response();
-    response
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, content_type);
-    response.headers_mut().insert(
-        "idempotent-replayed",
-        header::HeaderValue::from_static("true"),
-    );
-    response
-}
-
-/// Replay a completed session's recorded terminal body.
-fn completed_replay(
-    session: &UploadSession,
-    decision: &crate::api::middleware::rate_limit::RateDecision,
-) -> Response {
-    let body = match session.settled_disposition {
-        Some(SessionDisposition::Accepted) => json!({
-            "accepted": true,
-            "attempt_id": session.attempt_id.map(|a| a.to_string()),
-        }),
-        _ => {
-            let mut b = json!({
-                "ok": true,
-                "uri": session.uri,
-                "sha256": session.sha256_hex(),
-                "bytes": session.total_bytes,
-            });
-            b["charged_usd_micros"] = json!(session.charged_usd_micros.unwrap_or(0));
-            b
-        }
-    };
-    ok_json(body, decision)
-}
-
-// ---------------------------------------------------------------------------
 // Helpers.
 // ---------------------------------------------------------------------------
 
-/// The session's assembling directory: the durable staging directory the attempt
-/// promotion also uses, so a session's pre-reservation file and the attempt's
-/// post-reservation file share one place.
-fn signing_dir(storage: &StorageState) -> &std::path::Path {
-    // A storage seam wired for uploads always carries the signing seam; a deployment
-    // without it cannot reach the paid path. The session create already resolved the
-    // funding context, so the signing seam is present.
-    storage
-        .signing()
-        .map(|s| s.durable_staging_dir())
-        .unwrap_or_else(|| std::path::Path::new("."))
-}
-
 /// Run the same cached-credit affordability check the billed path runs, returning a
-/// problem when the entitled account cannot fund the chargeable bytes.
+/// problem when the entitled account cannot fund `bytes` of content.
 async fn check_affordability(
     state: &AppState,
     storage: &StorageState,
     ctx: &UploadContext,
-    chargeable: u64,
+    bytes: u64,
 ) -> Option<Problem> {
-    let Some(funding) = ctx.funding() else {
-        return Some(Problem::of(
-            "no-funding-grant",
-            "no storage funding source entitles this account to store content beyond the free window",
-        ));
+    let funding = match ctx.funding(&state.pool, storage).await {
+        Ok(funding) => funding,
+        Err((code, detail)) => return Some(Problem::of(code, detail)),
     };
-    let _ = state;
-    match storage.backend().affords(funding, chargeable).await {
-        Ok(()) => None,
+    match storage.backend().credit_cost(&funding, &[bytes]).await {
+        Ok(_) => {
+            let chargeable = chargeable_bytes(bytes, state.config.free_storage_bytes);
+            refuse_uncovered_charge(state, ctx, chargeable).await
+        }
         Err(crate::storage::StorageError::InsufficientCredit) => Some(Problem::of(
             "insufficient-storage-credit",
             "the storage funding source cannot fund content of this size",
         )),
-        Err(_) => Some(Problem::of(
-            "service-unavailable",
-            "content storage could not be checked",
-        )),
+        Err(e) => Some(
+            Problem::of(
+                "service-unavailable",
+                "content storage could not be checked",
+            )
+            .caused_by(&e),
+        ),
     }
 }
 
@@ -1447,6 +1045,15 @@ fn problem(base: &str, trace: Uuid, code: &str, detail: impl Into<String>) -> Re
     Problem::of(code, detail).into_response_with(base, trace)
 }
 
+const VANISHED: &str = "the session is gone from under the request";
+
+/// The answer when a step of the gateway's own did not work.
+fn failure(base: &str, trace: Uuid, detail: &str, cause: &dyn std::fmt::Display) -> Response {
+    Problem::of("internal-error", detail)
+        .caused_by(cause)
+        .into_response_with(base, trace)
+}
+
 /// Read back a session's authoritative received set and render the chunk-PUT 200
 /// body. Shared by the first-arrival path and the idempotent re-PUT path so both
 /// report the same `received`/`remaining`/`complete` shape from the same source.
@@ -1456,13 +1063,13 @@ async fn received_chunk_ok(
     session_id: Uuid,
     index: u32,
     decision: &crate::api::middleware::rate_limit::RateDecision,
+    trace: Uuid,
 ) -> Response {
+    let base = &state.config.problem_type_base;
     let session = match load_session_for_account(&state.pool, session_id, account_id).await {
         Ok(Some(s)) => s,
-        _ => {
-            return Problem::of("internal-error", "the session vanished after a chunk")
-                .into_response_with(&state.config.problem_type_base, guard::new_trace_id())
-        }
+        Ok(None) => return failure(base, trace, VANISHED, &"no such row"),
+        Err(e) => return failure(base, trace, "the session lookup failed", &e),
     };
     let body = json!({
         "index": index,

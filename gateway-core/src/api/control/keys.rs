@@ -89,11 +89,14 @@ impl std::fmt::Debug for CreatedKey {
 /// key against its fixed default budget, exactly as an account token minted
 /// without one; a custom budget is bounded by the shared mint validation. The
 /// ownership check and the insert ride one transaction, so a concurrently
-/// soft-deleted or reassigned account cannot slip a key in.
+/// soft-deleted or reassigned account cannot slip a key in. `issued_by` is the row id of
+/// the credential that asked for the key: it outlives that credential, and this is how the
+/// keys that a leaked one issued are found.
 ///
 /// The executor is generic over [`sqlx::Acquire`] so the create can ride the
 /// route's transaction (committing atomically with its audit row — the internal
 /// begin becomes a savepoint there) or run standalone against a pool.
+#[allow(clippy::too_many_arguments)]
 pub async fn create_key<'a, A>(
     executor: A,
     operator_id: Uuid,
@@ -102,6 +105,7 @@ pub async fn create_key<'a, A>(
     scopes: &[String],
     rate_limit_per_min: Option<i32>,
     label: Option<&str>,
+    issued_by: Uuid,
 ) -> std::result::Result<CreatedKey, KeyError>
 where
     A: sqlx::Acquire<'a, Database = sqlx::Postgres>,
@@ -137,8 +141,9 @@ where
 
     let created_at: DateTime<Utc> = sqlx::query_scalar(
         "INSERT INTO cw_core.api_key \
-           (id, account_id, prefix, key_lookup, key_hash_sha256, scopes, rate_limit_per_min, label) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+           (id, account_id, prefix, key_lookup, key_hash_sha256, scopes, rate_limit_per_min, \
+            label, issued_by) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
          RETURNING created_at",
     )
     .bind(key_id)
@@ -149,6 +154,7 @@ where
     .bind(scopes)
     .bind(rate_limit_per_min)
     .bind(label)
+    .bind(issued_by)
     .fetch_one(&mut *txn)
     .await
     .map_err(Error::from)?;
@@ -187,14 +193,14 @@ where
 {
     let row: Option<(bool,)> = sqlx::query_as(
         "WITH owned AS ( \
-             SELECT k.id, k.revoked_at FROM cw_core.api_key k \
+             SELECT k.id FROM cw_core.api_key k \
              JOIN cw_core.account_detail d ON d.account_id = k.account_id \
              WHERE k.id = $1 AND k.account_id = $2 AND d.operator_id = $3 \
          ), \
          updated AS ( \
              UPDATE cw_core.api_key k SET revoked_at = now() \
              FROM owned \
-             WHERE k.id = owned.id AND owned.revoked_at IS NULL \
+             WHERE k.id = owned.id AND k.revoked_at IS NULL \
              RETURNING k.id \
          ) \
          SELECT EXISTS (SELECT 1 FROM updated) AS changed FROM owned",

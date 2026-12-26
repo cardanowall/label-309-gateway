@@ -82,41 +82,48 @@ const MARGIN_PCT_SCALE: u32 = 4;
 /// Postgres numeric-overflow 500.
 const MARGIN_PCT_EXCLUSIVE_MAX: i64 = 100;
 
-/// Set (or replace) an account's margin override under `operator_id`.
-///
-/// Confirms the operator owns the account before any write. The upsert is
-/// idempotent: re-setting the same percentage replaces the row and refreshes
-/// `updated_at`. `margin_pct` is a non-negative fraction (e.g. `0.25` = 25%),
-/// stored in the same `numeric(6,4)` shape the quote row records. The value is
-/// validated against that column's bound and scale before the write: a negative
-/// value, a value `>= 100` (the column's precision/scale leaves only two integer
-/// digits), or one with more than four fractional digits is rejected as a
-/// validation error so it never reaches Postgres as an opaque overflow 500.
-pub async fn set_margin_override(
-    pool: &sqlx::PgPool,
-    operator_id: Uuid,
-    account_id: Uuid,
-    margin_pct: Decimal,
-) -> Result<MarginOverrideOutcome> {
+/// Check that a margin is one the ledger can record as it is: a fraction from 0 up to 100,
+/// exclusive, of at most four digits. A charge computed from any other could not be told
+/// from the rate stored next to it, or not be stored at all.
+pub fn check_margin(margin_pct: Decimal) -> Result<()> {
     if margin_pct.is_sign_negative() {
-        return Err(crate::Error::Config(
-            "a margin override must be non-negative".into(),
-        ));
+        return Err(crate::Error::Config("a margin must be non-negative".into()));
     }
     // Check the significant scale (trailing zeros dropped) so `0.2500` and `0.25`
     // both pass while `0.12345` is rejected: the column rounds the latter silently,
     // so refuse it rather than store a value that differs from what was requested.
     if margin_pct.normalize().scale() > MARGIN_PCT_SCALE {
         return Err(crate::Error::Config(format!(
-            "a margin override must have at most {MARGIN_PCT_SCALE} fractional digits"
+            "a margin must have at most {MARGIN_PCT_SCALE} fractional digits"
         )));
     }
     if margin_pct >= Decimal::from(MARGIN_PCT_EXCLUSIVE_MAX) {
         return Err(crate::Error::Config(format!(
-            "a margin override must be below {MARGIN_PCT_EXCLUSIVE_MAX}"
+            "a margin must be below {MARGIN_PCT_EXCLUSIVE_MAX}"
         )));
     }
-    if !account_belongs_to_operator(pool, operator_id, account_id).await? {
+    Ok(())
+}
+
+/// Set (or replace) an account's margin override under `operator_id`.
+///
+/// Confirms the operator owns the account before any write. The upsert is
+/// idempotent: re-setting the same percentage replaces the row and refreshes
+/// `updated_at`. `margin_pct` is a non-negative fraction (e.g. `0.25` = 25%),
+/// stored in the same `numeric(6,4)` shape the quote row records, so
+/// [`check_margin`] comes before the write.
+pub async fn set_margin_override<'a, A>(
+    executor: A,
+    operator_id: Uuid,
+    account_id: Uuid,
+    margin_pct: Decimal,
+) -> Result<MarginOverrideOutcome>
+where
+    A: sqlx::Acquire<'a, Database = sqlx::Postgres>,
+{
+    check_margin(margin_pct)?;
+    let mut tx = executor.begin().await?;
+    if !account_belongs_to_operator(&mut *tx, operator_id, account_id).await? {
         return Ok(MarginOverrideOutcome::AccountNotFound);
     }
 
@@ -127,8 +134,9 @@ pub async fn set_margin_override(
     )
     .bind(account_id)
     .bind(margin_pct)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
 
     Ok(MarginOverrideOutcome::Set)
 }
@@ -138,20 +146,25 @@ pub async fn set_margin_override(
 /// Confirms the operator owns the account before any write. Reports
 /// [`MarginOverrideOutcome::Cleared`] when a row was removed and
 /// [`MarginOverrideOutcome::NotPresent`] when none existed (idempotent).
-pub async fn clear_margin_override(
-    pool: &sqlx::PgPool,
+pub async fn clear_margin_override<'a, A>(
+    executor: A,
     operator_id: Uuid,
     account_id: Uuid,
-) -> Result<MarginOverrideOutcome> {
-    if !account_belongs_to_operator(pool, operator_id, account_id).await? {
+) -> Result<MarginOverrideOutcome>
+where
+    A: sqlx::Acquire<'a, Database = sqlx::Postgres>,
+{
+    let mut tx = executor.begin().await?;
+    if !account_belongs_to_operator(&mut *tx, operator_id, account_id).await? {
         return Ok(MarginOverrideOutcome::AccountNotFound);
     }
 
     let removed = sqlx::query("DELETE FROM cw_core.account_margin_override WHERE account_id = $1")
         .bind(account_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
+    tx.commit().await?;
 
     Ok(if removed == 1 {
         MarginOverrideOutcome::Cleared

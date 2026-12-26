@@ -12,71 +12,60 @@ homepage = "https://github.com/cardanowall/label-309-gateway"
 [workspace.dependencies]
 # Cardano primitives, codec, transaction builder, signing keys, and address
 # parsing. crates.io carries two parallel release lines for the pallas family:
-# the stable 1.0 line and a *later-published* 0.36.x line. A plain "1.0"
-# requirement (^1.0) excludes 0.36.x by semver, but we pin the exact 1.0.0
-# patch so the resolved graph is unambiguous and the whole family moves as one
+# the stable 1.x line and a *later-published* 0.36.x line. A plain "1"
+# requirement (^1) excludes 0.36.x by semver, but we pin one exact 1.x release
+# so the resolved graph is unambiguous and the whole family moves as one
 # coherent set. The `gateway-rs` CI job additionally asserts via `cargo tree`
 # that every resolved pallas crate reports a 1.x version.
-pallas-txbuilder = "=1.0.0"
-pallas-primitives = "=1.0.0"
-pallas-codec = "=1.0.0"
-pallas-crypto = "=1.0.0"
-pallas-addresses = "=1.0.0"
+pallas-txbuilder = "=1.5.2"
+pallas-primitives = "=1.5.2"
+pallas-codec = "=1.5.2"
+pallas-crypto = "=1.5.2"
+pallas-addresses = "=1.5.2"
 
 # RSA-PSS signing/verification for ANS-104 data items (the "arweave" signature
-# type, a 4096-bit RSA key signing the deep-hash of the item). sha2 is held at
-# 0.10 to match the digest version `rsa` 0.9 generics over: a single sha2 in
-# the tree lets the ANS-104 deep-hash (SHA-384) and the RSA-PSS digest (SHA-256)
-# share one `Digest` implementation, which a 0.11 bump would split in two.
-rsa = "0.9"
-# The bignum library `rsa` 0.9 builds on, used directly by the Arweave JWK
-# export (the CRT parameters dp/dq/qi are computed with its modular inverse).
-# Held at the 0.8 line `rsa` 0.9 publicly depends on so the BigUint types unify.
-# `zeroize` is explicit rather than inherited through `rsa`'s features because
-# the JWK export wipes the CRT big integers it computes itself.
-num-bigint-dig = { version = "0.8", features = ["zeroize"] }
-sha2 = "0.10"
-# Cryptographic RNG for the RSA-PSS salt. `rsa` 0.9 ships no random source of
-# its own, so the signer passes one in; rand 0.8 tracks the same rand_core 0.6
-# line `rsa` generics over, keeping a single rand_core in the graph.
-rand = "0.8"
+# type, a 4096-bit RSA key signing the deep-hash of the item). `rsa` 0.10 and
+# sha2 0.11 share one `digest` line, so the ANS-104 deep-hash (SHA-384) and the
+# RSA-PSS digest (SHA-256) use a single `Digest` implementation. sha2 also runs
+# under the webhook HMAC, so its state is wiped on drop.
+rsa = "0.10"
+sha2 = { version = "0.11.3", features = ["zeroize"] }
 
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 hex = "0.4"
-thiserror = "2"
+thiserror = "2.0.21"
 # URL-safe, no-padding base64 — the Arweave address/owner/data-item encoding.
-base64 = "0.22"
+base64 = "0.23.1"
 
 # The operator keyring is an age-encrypted JSON envelope unlocked with a
 # passphrase (scrypt recipient), the same on-disk format the existing TS worker
 # produces. The Rust `age` crate decrypts that envelope in process.
-age = "0.11"
+age = "0.13.0"
 # Hidden-input passphrase prompts for the `gateway keyring` subcommands: when no
 # passphrase environment variable is set and stdin is a terminal, the CLI asks
 # interactively (echo off) instead of failing.
-rpassword = "7"
+rpassword = "7.5.5"
 # Decode the operator's bech32 ed25519 signing keys (`ed25519_sk1...`) and
 # encode the derived Cardano payment address for the keyring address check.
 bech32 = "0.12"
 # Wipe decrypted key material from memory as soon as a signer is dropped, so a
 # private key never lingers on the heap past the lifetime of the wallet that
 # holds it.
-zeroize = { version = "1", features = ["derive"] }
+zeroize = { version = "1.9.2", features = ["derive"] }
 # XChaCha20-Poly1305 AEAD for the webhook signing-secret encrypt-at-rest: a
 # webhook secret, unlike an api key, must be read back by the server to recompute
 # HMACs at delivery time, so it is encrypted under a symmetric data key rather
-# than one-way hashed. Held at the 0.10 line the workspace already resolves
-# (pulled in transitively by the sealed-PoE SDK).
-chacha20poly1305 = "0.10.1"
-# HMAC-SHA256 over "{timestamp}.{body}" for the webhook delivery signature. Held
-# at 0.12 so it pairs with the sha2 0.10 already pinned above (a 0.13 hmac would
-# pull a second sha2 line into the graph).
-hmac = "0.12"
-# The OS CSPRNG behind the webhook secret-wrap data key and its AEAD nonce. 0.2
-# is the line the sealed-PoE SDK already resolves, so promoting it to a direct
-# dependency adds no new crate to the lockfile.
-getrandom = "0.2"
+# than one-way hashed. The `zeroize` feature wipes the cipher's copy of the data
+# key when it is dropped; it is off by default.
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
+# HMAC-SHA256 over "{timestamp}.{body}" for the webhook delivery signature; 0.13
+# is the line that pairs with the sha2 0.11 above.
+hmac = { version = "0.13.0", features = ["zeroize"] }
+# The OS CSPRNG behind the webhook secret-wrap data key and its AEAD nonce, a
+# freshly generated wallet seed, and (as a `rand_core` generator) RSA key
+# generation and signing in the ANS-104 crate.
+getrandom = "0.4.4"
 
 # The gateway engine's Postgres substrate. sqlx 0.9 drives the job runtime,
 # durable events, and namespaced migrations. The feature set pins:
@@ -89,7 +78,7 @@ getrandom = "0.2"
 #     schema instead of `public`.
 #   - rust_decimal: maps the pricing margin's `numeric` column onto an exact
 #     128-bit decimal so a per-publish charge carries no binary-float rounding.
-sqlx = { version = "0.9", default-features = false, features = [
+sqlx = { version = "0.9.1", default-features = false, features = [
     "postgres",
     "runtime-tokio",
     "tls-rustls-ring",
@@ -101,7 +90,7 @@ sqlx = { version = "0.9", default-features = false, features = [
     "sqlx-toml",
     "rust_decimal",
 ] }
-tokio = { version = "1", features = [
+tokio = { version = "1.55.0", features = [
     "rt-multi-thread",
     "macros",
     "sync",
@@ -110,27 +99,27 @@ tokio = { version = "1", features = [
 ] }
 # The application binary parses its on-disk configuration (network, band,
 # cadences, secrets paths) from a TOML file layered with environment overrides.
-toml = "1"
+toml = "1.2.3"
 # A formatting `tracing` subscriber for the binary's structured logs. The library
 # crates only emit `tracing` events; the binary is the one process that installs a
 # subscriber to render them.
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
 # Ergonomic error context in the binary's startup/assembly path, where a failure
 # is reported to an operator rather than matched on. The library crates keep their
 # typed `Error`; only the binary uses `anyhow`.
-anyhow = "1"
+anyhow = "1.0.105"
 # Cron-expression parsing for the in-process scheduler. croner evaluates the
 # next occurrence in UTC, which the scheduler uses as the deterministic tick id.
-croner = "3"
+croner = "5.1.0"
 # UUIDv7 primary keys: time-ordered so a B-tree index on the key tracks
 # insertion order, which keeps the claim ORDER BY cheap.
-uuid = { version = "1", features = ["v7", "serde"] }
-chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
-tracing = "0.1"
+uuid = { version = "1.29.3", features = ["v7", "serde"] }
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "serde"] }
+tracing = "0.1.45"
 # Exact fixed-point decimal for the pricing margin and the money math that derives
 # a publish quote's service cost; pinned to the 1.x line sqlx 0.9 maps `numeric`
 # columns onto so a single rust_decimal resolves across the workspace.
-rust_decimal = "1"
+rust_decimal = "1.43.0"
 
 # The HTTP plane. axum is the router/handler framework the data-plane API is
 # built on; tower supplies the middleware abstraction (auth, rate-limit,
@@ -138,31 +127,38 @@ rust_decimal = "1"
 # layers. The router factory is exported from the engine crate so an embedding
 # application can mount it beside its own routes; the binary mounts it under the
 # same supervised JoinSet as the background plane.
-axum = { version = "0.8", features = ["macros", "multipart"] }
-tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["trace", "request-id", "cors", "timeout"] }
+axum = { version = "0.8.9", features = ["macros", "multipart"] }
+tower = { version = "0.5.3", features = ["util"] }
+tower-http = { version = "0.7.1", features = ["trace", "request-id", "cors", "timeout"] }
 # A tower service that streams a multipart body without buffering the whole
 # request in memory: the uploads route reads each part with a rolling hash and a
 # byte ceiling, so a multi-gigabyte content blob never lands in RAM at once.
-futures-util = "0.3"
+futures-util = "0.3.34"
 # Constant-time byte comparison for the API-key full-hash check, so a timing
 # side channel cannot leak how many leading bytes of a guessed key matched.
-subtle = "2"
+subtle = "2.6.1"
 # Crockford base32 for the wire id codec (`poe_<base32-of-uuid>` and the API key
 # secret) — the same alphabet the published SDK ids use.
-data-encoding = "2"
-# Tmpfs-backed staging for content uploads. The uploads route streams each
-# multipart part into a named temporary file (rolling-hashed as it goes), so a
-# multi-gigabyte blob is never buffered in memory; the file is removed when its
-# guard drops, even on an error path.
-tempfile = "3"
+data-encoding = "2.11.1"
+# Staging for content uploads. The uploads route streams each multipart part into a
+# named temporary file (rolling-hashed as it goes), so a multi-gigabyte blob is never
+# buffered in memory; the file is removed when its guard drops, even on an error path.
+tempfile = "3.27.0"
+# The free space of the disk uploads are staged on (statvfs), which the standard
+# library does not expose.
+rustix = { version = "1.1.7", features = ["fs"] }
 
 # The number-theory and KDF hot loops are unusably slow at opt-level 0:
-# generating a 4096-bit RSA key (num-bigint-dig's prime search) takes minutes,
-# and one scrypt pass over the operator keyring takes tens of seconds. Both run
-# under ordinary `cargo test`, so these dependencies are compiled optimized even
-# in the dev profile; workspace code is unaffected.
-[profile.dev.package.num-bigint-dig]
+# generating a 4096-bit RSA key (the prime search and the big-integer
+# arithmetic under it) takes minutes, and one scrypt pass over the operator
+# keyring takes tens of seconds. Both run under ordinary `cargo test`, so these
+# dependencies are compiled optimized even in the dev profile; workspace code is
+# unaffected.
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+[profile.dev.package.crypto-primes]
+opt-level = 3
+[profile.dev.package.rsa]
 opt-level = 3
 [profile.dev.package.scrypt]
 opt-level = 3

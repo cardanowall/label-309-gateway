@@ -18,14 +18,15 @@
 //! binary sources it; when neither is set and stdin is a terminal, the command
 //! prompts interactively with echo off. Writes are atomic (a temp file in the
 //! keyring's directory, then a rename) with owner-only permissions on Unix, so
-//! a crash mid-write can never leave a truncated keyring behind.
+//! a crash mid-write can never leave a truncated keyring behind. Commands that
+//! change the same keyring take turns, so none overwrites the key of another.
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use gateway_core::wallet::config::Network;
-use gateway_core::wallet::keyring_edit::KeyringEditor;
+use gateway_core::wallet::keyring_edit::{EntrySummary, KeyringEditor};
 use zeroize::Zeroizing;
 
 use crate::config;
@@ -96,6 +97,7 @@ fn add_cardano(args: &[String]) -> Result<()> {
     let label = parsed.get("--label").unwrap_or("primary");
 
     let passphrase = existing_passphrase()?;
+    let _turn = take_turn(&path)?;
     let mut editor = load_editor(&path, &passphrase)?;
     let summary = if parsed.has("--secret-stdin") {
         let secret = read_secret_from_stdin("a CIP-5 signing key (ed25519_sk1…)")?;
@@ -128,6 +130,7 @@ fn add_arweave(args: &[String]) -> Result<()> {
     let label = parsed.get("--label").unwrap_or("storage");
 
     let passphrase = existing_passphrase()?;
+    let _turn = take_turn(&path)?;
     let mut editor = load_editor(&path, &passphrase)?;
     let summary = match parsed.get("--jwk") {
         Some(jwk_path) => {
@@ -167,6 +170,7 @@ fn add_webhook_wrap(args: &[String]) -> Result<()> {
     let label = parsed.get("--label").unwrap_or("webhook-wrap");
 
     let passphrase = existing_passphrase()?;
+    let _turn = take_turn(&path)?;
     let mut editor = load_editor(&path, &passphrase)?;
     let summary = editor
         .generate_webhook_wrap(label)
@@ -212,9 +216,10 @@ fn inspect(args: &[String]) -> Result<()> {
 }
 
 /// Remove one entry by its stable identity: `--address` for a signing key,
-/// `--key-id` for a webhook-wrap key.
+/// `--key-id` for a webhook-wrap key. Nothing brings the key back, so this is
+/// done only for a confirmation.
 fn remove(args: &[String]) -> Result<()> {
-    let parsed = Args::parse(args, &["--path", "--address", "--key-id"], &[])?;
+    let parsed = Args::parse(args, &["--path", "--address", "--key-id"], &["--yes"])?;
     let path = parsed.path()?;
     let identity = match (parsed.get("--address"), parsed.get("--key-id")) {
         (Some(_), Some(_)) => bail!("pass exactly one of --address or --key-id"),
@@ -226,8 +231,12 @@ fn remove(args: &[String]) -> Result<()> {
     };
 
     let passphrase = existing_passphrase()?;
+    let _turn = take_turn(&path)?;
     let mut editor = load_editor(&path, &passphrase)?;
     let summary = editor.remove(identity).context("removing the entry")?;
+    if !parsed.has("--yes") {
+        confirm_removal(&summary)?;
+    }
     save_keyring(&path, &editor, &passphrase)?;
 
     println!("keyring remove complete");
@@ -241,6 +250,29 @@ fn remove(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Have the operator say on the terminal that the key may be lost.
+fn confirm_removal(key: &EntrySummary) -> Result<()> {
+    eprintln!(
+        "This deletes the {} key {:?} ({}).",
+        key.kind.as_str(),
+        key.label,
+        key.identity
+    );
+    eprintln!("Without a copy of it, what is left at its address or sealed under it is lost.");
+    if !std::io::stdin().is_terminal() {
+        bail!("nothing was removed: pass --yes, or run interactively on a terminal");
+    }
+    eprint!("Type yes to go on: ");
+    let mut answer = String::new();
+    std::io::stdin()
+        .read_line(&mut answer)
+        .context("reading the answer from the terminal")?;
+    if answer.trim() != "yes" {
+        bail!("nothing was removed");
+    }
+    Ok(())
+}
+
 /// Re-encrypt the keyring under a new passphrase. The current passphrase comes
 /// from the normal sourcing; the new one from `GATEWAY_KEYRING_NEW_PASSPHRASE`
 /// (or its `_FILE` twin), or an interactive confirmed prompt.
@@ -249,6 +281,7 @@ fn change_passphrase(args: &[String]) -> Result<()> {
     let path = parsed.path()?;
 
     let current = existing_passphrase()?;
+    let _turn = take_turn(&path)?;
     let editor = load_editor(&path, &current)?;
     let next = new_passphrase()?;
     let ciphertext = editor
@@ -364,6 +397,37 @@ fn prompt_passphrase(
 // File handling.
 // ---------------------------------------------------------------------------
 
+/// Wait until no other command is changing a keyring in the directory of `path`, and keep the
+/// others waiting for as long as the returned value lives.
+///
+/// A change writes the whole file anew from what was read, so two at a time would lose the
+/// key that one of them has already told the address of. The lock is on the directory, since
+/// every change replaces the file itself. Some network file systems have no locks, and there
+/// it is left to the operator.
+fn take_turn(path: &Path) -> Result<std::fs::File> {
+    let dir = directory_of(path);
+    let turn = std::fs::File::open(dir).with_context(|| format!("opening {}", dir.display()))?;
+    let locked = turn.try_lock().or_else(|e| match e {
+        std::fs::TryLockError::WouldBlock => {
+            eprintln!("another command is changing the keyring; waiting for it to end");
+            turn.lock()
+        }
+        std::fs::TryLockError::Error(e) => Err(e),
+    });
+    if let Err(e) = locked {
+        eprintln!("make sure that no other command changes the keyring meanwhile: {e}");
+    }
+    Ok(turn)
+}
+
+/// The directory a file is in.
+fn directory_of(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
 /// Read and decrypt the keyring at `path` for editing. The editor's decrypt
 /// runs the same per-entry verification the serve-path unlock does.
 fn load_editor(path: &Path, passphrase: &str) -> Result<KeyringEditor> {
@@ -391,10 +455,7 @@ fn save_keyring(path: &Path, editor: &KeyringEditor, passphrase: &str) -> Result
 /// Unix, then renamed into place. `create_new` refuses to replace an existing
 /// file (the `init` guarantee), race-free at the rename.
 fn write_keyring(path: &Path, ciphertext: &[u8], create_new: bool) -> Result<()> {
-    let dir = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
+    let dir = directory_of(path);
     let mut temp = tempfile::Builder::new()
         .prefix(".keyring.")
         .tempfile_in(dir)
@@ -532,7 +593,7 @@ fn print_usage() {
     eprintln!("  add-arweave       --path <file> [--label <l>] [--jwk <jwk-file>]");
     eprintln!("  add-webhook-wrap  --path <file> [--label <l>]");
     eprintln!("  inspect           --path <file>");
-    eprintln!("  remove            --path <file> (--address <addr> | --key-id <id>)");
+    eprintln!("  remove            --path <file> (--address <addr> | --key-id <id>) [--yes]");
     eprintln!("  change-passphrase --path <file>");
     eprintln!();
     eprintln!("The keyring passphrase comes from GATEWAY_KEYRING_PASSPHRASE (or its _FILE");

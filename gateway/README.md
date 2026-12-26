@@ -45,8 +45,9 @@ min_canonical_count = 4
 [http]
 bind = "0.0.0.0:8080"
 problem_type_base = "https://errors.example/v1"
-ada_usd_micros = 500000
 margin_pct = 0.25
+
+[fx]
 EOF
 export GATEWAY_CONFIG=/etc/gateway/gateway.toml
 export GATEWAY_DATABASE_URL=postgres://user:pass@host/gateway
@@ -71,7 +72,7 @@ gateway storage bootstrap --backend turbo --label primary   # only with [storage
 
 # 6. Create an account, credit it, mint its api key.
 gateway admin account create
-gateway admin account fund <account_id> 10000000 "starter credit"   # $10
+gateway admin account fund <account_id> 10000000 "starter credit" starter-1   # $10
 gateway admin key create <account_id> poe:create,poe:read,account:read
 ```
 
@@ -107,7 +108,7 @@ keyring_path = "/etc/gateway/keyring.age"
 
 # Record byte-lengths the startup fee-stability check certifies the band
 # against. Must include the largest record you accept; see docs/operators.md.
-fee_shape_record_sizes = [1, 64, 65, 1024, 14000]
+fee_shape_record_sizes = [1, 64, 65, 1024]
 
 # The lovelace range a wallet UTxO must fall in to fund one publish; the wallet
 # loops groom funds into mid-band UTxOs. See docs/operators.md before changing.
@@ -132,9 +133,7 @@ bind = "0.0.0.0:8080"
 # does not need to be a served URL.
 problem_type_base = "https://errors.example/v1"
 
-# Static ADA->USD rate (micro-USD per ADA) and the quote markup (0.25 = 25%).
-# With [fx] present the live snapshot supersedes the static rate.
-ada_usd_micros = 500000
+# The quote markup over cost (0.25 = 25%).
 margin_pct = 0.25
 
 # Wall-clock ceiling (seconds) on an ordinary request. Streaming surfaces — the
@@ -157,7 +156,7 @@ sse_max_streams = 1024
 sse_max_streams_per_account = 32
 
 # Live FX: one refresh cron is the only oracle caller; every quote reads its
-# cached snapshot. Optional — delete to price from the static [http] rate.
+# cached snapshot. Required with [http], unless [static_rates] takes its place.
 # Coin prices (ADA/USD + AR/USD) come from keyless CoinPaprika by default — no
 # API key, no registration — so this whole section can be just `[fx]`.
 [fx]
@@ -173,6 +172,12 @@ refresh_schedule = "0 */15 * * * *"
 # this, quotes are refused (503) rather than priced at a stale rate. A ceiling,
 # not the refresh interval — a few missed ticks still serve the last snapshot.
 max_fx_snapshot_age_seconds = 3600
+
+# Fixed rates instead of [fx], for a test network without an oracle. Refused on
+# mainnet, and next to [fx].
+# [static_rates]
+# ada_usd_micros = 500000          # micro-USD per ADA
+# ar_usd_per_byte_femto = 20955000 # femto-USD per stored byte
 
 # Content storage. Optional — delete the section for a hash-only deployment
 # (uploads report unavailable; quotes skip storage pricing).
@@ -194,26 +199,28 @@ payment_url = "https://payment.ardrive.io"
 # per-byte price fallback oracle.
 gateway_url = "https://arweave.net"
 
-# Scratch dir streamed uploads pass through (tmpfs is fine), and the durable
-# dir staged content is promoted to (must survive a crash — never tmpfs).
+# The directory every upload is received in and sent from. Required, with no
+# default. It must survive a crash, so never tmpfs.
 #
-# Both paths must be WRITABLE BY THE CONTAINER'S RUNTIME USER. The published
-# image runs as a non-root user (uid 1001) and pre-creates + chowns
-# /var/lib/gateway to it, so the defaults below "just work" when that path is a
-# Docker volume (or any dir owned by uid 1001). If you point these at a CUSTOM
-# location — e.g. a host bind-mount owned by root — the gateway cannot create or
-# write the staging dirs and uploads fail; chown that path to uid 1001 (or keep
-# it under /var/lib/gateway). `durable_staging_dir` has no default and is
-# required, so it must always name a writable location.
-staging_dir = "/var/lib/gateway/staging"
+# It must be WRITABLE BY THE CONTAINER'S RUNTIME USER, or the gateway does not
+# start. The published image runs as a non-root user (uid 1001) and pre-creates +
+# chowns /var/lib/gateway to it, so the path below "just works" when that is a
+# Docker volume (or any dir owned by uid 1001). If you point it at a CUSTOM
+# location, e.g. a host bind-mount owned by root, chown that path to uid 1001.
 durable_staging_dir = "/var/lib/gateway/durable"
+
+# Content lands on this disk before it is paid for, so three limits guard it.
+# Uploads are refused (503) while they would leave less than this free (default
+# 5 GiB; 0 turns the check off).
+min_free_disk_bytes = 5368709120
+# What one account may have there in uploads under way (429 beyond it; default
+# 64 GiB). A single file is never larger than this either.
+max_staged_bytes_per_account = 68719476736
+# An upload that sends nothing for this many seconds is cut off (default 120).
+upload_idle_timeout_secs = 120
 
 # Uploads at or under this many bytes are stored free of charge (default 100 KiB).
 free_storage_bytes = 102400
-
-# Static per-byte storage rate (femto-USD per byte) quotes forecast storage
-# cost from. With [fx] present the live snapshot supersedes it.
-ar_usd_per_byte_femto = 20955000
 
 # Winc-credit housekeeping: the reconcile cron (the only winc network caller),
 # the credit floor below which uploads are refused, and the drift alert.
@@ -221,11 +228,12 @@ winc_refresh_schedule = "0 */5 * * * *"
 winc_safety_floor = 0
 winc_drift_alert_threshold = 0
 
-# Upload lifecycle clocks (seconds). The horizon and the lease must both
-# exceed the timeout — validated at load; see docs/operators.md.
+# Upload lifecycle clocks (seconds): how long a send to the provider may go
+# without progress, when an interrupted upload is picked up, and how soon a dead
+# process loses its claim on one.
 upload_timeout_secs = 300
 reconcile_horizon_secs = 900
-upload_claim_lease_ttl_secs = 360
+upload_claim_lease_ttl_secs = 120
 attempt_stuck_passes = 12
 
 # Resumable-upload sessions. Optional keys — the defaults shown fit under a
@@ -392,7 +400,7 @@ gateway admin account create
 gateway admin account list
 gateway admin account disable <account_id>
 gateway admin account enable  <account_id>
-gateway admin account fund    <account_id> <amount_usd_micros> <reason>
+gateway admin account fund    <account_id> <amount_usd_micros> <reason> <ref>
 gateway admin account clamp-debit <account_id> <amount_usd_micros> <reason> <ref>
 gateway admin account usage   <account_id>
 gateway admin account margin set   <account_id> <margin_pct>
@@ -414,6 +422,7 @@ gateway admin wallet grant-revoke <wallet_id> <grant_id>
 gateway admin storage source register     <label> <backend> <address> [scope] [scope_account_id]
 gateway admin storage source grant        <source_id> <service|operator|account> [account_id]
 gateway admin storage source grant-revoke <source_id> <grant_id>
+gateway admin storage source transfer     <source_id> <to_source_id>
 gateway admin storage source drain        <source_id>
 gateway admin storage sources
 gateway admin storage top-up          <ar_amount_winston> <idempotency_key> [funding_source_id]
@@ -421,7 +430,11 @@ gateway admin storage top-up-register <topup_id>
 gateway admin storage top-ups
 gateway admin storage funding
 gateway admin storage operator-balance
+gateway admin storage unsettled
+gateway admin storage close <attempt_id>
 gateway admin chain provider-usage [days]
+gateway admin chain stuck
+gateway admin chain replace <attempt_id>
 gateway admin pricing fx
 gateway admin webhook health
 gateway admin webhook create <url> [events,csv] [label]
@@ -462,8 +475,9 @@ mid-flight (broadcast or registration failure) is retried FORWARD with
 the cached roll-up across sources; `storage operator-balance` is the LIVE
 provider read (on-chain AR balance plus, on Turbo, the prepaid winc balance);
 `storage sources` lists the sources with their cached credit diagnostics; and
-`storage source drain` stops a source taking new charges while in-flight uploads
-settle.
+`storage source transfer` lets the uploads of one source draw from another, after
+which `storage source drain` takes the first one out of service while in-flight
+uploads settle.
 
 The remaining commands are day-2 diagnostics and pricing/webhook control:
 `account usage` reads an account's counters, `account margin set`/`unset` push a

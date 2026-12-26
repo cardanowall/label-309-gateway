@@ -22,12 +22,10 @@ use gateway_core::ledger::journal::{
     insert_ledger_entry, load_balance_micros, register_kind, LedgerEntry,
 };
 use gateway_core::ledger::quote::{
-    consume_quote, create_quote, expire_stale_quotes, ConsumeOutcome, ConsumeRejection,
-    FixedMarginHook, FxSnapshot, MarginResolution, PricingHook, Quote, QuoteRequest,
-    MAX_QUOTE_RECORD_BYTES,
+    consume_quote, create_quote, ConsumeOutcome, ConsumeRejection, FxSnapshot, MarginResolution,
+    Quote, QuoteRequest, MAX_QUOTE_RECORD_BYTES,
 };
 use gateway_core::testsupport::TestDb;
-use gateway_core::Result;
 use rust_decimal::Decimal;
 use serde_json::json;
 use uuid::Uuid;
@@ -82,57 +80,48 @@ fn fx() -> FxSnapshot {
 /// size guard (which has its own dedicated tests).
 const QUOTED_RECORD_BYTES: u32 = 200;
 
-/// A quote request for `network_lovelace` against an account, no storage.
+/// A markup of `percent`, with where it came from.
+fn margin(percent: i64, source: &str) -> MarginResolution {
+    MarginResolution {
+        margin_pct: Decimal::new(percent, 2),
+        margin_source: source.to_string(),
+    }
+}
+
+/// A quote request for `network_lovelace` against an account, no storage and no markup.
 fn request(account_id: Uuid, network_lovelace: u64) -> QuoteRequest {
     QuoteRequest {
         account_id,
         record_bytes: QUOTED_RECORD_BYTES,
         recipient_count: 0,
-        file_bytes_total: 0,
+        file_sizes: Vec::new(),
         free_storage_bytes: gateway_core::ledger::quote::DEFAULT_FREE_STORAGE_BYTES,
         network_lovelace,
         fx: fx(),
         fx_age_seconds: 0,
+        margin: margin(0, "test"),
         request_id: Some(Uuid::now_v7()),
     }
 }
 
-/// A pricing hook that records the COGS it was asked to price and returns a fixed
-/// margin with a distinctive source, so a test can prove the hook ran and its
-/// resolution was persisted.
-struct RecordingHook {
-    margin_pct: Decimal,
-    source: String,
-}
-
-impl PricingHook for RecordingHook {
-    async fn resolve_margin(
-        &self,
-        _account_id: Uuid,
-        _cogs_usd_micros: i64,
-    ) -> Result<MarginResolution> {
-        Ok(MarginResolution {
-            margin_pct: self.margin_pct,
-            margin_source: self.source.clone(),
-        })
-    }
-}
-
-/// `create_quote` computes the COGS, applies the hook margin, and persists the
-/// single durable row carrying the margin and its source.
+/// `create_quote` prices the publish with the account's markup and persists the single
+/// durable row carrying the markup and its source.
 #[tokio::test]
-async fn create_quote_persists_the_hook_margin_and_source() {
+async fn create_quote_persists_the_margin_and_its_source() {
     let db = TestDb::fresh().await.expect("test database");
     let op = seed_operator(&db.pool).await;
-    let account_id = create_account(&db.pool, op).await.expect("account");
+    let account_id = create_account(&db.pool, op, None)
+        .await
+        .expect("account")
+        .account_id;
 
-    let hook = RecordingHook {
-        margin_pct: Decimal::new(25, 2), // 25%
-        source: "tier:partner".to_string(),
+    // 2 ADA fee at $0.50/ADA = 1_000_000 micro-USD; 25% margin = 250_000 service; total
+    // 1_250_000.
+    let request = QuoteRequest {
+        margin: margin(25, "tier:partner"),
+        ..request(account_id, 2_000_000)
     };
-    // 2 ADA fee at $0.50/ADA = 1_000_000 micro-USD COGS; 25% margin = 250_000
-    // service; total 1_250_000.
-    let quote = create_quote(&db.pool, &hook, &request(account_id, 2_000_000))
+    let quote = create_quote(&db.pool, &request)
         .await
         .expect("create quote");
 
@@ -165,16 +154,15 @@ async fn create_quote_persists_the_hook_margin_and_source() {
 async fn consume_charges_once_binds_the_record_and_stamps_the_quote() {
     let db = TestDb::fresh().await.expect("test database");
     let op = seed_operator(&db.pool).await;
-    let account_id = create_account(&db.pool, op).await.expect("account");
+    let account_id = create_account(&db.pool, op, None)
+        .await
+        .expect("account")
+        .account_id;
     fund(&db.pool, account_id, 5_000_000).await;
 
-    let quote = create_quote(
-        &db.pool,
-        &FixedMarginHook::new(Decimal::ZERO),
-        &request(account_id, 2_000_000),
-    )
-    .await
-    .expect("quote"); // total = 1_000_000
+    let quote = create_quote(&db.pool, &request(account_id, 2_000_000))
+        .await
+        .expect("quote"); // total = 1_000_000
 
     let record = Uuid::now_v7();
     let req = Uuid::now_v7();
@@ -232,17 +220,16 @@ async fn consume_charges_once_binds_the_record_and_stamps_the_quote() {
 async fn an_unaffordable_consume_leaves_nothing() {
     let db = TestDb::fresh().await.expect("test database");
     let op = seed_operator(&db.pool).await;
-    let account_id = create_account(&db.pool, op).await.expect("account");
+    let account_id = create_account(&db.pool, op, None)
+        .await
+        .expect("account")
+        .account_id;
     // Fund with less than the quote total.
     fund(&db.pool, account_id, 500_000).await;
 
-    let quote = create_quote(
-        &db.pool,
-        &FixedMarginHook::new(Decimal::ZERO),
-        &request(account_id, 2_000_000),
-    )
-    .await
-    .expect("quote"); // total = 1_000_000 > 500_000 funded
+    let quote = create_quote(&db.pool, &request(account_id, 2_000_000))
+        .await
+        .expect("quote"); // total = 1_000_000 > 500_000 funded
 
     let record = Uuid::now_v7();
     let outcome = consume_quote(
@@ -299,16 +286,15 @@ async fn an_unaffordable_consume_leaves_nothing() {
 async fn double_consume_of_one_quote() {
     let db = TestDb::fresh().await.expect("test database");
     let op = seed_operator(&db.pool).await;
-    let account_id = create_account(&db.pool, op).await.expect("account");
+    let account_id = create_account(&db.pool, op, None)
+        .await
+        .expect("account")
+        .account_id;
     fund(&db.pool, account_id, 5_000_000).await;
 
-    let quote = create_quote(
-        &db.pool,
-        &FixedMarginHook::new(Decimal::ZERO),
-        &request(account_id, 2_000_000),
-    )
-    .await
-    .expect("quote"); // total 1_000_000
+    let quote = create_quote(&db.pool, &request(account_id, 2_000_000))
+        .await
+        .expect("quote"); // total 1_000_000
 
     let record = Uuid::now_v7();
     assert!(matches!(
@@ -370,23 +356,18 @@ async fn double_consume_of_one_quote() {
 async fn two_quotes_cannot_bind_the_same_record() {
     let db = TestDb::fresh().await.expect("test database");
     let op = seed_operator(&db.pool).await;
-    let account_id = create_account(&db.pool, op).await.expect("account");
+    let account_id = create_account(&db.pool, op, None)
+        .await
+        .expect("account")
+        .account_id;
     fund(&db.pool, account_id, 10_000_000).await;
 
-    let q1 = create_quote(
-        &db.pool,
-        &FixedMarginHook::new(Decimal::ZERO),
-        &request(account_id, 2_000_000),
-    )
-    .await
-    .expect("quote 1");
-    let q2 = create_quote(
-        &db.pool,
-        &FixedMarginHook::new(Decimal::ZERO),
-        &request(account_id, 2_000_000),
-    )
-    .await
-    .expect("quote 2");
+    let q1 = create_quote(&db.pool, &request(account_id, 2_000_000))
+        .await
+        .expect("quote 1");
+    let q2 = create_quote(&db.pool, &request(account_id, 2_000_000))
+        .await
+        .expect("quote 2");
 
     let record = Uuid::now_v7();
     assert!(matches!(
@@ -437,97 +418,21 @@ async fn two_quotes_cannot_bind_the_same_record() {
     assert_eq!(q2_status, "pending");
 }
 
-/// The expiry job flips pending quotes past their TTL to `expired` and leaves
-/// fresh ones and already-consumed ones alone. A subsequently consumed-then-stale
-/// quote is not re-expired.
-#[tokio::test]
-async fn expire_job_flips_only_stale_pending_quotes() {
-    let db = TestDb::fresh().await.expect("test database");
-    let op = seed_operator(&db.pool).await;
-    let account_id = create_account(&db.pool, op).await.expect("account");
-    fund(&db.pool, account_id, 5_000_000).await;
-
-    // A fresh pending quote (long TTL) and a consumed quote both survive.
-    let fresh = create_quote(
-        &db.pool,
-        &FixedMarginHook::new(Decimal::ZERO),
-        &request(account_id, 2_000_000),
-    )
-    .await
-    .expect("fresh quote");
-    let consumed = create_quote(
-        &db.pool,
-        &FixedMarginHook::new(Decimal::ZERO),
-        &request(account_id, 2_000_000),
-    )
-    .await
-    .expect("to-consume quote");
-    consume_quote(
-        &db.pool,
-        consumed.id,
-        account_id,
-        Uuid::now_v7(),
-        QUOTED_RECORD_BYTES,
-        None,
-    )
-    .await
-    .expect("consume");
-
-    // A pending quote backdated past its TTL is the only one that should flip.
-    let stale = create_quote(
-        &db.pool,
-        &FixedMarginHook::new(Decimal::ZERO),
-        &request(account_id, 2_000_000),
-    )
-    .await
-    .expect("stale quote");
-    sqlx::query(
-        "UPDATE cw_core.publish_quote SET expires_at = now() - interval '1 minute' WHERE id = $1",
-    )
-    .bind(stale.id)
-    .execute(&db.pool)
-    .await
-    .expect("backdate the stale quote");
-
-    let expired = expire_stale_quotes(&db.pool).await.expect("expire pass");
-    assert_eq!(expired, 1, "exactly the one stale pending quote flips");
-
-    let status = |id: Uuid| {
-        let pool = db.pool.clone();
-        async move {
-            sqlx::query_scalar::<_, String>(
-                "SELECT status FROM cw_core.publish_quote WHERE id = $1",
-            )
-            .bind(id)
-            .fetch_one(&pool)
-            .await
-            .expect("read status")
-        }
-    };
-    assert_eq!(status(stale.id).await, "expired");
-    assert_eq!(status(fresh.id).await, "pending");
-    assert_eq!(status(consumed.id).await, "consumed");
-
-    // A second pass flips nothing more.
-    assert_eq!(expire_stale_quotes(&db.pool).await.expect("second pass"), 0);
-}
-
 /// A consume re-checks expiry under the row lock: a quote that lapsed between
 /// creation and consume is rejected as `Expired`, not charged.
 #[tokio::test]
 async fn consume_rejects_a_quote_that_lapsed() {
     let db = TestDb::fresh().await.expect("test database");
     let op = seed_operator(&db.pool).await;
-    let account_id = create_account(&db.pool, op).await.expect("account");
+    let account_id = create_account(&db.pool, op, None)
+        .await
+        .expect("account")
+        .account_id;
     fund(&db.pool, account_id, 5_000_000).await;
 
-    let quote = create_quote(
-        &db.pool,
-        &FixedMarginHook::new(Decimal::ZERO),
-        &request(account_id, 2_000_000),
-    )
-    .await
-    .expect("quote");
+    let quote = create_quote(&db.pool, &request(account_id, 2_000_000))
+        .await
+        .expect("quote");
     sqlx::query(
         "UPDATE cw_core.publish_quote SET expires_at = now() - interval '1 second' WHERE id = $1",
     )
@@ -562,17 +467,19 @@ async fn consume_rejects_a_quote_that_lapsed() {
 async fn consume_is_scoped_to_the_owning_account() {
     let db = TestDb::fresh().await.expect("test database");
     let op = seed_operator(&db.pool).await;
-    let owner = create_account(&db.pool, op).await.expect("owner");
-    let other = create_account(&db.pool, op).await.expect("other");
+    let owner = create_account(&db.pool, op, None)
+        .await
+        .expect("owner")
+        .account_id;
+    let other = create_account(&db.pool, op, None)
+        .await
+        .expect("other")
+        .account_id;
     fund(&db.pool, owner, 5_000_000).await;
 
-    let quote = create_quote(
-        &db.pool,
-        &FixedMarginHook::new(Decimal::ZERO),
-        &request(owner, 2_000_000),
-    )
-    .await
-    .expect("quote");
+    let quote = create_quote(&db.pool, &request(owner, 2_000_000))
+        .await
+        .expect("quote");
 
     assert_eq!(
         consume_quote(
@@ -596,16 +503,15 @@ async fn concurrent_consume_of_one_quote_has_a_single_winner() {
     let db = TestDb::fresh().await.expect("test database");
     let pool = Arc::new(db.pool_with(8).await.expect("wide pool"));
     let op = seed_operator(pool.as_ref()).await;
-    let account_id = create_account(pool.as_ref(), op).await.expect("account");
+    let account_id = create_account(pool.as_ref(), op, None)
+        .await
+        .expect("account")
+        .account_id;
     fund(pool.as_ref(), account_id, 5_000_000).await;
 
-    let quote = create_quote(
-        pool.as_ref(),
-        &FixedMarginHook::new(Decimal::ZERO),
-        &request(account_id, 2_000_000),
-    )
-    .await
-    .expect("quote");
+    let quote = create_quote(pool.as_ref(), &request(account_id, 2_000_000))
+        .await
+        .expect("quote");
 
     // Both racers consume for the SAME record, so the loser's path is the
     // already-consumed-for-this-record idempotent branch rather than an error;
@@ -695,31 +601,34 @@ async fn seed_submitting_record(pool: &sqlx::PgPool, operator_id: Uuid, account_
 async fn publish_debit_and_refund_exclude_storage() {
     let db = TestDb::fresh().await.expect("test database");
     let op = seed_operator(&db.pool).await;
-    let account_id = create_account(&db.pool, op).await.expect("account");
+    let account_id = create_account(&db.pool, op, None)
+        .await
+        .expect("account")
+        .account_id;
     fund(&db.pool, account_id, 10_000_000).await;
 
     // A quote with all three components nonzero and distinct so storage cannot
-    // hide inside network or service. Bytes are charged only beyond the free
-    // window (DEFAULT_FREE_STORAGE_BYTES = 102_400):
-    //   network: 2 ADA at $0.50/ADA               = 1_000_000 micro-USD
-    //   storage: (200_000 - 102_400) bytes at 1e9 femto-USD/byte
-    //            = 97_600 micro-USD
-    //   COGS = 1_097_600; 25% margin -> service   = 274_400
-    //   total = 1_372_000
+    // hide inside network or service. Every file has the free window
+    // (DEFAULT_FREE_STORAGE_BYTES = 102_400) for itself, and each cost has the 25%
+    // markup on it:
+    //   network: 2 ADA at $0.50/ADA = 1_000_000 micro-USD, service 250_000
+    //   storage: 97_600 and 2_400 bytes beyond the window at 1e9 femto-USD/byte,
+    //            and a file within it = 122_000 + 3_000
+    //   total = 1_375_000
     let mut fx = fx();
     fx.ar_usd_per_byte_femto = 1_000_000_000;
     let quote = create_quote(
         &db.pool,
-        &FixedMarginHook::new(Decimal::new(25, 2)),
         &QuoteRequest {
             account_id,
             record_bytes: QUOTED_RECORD_BYTES,
             recipient_count: 0,
-            file_bytes_total: 200_000,
+            file_sizes: vec![200_000, 104_800, 90_000],
             free_storage_bytes: gateway_core::ledger::quote::DEFAULT_FREE_STORAGE_BYTES,
             network_lovelace: 2_000_000,
             fx,
             fx_age_seconds: 0,
+            margin: margin(25, "test"),
             request_id: Some(Uuid::now_v7()),
         },
     )
@@ -727,11 +636,11 @@ async fn publish_debit_and_refund_exclude_storage() {
     .expect("quote");
 
     assert_eq!(quote.network_usd_micros, 1_000_000);
-    assert_eq!(quote.storage_usd_micros, 97_600, "storage is nonzero");
-    assert_eq!(quote.service_usd_micros, 274_400);
-    assert_eq!(quote.total_usd_micros, 1_372_000);
+    assert_eq!(quote.storage_usd_micros, 125_000);
+    assert_eq!(quote.service_usd_micros, 250_000);
+    assert_eq!(quote.total_usd_micros, 1_375_000);
     let publish_charge = quote.network_usd_micros + quote.service_usd_micros;
-    assert_eq!(publish_charge, 1_274_400);
+    assert_eq!(publish_charge, 1_250_000);
 
     let record = seed_submitting_record(&db.pool, op, account_id).await;
     let outcome = consume_quote(
@@ -821,6 +730,74 @@ async fn publish_debit_and_refund_exclude_storage() {
     );
 }
 
+/// A quote issued before the upload charged the markup on its storage has that markup in the
+/// service fee, and a publish would take it a second time. The migration moves it, keeping
+/// the total, and leaves the quotes that are history as they were charged.
+#[tokio::test]
+async fn the_quotes_in_flight_are_brought_to_the_split_the_upload_charges_by() {
+    let db = TestDb::fresh().await.expect("test database");
+    let op = seed_operator(&db.pool).await;
+    let account_id = create_account(&db.pool, op, None)
+        .await
+        .expect("account")
+        .account_id;
+    sqlx::query(
+        "ALTER TABLE cw_core.storage_upload_attempt \
+           DROP COLUMN service_usd_micros, DROP COLUMN margin_pct",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("the schema before");
+
+    // The fee of the last one was taken at 0.33325, which its row has as 0.3333.
+    let mut quotes = Vec::new();
+    for (status, storage, margin_pct, service) in [
+        ("pending", 97_600_i64, Decimal::new(25, 2), 274_400_i64),
+        ("consumed", 97_600, Decimal::new(25, 2), 274_400),
+        ("pending", 0, Decimal::new(33_325, 5), 333_250),
+    ] {
+        let quote = create_quote(&db.pool, &request(account_id, 2_000_000))
+            .await
+            .expect("quote");
+        sqlx::query(
+            "UPDATE cw_core.publish_quote \
+                SET status = $2, storage_usd_micros = $3, margin_pct = $4, \
+                    service_usd_micros = $5, total_usd_micros = 1000000 + $3 + $5 \
+              WHERE id = $1",
+        )
+        .bind(quote.id)
+        .bind(status)
+        .bind(storage)
+        .bind(margin_pct)
+        .bind(service)
+        .execute(&db.pool)
+        .await
+        .expect("a quote as it was issued");
+        quotes.push(quote.id);
+    }
+
+    sqlx::raw_sql(include_str!("../migrations/0013_storage_service_fee.sql"))
+        .execute(&db.pool)
+        .await
+        .expect("migrate");
+
+    for (id, expected) in quotes.into_iter().zip([
+        (122_000_i64, 250_000_i64, 1_372_000_i64),
+        (97_600, 274_400, 1_372_000),
+        (0, 333_250, 1_333_250),
+    ]) {
+        let split: (i64, i64, i64) = sqlx::query_as(
+            "SELECT storage_usd_micros, service_usd_micros, total_usd_micros \
+             FROM cw_core.publish_quote WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await
+        .expect("read the quote");
+        assert_eq!(split, expected);
+    }
+}
+
 // ===========================================================================
 // The fixed-price size contract: a quote prices a SPECIFIC record size, and a
 // publish of a larger record is refused before any debit. Without this guard an
@@ -835,11 +812,12 @@ fn sized_request(account_id: Uuid, record_bytes: u32) -> QuoteRequest {
         account_id,
         record_bytes,
         recipient_count: 0,
-        file_bytes_total: 0,
+        file_sizes: Vec::new(),
         free_storage_bytes: gateway_core::ledger::quote::DEFAULT_FREE_STORAGE_BYTES,
         network_lovelace: 2_000_000,
         fx: fx(),
         fx_age_seconds: 0,
+        margin: margin(0, "test"),
         request_id: Some(Uuid::now_v7()),
     }
 }
@@ -866,17 +844,16 @@ async fn publish_debit_count(pool: &sqlx::PgPool, account_id: Uuid) -> i64 {
 async fn consume_rejects_a_record_larger_than_quoted() {
     let db = TestDb::fresh().await.expect("test database");
     let op = seed_operator(&db.pool).await;
-    let account_id = create_account(&db.pool, op).await.expect("account");
+    let account_id = create_account(&db.pool, op, None)
+        .await
+        .expect("account")
+        .account_id;
     fund(&db.pool, account_id, 5_000_000).await;
 
     // Quote for a tiny one-byte record; the price is the network fee (1_000_000).
-    let quote = create_quote(
-        &db.pool,
-        &FixedMarginHook::new(Decimal::ZERO),
-        &sized_request(account_id, 1),
-    )
-    .await
-    .expect("quote for one byte");
+    let quote = create_quote(&db.pool, &sized_request(account_id, 1))
+        .await
+        .expect("quote for one byte");
 
     // Attempt to publish a much larger record under the one-byte quote.
     let record = seed_submitting_record(&db.pool, op, account_id).await;
@@ -918,16 +895,15 @@ async fn consume_rejects_a_record_larger_than_quoted() {
 async fn consume_accepts_a_record_at_the_quoted_size() {
     let db = TestDb::fresh().await.expect("test database");
     let op = seed_operator(&db.pool).await;
-    let account_id = create_account(&db.pool, op).await.expect("account");
+    let account_id = create_account(&db.pool, op, None)
+        .await
+        .expect("account")
+        .account_id;
     fund(&db.pool, account_id, 5_000_000).await;
 
-    let quote = create_quote(
-        &db.pool,
-        &FixedMarginHook::new(Decimal::ZERO),
-        &sized_request(account_id, 1_024),
-    )
-    .await
-    .expect("quote for 1024 bytes");
+    let quote = create_quote(&db.pool, &sized_request(account_id, 1_024))
+        .await
+        .expect("quote for 1024 bytes");
 
     let record = seed_submitting_record(&db.pool, op, account_id).await;
     let outcome = consume_quote(&db.pool, quote.id, account_id, record, 1_024, None)
@@ -955,17 +931,16 @@ async fn consume_accepts_a_record_at_the_quoted_size() {
 async fn consume_accepts_a_record_smaller_than_quoted() {
     let db = TestDb::fresh().await.expect("test database");
     let op = seed_operator(&db.pool).await;
-    let account_id = create_account(&db.pool, op).await.expect("account");
+    let account_id = create_account(&db.pool, op, None)
+        .await
+        .expect("account")
+        .account_id;
     fund(&db.pool, account_id, 5_000_000).await;
 
     // Quote priced for a large record (full price), then publish a tiny one.
-    let quote = create_quote(
-        &db.pool,
-        &FixedMarginHook::new(Decimal::ZERO),
-        &sized_request(account_id, 10_000),
-    )
-    .await
-    .expect("quote for 10000 bytes");
+    let quote = create_quote(&db.pool, &sized_request(account_id, 10_000))
+        .await
+        .expect("quote for 10000 bytes");
 
     let record = seed_submitting_record(&db.pool, op, account_id).await;
     let outcome = consume_quote(&db.pool, quote.id, account_id, record, 16, None)
@@ -992,11 +967,13 @@ async fn consume_accepts_a_record_smaller_than_quoted() {
 async fn create_quote_rejects_a_record_over_the_cap() {
     let db = TestDb::fresh().await.expect("test database");
     let op = seed_operator(&db.pool).await;
-    let account_id = create_account(&db.pool, op).await.expect("account");
+    let account_id = create_account(&db.pool, op, None)
+        .await
+        .expect("account")
+        .account_id;
 
     let err = create_quote(
         &db.pool,
-        &FixedMarginHook::new(Decimal::ZERO),
         &sized_request(account_id, MAX_QUOTE_RECORD_BYTES + 1),
     )
     .await
@@ -1023,15 +1000,14 @@ async fn create_quote_rejects_a_record_over_the_cap() {
 async fn create_quote_accepts_a_record_at_the_cap() {
     let db = TestDb::fresh().await.expect("test database");
     let op = seed_operator(&db.pool).await;
-    let account_id = create_account(&db.pool, op).await.expect("account");
+    let account_id = create_account(&db.pool, op, None)
+        .await
+        .expect("account")
+        .account_id;
 
-    let quote = create_quote(
-        &db.pool,
-        &FixedMarginHook::new(Decimal::ZERO),
-        &sized_request(account_id, MAX_QUOTE_RECORD_BYTES),
-    )
-    .await
-    .expect("a quote at the cap is accepted");
+    let quote = create_quote(&db.pool, &sized_request(account_id, MAX_QUOTE_RECORD_BYTES))
+        .await
+        .expect("a quote at the cap is accepted");
 
     let persisted_bytes: i32 =
         sqlx::query_scalar("SELECT record_bytes FROM cw_core.publish_quote WHERE id = $1")

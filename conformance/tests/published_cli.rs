@@ -1,9 +1,9 @@
 //! Conformance: drive the PUBLISHED `cardanowall` CLI against a booted gateway.
 //!
 //! The CLI is the third published artifact (crates.io `cardanowall-cli`, bin
-//! `cardanowall`). This leg drives the EXACT installed binary (a `cargo install
-//! cardanowall-cli --version 0.8.0`), so a wire regression in the gateway breaks
-//! the real CLI a third party would run.
+//! `cardanowall`). This leg drives the EXACT installed binary (the release the
+//! gate `cargo install`s; the leg logs the version it resolved), so a wire
+//! regression in the gateway breaks the real CLI a third party would run.
 //!
 //! Two legs:
 //!
@@ -27,17 +27,22 @@ use conformance::BootedGateway;
 
 /// Resolve the published CLI binary: an explicit `CARDANOWALL_CLI_BIN` path wins,
 /// else `cardanowall` on PATH. Returns `None` when neither runs.
+///
+/// Logs the version the binary reports, so a run's output names the exact
+/// published release the leg drove rather than leaving it implicit in PATH.
 async fn cli_bin() -> Option<String> {
     let candidate = std::env::var("CARDANOWALL_CLI_BIN").unwrap_or_else(|_| "cardanowall".into());
-    let ok = tokio::process::Command::new(&candidate)
+    let output = tokio::process::Command::new(&candidate)
         .arg("--version")
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .status()
+        .output()
         .await
-        .map(|s| s.success())
-        .unwrap_or(false);
-    ok.then_some(candidate)
+        .ok()
+        .filter(|o| o.status.success())?;
+    let version = String::from_utf8_lossy(&output.stdout);
+    eprintln!("published CLI leg drives `{candidate}`: {}", version.trim());
+    Some(candidate)
 }
 
 /// The CLI's `submit` drives the gateway's quote + publish from a precomputed
@@ -60,13 +65,18 @@ async fn published_cli_submit_against_the_booted_gateway() {
     // no signature). The CLI quotes for it, then publishes it.
     let digest = "d4".repeat(32);
 
+    // The CLI, like every published client, carries the API version in its
+    // configured base URL and appends only bare resource suffixes, so it is
+    // handed the data-plane base (host + `/api/v1`), never the bare host.
+    let base_url = gw.data_plane_base_url();
+
     let output = tokio::process::Command::new(&bin)
         .args([
             "submit",
             "--hash",
             &digest,
             "--base-url",
-            &gw.base_url,
+            &base_url,
             "--api-key",
             &tenant.api_key,
             "--json",

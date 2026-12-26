@@ -11,6 +11,7 @@
 
 #![cfg(feature = "pg-tests")]
 
+use gateway_core::chain::records::{insert_chain_record_in_tx, ChainRecordColumns};
 use gateway_core::testsupport::TestDb;
 use sqlx::Row;
 use uuid::Uuid;
@@ -294,7 +295,7 @@ async fn cardano_tip_upsert_is_monotonic() {
 /// A minimal valid open Label 309 record's metadata CBOR, so the single writer's
 /// column derivation accepts it rather than rejecting malformed bytes.
 fn open_record_bytes() -> Vec<u8> {
-    use cardanowall::poe_standard::{encode_poe_record, ItemEntry, PoeRecord};
+    use cardanowall::poe_standard::{encode_poe_record, EncodeRecordOptions, ItemEntry, PoeRecord};
     let record = PoeRecord {
         v: 1,
         items: Some(vec![ItemEntry {
@@ -304,7 +305,7 @@ fn open_record_bytes() -> Vec<u8> {
         }]),
         ..PoeRecord::default()
     };
-    encode_poe_record(&record).expect("encode record")
+    encode_poe_record(&record, &EncodeRecordOptions::default()).expect("encode record")
 }
 
 /// Read the stored block height for a transaction, or `None` when no row exists.
@@ -316,16 +317,15 @@ async fn stored_block_height(pool: &sqlx::PgPool, tx_hash: [u8; 32]) -> Option<i
         .expect("read block height")
 }
 
-/// A re-fired index job for a transaction re-included at a NEW height UPDATEs the
-/// stored coordinates instead of no-oping: the index never serves a stale height
-/// for a re-included transaction. A re-observation at the SAME height is a true
-/// no-op (the `IS DISTINCT FROM` filter affects no row), so a benign redelivery
-/// neither rewrites nor reports a write.
+/// A transaction found in another block than before has its stored coordinates changed,
+/// so the index never serves a stale height. Finding it where it was is a true no-op, which
+/// neither rewrites the row nor reports a write.
 #[tokio::test]
-async fn job_path_repins_block_height_on_a_new_height_reinclusion() {
+async fn a_record_follows_its_transaction_to_another_block() {
     let db = TestDb::fresh().await.expect("test database");
     let tx_hash = [0x31_u8; 32];
     let bytes = open_record_bytes();
+    let block_time = chrono::Utc::now();
     let columns = gateway_core::chain::records::derive_chain_record_columns(
         &bytes,
         gateway_core::chain::params::Network::Preprod,
@@ -334,12 +334,7 @@ async fn job_path_repins_block_height_on_a_new_height_reinclusion() {
 
     // First observation at height 100 inserts the row.
     let inserted = gateway_core::chain::records::insert_chain_record(
-        &db.pool,
-        tx_hash,
-        100,
-        chrono::Utc::now(),
-        &bytes,
-        &columns,
+        &db.pool, tx_hash, 100, block_time, &bytes, &columns,
     )
     .await
     .expect("first insert");
@@ -350,15 +345,9 @@ async fn job_path_repins_block_height_on_a_new_height_reinclusion() {
         "the row carries the first observed height"
     );
 
-    // A re-fired job for the same transaction re-included at height 175 re-pins
-    // the coordinates rather than no-oping.
+    // The transaction is found at height 175.
     let repinned = gateway_core::chain::records::insert_chain_record(
-        &db.pool,
-        tx_hash,
-        175,
-        chrono::Utc::now(),
-        &bytes,
-        &columns,
+        &db.pool, tx_hash, 175, block_time, &bytes, &columns,
     )
     .await
     .expect("re-pin insert");
@@ -369,15 +358,10 @@ async fn job_path_repins_block_height_on_a_new_height_reinclusion() {
         "the stored height advances to the re-included height, not the stale one"
     );
 
-    // A redelivery at the SAME (now-current) height is a true no-op: it affects
+    // Finding it at the SAME (now-current) height is a true no-op: it affects
     // no row and reports no write.
     let same_height = gateway_core::chain::records::insert_chain_record(
-        &db.pool,
-        tx_hash,
-        175,
-        chrono::Utc::now(),
-        &bytes,
-        &columns,
+        &db.pool, tx_hash, 175, block_time, &bytes, &columns,
     )
     .await
     .expect("same-height re-observation");
@@ -402,95 +386,58 @@ async fn job_path_repins_block_height_on_a_new_height_reinclusion() {
     assert_eq!(row_count, 1, "the transaction has exactly one indexed row");
 }
 
-/// The scan-path writer re-pins the coordinates on a new-height re-observation
-/// that does not cross the reorg rewind boundary, while still backfilling a
-/// missing `tx_cbor` and never clobbering bytes already stored.
+/// The row and its signers come from the last observation alone: what an earlier one had shown
+/// for the transaction, its block and everyone it named as a signer, is gone.
 #[tokio::test]
-async fn scan_path_repins_block_height_and_backfills_cbor() {
+async fn an_observation_replaces_all_that_an_earlier_one_left() {
     let db = TestDb::fresh().await.expect("test database");
     let tx_hash = [0x32_u8; 32];
-    let bytes = open_record_bytes();
-    let columns = gateway_core::chain::records::derive_chain_record_columns(
-        &bytes,
-        gateway_core::chain::params::Network::Preprod,
-    )
-    .expect("derive columns");
-
-    // The in-tx writer runs two statements (the rich row and its signer-set
-    // fan-out) on one connection, so acquire a single connection and reuse it for
-    // every observation, exactly as the scan's write transaction does.
+    let [x, y, z] = [0xa1_u8, 0xa2, 0xa3].map(|byte| [byte; 32]);
+    let signed_by = |signers: &[[u8; 32]], item_count, scheme| ChainRecordColumns {
+        signer_ed25519: signers.first().copied(),
+        verified_signers: signers.to_vec(),
+        item_count,
+        scheme,
+    };
+    let now = chrono::Utc::now();
     let mut conn = db.pool.acquire().await.expect("acquire connection");
+    let earlier = signed_by(&[x, y], 1, 0);
+    insert_chain_record_in_tx(&mut conn, tx_hash, 200, now, b"another", None, &earlier)
+        .await
+        .expect("an earlier observation");
 
-    // First scan observation at height 200 with no full transaction CBOR yet.
-    gateway_core::chain::records::insert_chain_record_in_tx(
-        &mut conn,
-        tx_hash,
-        200,
-        chrono::Utc::now(),
-        &bytes,
-        None,
-        &columns,
+    let last = signed_by(&[y, z], 2, 1);
+    let bytes = Some(&b"transaction"[..]);
+    let mut changes = Vec::new();
+    for _ in 0..2 {
+        let changed =
+            insert_chain_record_in_tx(&mut conn, tx_hash, 264, now, b"record", bytes, &last)
+                .await
+                .expect("the last observation");
+        changes.push(changed);
+    }
+    assert_eq!(changes, [true, false]);
+
+    type Row = (i64, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>, i32, i16);
+    let row: Row = sqlx::query_as(
+        "SELECT block_height, metadata_cbor, tx_cbor, signer_ed25519, item_count, scheme \
+         FROM cw_core.chain_records WHERE tx_hash = $1",
     )
+    .bind(tx_hash.as_slice())
+    .fetch_one(&db.pool)
     .await
-    .expect("first scan insert");
-
-    // A re-scan re-discovers the transaction at height 264 (a re-inclusion below
-    // the rewind boundary) and now carries the full CBOR: both the height re-pin
-    // and the CBOR backfill apply in one statement.
-    let tx_cbor = vec![0x84_u8, 0xa0];
-    gateway_core::chain::records::insert_chain_record_in_tx(
-        &mut conn,
-        tx_hash,
-        264,
-        chrono::Utc::now(),
-        &bytes,
-        Some(&tx_cbor),
-        &columns,
+    .expect("read the row");
+    let (record, tx_cbor) = (b"record".to_vec(), Some(b"transaction".to_vec()));
+    assert_eq!(row, (264, record, tx_cbor, Some(y.to_vec()), 2, 1));
+    let signers: Vec<(Vec<u8>, i64)> = sqlx::query_as(
+        "SELECT signer_ed25519, block_height FROM cw_core.chain_record_signer \
+         WHERE tx_hash = $1 ORDER BY signer_ed25519",
     )
+    .bind(tx_hash.as_slice())
+    .fetch_all(&db.pool)
     .await
-    .expect("re-pin scan insert");
-
-    let row =
-        sqlx::query("SELECT block_height, tx_cbor FROM cw_core.chain_records WHERE tx_hash = $1")
-            .bind(tx_hash.to_vec())
-            .fetch_one(&db.pool)
-            .await
-            .expect("read row");
-    assert_eq!(
-        row.get::<i64, _>("block_height"),
-        264,
-        "the scan re-pins the stored height to the re-included height"
-    );
-    assert_eq!(
-        row.get::<Option<Vec<u8>>, _>("tx_cbor"),
-        Some(tx_cbor.clone()),
-        "the scan backfills the previously-missing tx_cbor"
-    );
-
-    // A later observation at the same height carrying DIFFERENT bytes must not
-    // clobber the stored CBOR (the COALESCE keeps the first non-null bytes).
-    gateway_core::chain::records::insert_chain_record_in_tx(
-        &mut conn,
-        tx_hash,
-        264,
-        chrono::Utc::now(),
-        &bytes,
-        Some(&[0xff_u8, 0xee]),
-        &columns,
-    )
-    .await
-    .expect("same-height re-observation");
-    let preserved: Option<Vec<u8>> =
-        sqlx::query_scalar("SELECT tx_cbor FROM cw_core.chain_records WHERE tx_hash = $1")
-            .bind(tx_hash.to_vec())
-            .fetch_one(&db.pool)
-            .await
-            .expect("read tx_cbor");
-    assert_eq!(
-        preserved,
-        Some(tx_cbor),
-        "a same-height re-observation never clobbers bytes already stored"
-    );
+    .expect("read the signers");
+    assert_eq!(signers, [(y.to_vec(), 264), (z.to_vec(), 264)]);
 }
 
 /// `delete_chain_record_by_tx_hash` removes the rich index row for a known-dead

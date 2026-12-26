@@ -27,7 +27,9 @@ use std::time::Duration;
 
 use ans104::{reconstruct_prefix, BundleItem, SignedEnvelope, Tag};
 
-use crate::storage::backend::{DataItemStatus, StorageBackendExt, StorageError, StorageReceipt};
+use crate::storage::backend::{
+    refusal, DataItemStatus, StorageBackendExt, StorageError, StorageReceipt,
+};
 use crate::storage::funding::AuthorizedFunding;
 use crate::wallet::keyring::UnlockedKeyring;
 
@@ -104,8 +106,7 @@ impl StorageBackendExt for ArLocalBackend {
         "arlocal"
     }
 
-    // ArLocal mints free balance, so it always affords any size: the default
-    // always-Ok `affords` is exactly right and is intentionally not overridden.
+    // ArLocal mints free balance, so the default `credit_cost` of nothing is right.
 
     async fn upload(
         &self,
@@ -167,6 +168,7 @@ impl StorageBackendExt for ArLocalBackend {
                 "carrier_tx_id": tx.id_b64url(),
             }),
             root_tx_id: Some(tx.id_b64url()),
+            winc: None,
         })
     }
 
@@ -225,14 +227,11 @@ impl ArLocalBackend {
             .send()
             .await
             .map_err(|e| StorageError::Unavailable(format!("posting to ArLocal: {e}")))?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = crate::http::read_diagnostic_body(response).await;
-            return Err(StorageError::Unavailable(format!(
-                "ArLocal returned {status}: {body}"
-            )));
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(refusal("ArLocal", response).await)
         }
-        Ok(())
     }
 
     /// Mine a block so the just-posted transaction (and its unbundled item) is

@@ -31,7 +31,10 @@ use gateway_core::api::control::principal::{resolve_principal, AuthOutcome, Prin
 use gateway_core::api::control::{ControlConfig, ControlState};
 use gateway_core::api::state::{DynPricingSource, PricingInputs, PricingSource};
 use gateway_core::api::{control_router, ApiConfig, AppState};
+use gateway_core::chain::submit::{submit_policy, SUBMIT_QUEUE};
 use gateway_core::ledger::quote::{FxSnapshot, MarginResolution};
+use gateway_core::page::Page;
+use gateway_core::runtime::policy;
 use gateway_core::testsupport::TestDb;
 use rust_decimal::Decimal;
 use serde_json::{json, Value};
@@ -209,6 +212,7 @@ fn control_state(pool: sqlx::PgPool) -> ControlState {
         .iter()
         .map(|&seed| gateway_core::api::ControlWalletKey {
             address: preprod_address(seed),
+            network: gateway_core::wallet::config::Network::Preprod,
             label: format!("held-{seed:#04x}"),
         })
         .collect();
@@ -256,7 +260,8 @@ fn audit_query(operator_id: Uuid, limit: i64) -> AuditQuery {
         action: None,
         target_type: None,
         target_id: None,
-        limit,
+        credential_id: None,
+        page: Page::first(limit),
     }
 }
 
@@ -362,19 +367,10 @@ async fn migration_creates_the_control_plane_tables() {
 #[tokio::test]
 async fn admin_audit_is_append_only() {
     let db = TestDb::fresh().await.expect("fresh db");
-    let op = seed_operator(&db.pool).await;
     let id = audit::record(
         &db.pool,
-        &audit::AuditEntry {
-            actor_kind: ActorKind::Operator,
-            actor_id: Some(op),
-            action: "test.action".into(),
-            target_type: "account".into(),
-            target_id: Uuid::now_v7().to_string(),
-            prev_state: None,
-            new_state: Some(json!({ "k": "v" })),
-            request_id: None,
-        },
+        &audit::AuditEntry::by_system("test.action", "account", Uuid::now_v7())
+            .after(json!({ "k": "v" })),
     )
     .await
     .expect("record audit row");
@@ -683,7 +679,7 @@ async fn operator_runbook_drives_the_control_surface() {
         "POST",
         &format!("/control/v1/accounts/{account_id}/ledger-adjustment"),
         Some(&operator_token),
-        Some(json!({ "amount_usd_micros": 5_000_000, "reason": "initial funding" })),
+        Some(json!({ "amount_usd_micros": 5_000_000, "reason": "initial funding", "ref": "event-1" })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -718,6 +714,27 @@ async fn operator_runbook_drives_the_control_surface() {
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(body["created"], true);
     let wallet_id = body["wallet_id"].as_str().unwrap().to_string();
+    let (status, body) = call(
+        &router,
+        "POST",
+        "/control/v1/wallets",
+        Some(&root.secret),
+        Some(json!({ "label": "primary", "address": preprod_address(0x11), "network": "preprod" })),
+    )
+    .await;
+    assert_eq!((status, &body["created"]), (StatusCode::OK, &json!(false)));
+    assert_eq!(body["wallet_id"], *wallet_id);
+
+    // The address is the same on both test networks, and nothing here publishes on this one.
+    let (status, _) = call(
+        &router,
+        "POST",
+        "/control/v1/wallets",
+        Some(&root.secret),
+        Some(json!({ "label": "other", "address": preprod_address(0x11), "network": "preview" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 
     let (status, body) = call(
         &router,
@@ -743,7 +760,37 @@ async fn operator_runbook_drives_the_control_surface() {
     assert_eq!(body["changed"], true);
     assert_eq!(body["status"], "active");
 
-    // The wallet roster carries the UTxO statistics (zero for a fresh wallet).
+    // The wallet roster carries the UTxO statistics.
+    for (index, lovelace, canonical) in [(0, 6_000_000_i64, true), (1, 3_000_000, false)] {
+        sqlx::query(
+            "INSERT INTO cw_core.wallet_utxo \
+               (wallet_id, tx_hash, output_index, lovelace, state, canonical, source) \
+             VALUES ($1, $2, $3, $4, 'available', $5, 'snapshot')",
+        )
+        .bind(Uuid::parse_str(&wallet_id).unwrap())
+        .bind([0x71_u8; 32].as_slice())
+        .bind(index)
+        .bind(lovelace)
+        .bind(canonical)
+        .execute(&db.pool)
+        .await
+        .expect("seed output");
+    }
+    for (tag, status) in [(0x72_u8, "confirmed"), (0x73, "abandoned")] {
+        sqlx::query(
+            "INSERT INTO cw_core.chain_attempt \
+               (id, kind, wallet_id, tx_hash, signed_tx, fee_lovelace, spent_inputs, \
+                produced_outputs, status) \
+             VALUES ($1, 'split', $2, $3, '\\x00', 180000, '[]', '[]', $4)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(Uuid::parse_str(&wallet_id).unwrap())
+        .bind([tag; 32].as_slice())
+        .bind(status)
+        .execute(&db.pool)
+        .await
+        .expect("seed split");
+    }
     let (status, body) = call(
         &router,
         "GET",
@@ -753,8 +800,12 @@ async fn operator_runbook_drives_the_control_surface() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["data"][0]["available_utxos"], 0);
-    assert_eq!(body["data"][0]["canonical_utxos"], 0);
+    let wallet = &body["data"][0];
+    assert_eq!(wallet["available_utxos"], 2);
+    assert_eq!(wallet["canonical_utxos"], 1);
+    assert_eq!(wallet["available_lovelace"], 9_000_000);
+    assert_eq!(wallet["canonical_lovelace"], 6_000_000);
+    assert_eq!(wallet["split_fees_lovelace"], 180_000);
 
     // The audit log records every mutation; filter to the account-create verb.
     let (status, body) = call(
@@ -773,7 +824,8 @@ async fn operator_runbook_drives_the_control_surface() {
     // operator that drove the runbook.
     let rows = audit::list(&db.pool, &audit_query(op, 100))
         .await
-        .expect("list audit");
+        .expect("list audit")
+        .rows;
     let actions: Vec<&str> = rows.iter().map(|r| r.action.as_str()).collect();
     for expected in [
         "operator_token.mint",
@@ -792,6 +844,682 @@ async fn operator_runbook_drives_the_control_surface() {
     }
 }
 
+/// The operator sees what is not getting on chain and can have it replaced, once, and
+/// only in its own wallets.
+#[tokio::test]
+async fn an_operator_lists_and_replaces_its_stuck_transactions() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    policy::reconcile(&db.pool, &submit_policy())
+        .await
+        .expect("register the submit queue");
+    let mut operators = Vec::new();
+    for label in ["owner", "stranger"] {
+        let op = Uuid::now_v7();
+        sqlx::query("INSERT INTO cw_core.operator (id, label) VALUES ($1, $2)")
+            .bind(op)
+            .bind(label)
+            .execute(&db.pool)
+            .await
+            .expect("seed operator");
+        let token = mint_operator_token_with_root(&db.pool, op, Duration::hours(1)).await;
+        operators.push((op, token.minted.secret));
+    }
+    let [(owner, token), (_, stranger)] = operators.as_slice() else {
+        unreachable!()
+    };
+    let wallet_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO cw_core.operator_wallet \
+           (id, registrar_operator_id, label, address, network, status) \
+         VALUES ($1, $2, 'w', $3, 'preprod', 'active')",
+    )
+    .bind(wallet_id)
+    .bind(owner)
+    .bind(preprod_address(0x21))
+    .execute(&db.pool)
+    .await
+    .expect("seed wallet");
+
+    // (status, made minutes ago, publishes a record)
+    let mut attempts = Vec::new();
+    for (n, (status, minutes, has_record)) in [
+        ("stuck", 40, true),
+        ("recorded", 30, true),
+        ("stuck", 20, false),
+        ("recorded", 5, true),
+        ("broadcast", 50, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let attempt_id = Uuid::now_v7();
+        let record_id = has_record.then(Uuid::now_v7);
+        if let Some(record_id) = record_id {
+            sqlx::query(
+                "INSERT INTO cw_core.poe_record (id, operator_id, record_bytes, status) \
+                 VALUES ($1, $2, '\\xa1', 'submitted')",
+            )
+            .bind(record_id)
+            .bind(owner)
+            .execute(&db.pool)
+            .await
+            .expect("seed record");
+        }
+        let spent =
+            json!([{ "tx_hash": hex::encode([n as u8; 32]), "index": 0, "lovelace": 6_000_000 }]);
+        sqlx::query(
+            "INSERT INTO cw_core.chain_attempt \
+               (id, kind, record_id, wallet_id, tx_hash, signed_tx, fee_lovelace, spent_inputs, \
+                produced_outputs, status, created_at) \
+             VALUES ($1, $2, $3, $4, $5, '\\x00', 170000, $6, '[]', $7, \
+                     now() - make_interval(mins => $8))",
+        )
+        .bind(attempt_id)
+        .bind(if has_record { "publish" } else { "split" })
+        .bind(record_id)
+        .bind(wallet_id)
+        .bind(vec![0xF0 + n as u8; 32])
+        .bind(spent)
+        .bind(status)
+        .bind(minutes)
+        .execute(&db.pool)
+        .await
+        .expect("seed attempt");
+        sqlx::query("UPDATE cw_core.poe_record SET current_attempt_id = $2 WHERE id = $1")
+            .bind(record_id)
+            .bind(attempt_id)
+            .execute(&db.pool)
+            .await
+            .expect("point the record at the attempt");
+        attempts.push(attempt_id.to_string());
+    }
+    let router = control_router(control_state(db.pool.clone()));
+    let list = "/control/v1/chain/transactions/stuck";
+    let replace = |attempt: &str| format!("/control/v1/chain/transactions/{attempt}/replace");
+
+    let (status, body) = call(&router, "GET", list, Some(token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let listed: Vec<&str> = body["data"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|row| row["attempt_id"].as_str().expect("an id"))
+        .collect();
+    assert_eq!(listed, attempts[..3]);
+    assert_reads_page_by_page(&router, list, token).await;
+    let (_, body) = call(&router, "GET", list, Some(stranger), None).await;
+    assert_eq!(body["count"], 0);
+
+    let (status, _) = call(
+        &router,
+        "POST",
+        &replace(&attempts[0]),
+        Some(stranger),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let reason = json!({ "reason": "fee too low" });
+    let (status, _) = call(
+        &router,
+        "POST",
+        &replace(&attempts[0]),
+        Some(token),
+        Some(reason),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    for refused in [&attempts[0], &attempts[2], &attempts[3], &attempts[4]] {
+        let (status, body) = call(&router, "POST", &replace(refused), Some(token), None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "transaction-not-replaceable");
+    }
+
+    let jobs: Vec<serde_json::Value> =
+        sqlx::query_scalar("SELECT payload FROM cw_core.job WHERE queue = $1")
+            .bind(SUBMIT_QUEUE)
+            .fetch_all(&db.pool)
+            .await
+            .expect("read jobs");
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0]["replacement_for"], hex::encode([0xF0; 32]));
+    assert_eq!(jobs[0]["forced_inputs"][0]["tx_hash"], hex::encode([0; 32]));
+    let (_, body) = call(&router, "GET", list, Some(token), None).await;
+    assert_eq!(body["data"][0]["replacement_pending"], true);
+    assert_eq!(body["data"][1]["replacement_pending"], false);
+    let audited = audit::list(&db.pool, &audit_query(*owner, 100))
+        .await
+        .expect("list audit")
+        .rows;
+    let replaced: Vec<_> = audited
+        .iter()
+        .filter(|row| row.action == "transaction.replace")
+        .map(|row| row.target_id.clone())
+        .collect();
+    assert_eq!(replaced, attempts[..1]);
+}
+
+/// The operator sees the uploads that are not settled and can end one that nobody is sending,
+/// once, and only on its own accounts. The money goes back and the account is told.
+#[tokio::test]
+async fn an_operator_lists_and_closes_its_unsettled_uploads() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let mut tokens = Vec::new();
+    for label in ["owner", "stranger"] {
+        let op = Uuid::now_v7();
+        sqlx::query("INSERT INTO cw_core.operator (id, label) VALUES ($1, $2)")
+            .bind(op)
+            .bind(label)
+            .execute(&db.pool)
+            .await
+            .expect("seed operator");
+        let token = mint_operator_token_with_root(&db.pool, op, Duration::hours(1)).await;
+        tokens.push((op, token.minted.secret));
+    }
+    let [(owner, token), (_, stranger)] = tokens.as_slice() else {
+        unreachable!()
+    };
+    let account = Uuid::now_v7();
+    sqlx::query("INSERT INTO cw_api.account (id) VALUES ($1)")
+        .bind(account)
+        .execute(&db.pool)
+        .await
+        .expect("seed account");
+    let source = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO cw_core.storage_funding_source \
+           (id, owner_operator_id, label, backend, arweave_address, key_ref) \
+         VALUES ($1, $2, 'primary', 'turbo', 'addr', 'addr')",
+    )
+    .bind(source)
+    .bind(owner)
+    .execute(&db.pool)
+    .await
+    .expect("seed source");
+
+    // One that waits for its next send, one that is being sent, and one that is settled.
+    let mut attempts = Vec::new();
+    for (n, (state, lease_secs)) in [
+        ("reserved", None),
+        ("reserved", Some(60.0)),
+        ("committed", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO cw_core.storage_upload_attempt \
+               (id, account_id, operator_id, funding_source_id, backend, sha256, bytes, \
+                chargeable_bytes, charged_usd_micros, estimated_winc, data_item_id, state, \
+                settled_charge_usd_micros, sends, last_error, created_at, \
+                upload_claim_token, upload_claim_expires_at) \
+             VALUES ($1, $2, $3, $4, 'turbo', $5, 10, 10, 700, 1, 'item', $6, \
+                     CASE WHEN $6 = 'committed' THEN 700 END, 3, 'timed out', \
+                     now() - make_interval(mins => 10 - $7), \
+                     CASE WHEN $8::float8 IS NOT NULL THEN gen_random_uuid() END, \
+                     now() + make_interval(secs => $8))",
+        )
+        .bind(id)
+        .bind(account)
+        .bind(owner)
+        .bind(source)
+        .bind(vec![n as u8; 32])
+        .bind(state)
+        .bind(n as i32)
+        .bind(lease_secs)
+        .execute(&db.pool)
+        .await
+        .expect("seed attempt");
+        attempts.push(id.to_string());
+    }
+    let router = control_router(control_state(db.pool.clone()));
+    let list = "/control/v1/storage/uploads/unsettled";
+    let close = |attempt: &str| format!("/control/v1/storage/uploads/{attempt}/close");
+
+    let (status, body) = call(&router, "GET", list, Some(token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = body["data"].as_array().expect("a list");
+    let listed: Vec<_> = rows
+        .iter()
+        .map(|row| (row["attempt_id"].as_str().expect("an id"), &row["sending"]))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (attempts[0].as_str(), &json!(false)),
+            (attempts[1].as_str(), &json!(true)),
+        ]
+    );
+    assert_eq!(rows[0]["held_usd_micros"], 700);
+    assert_eq!(rows[0]["last_error"], "timed out");
+    assert_reads_page_by_page(&router, list, token).await;
+    let (_, body) = call(&router, "GET", list, Some(stranger), None).await;
+    assert_eq!(body["count"], 0);
+
+    let first = close(&attempts[0]);
+    let (status, _) = call(&router, "POST", &first, Some(stranger), None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let reason = json!({ "reason": "the provider is gone" });
+    let (status, body) = call(&router, "POST", &first, Some(token), Some(reason)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["returned_usd_micros"], 700);
+    for refused in &attempts {
+        let (status, body) = call(&router, "POST", &close(refused), Some(token), None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "upload-not-closable");
+    }
+
+    let returned: Vec<(String, i64)> =
+        sqlx::query_as("SELECT ref, amount_micros FROM cw_core.balance_ledger")
+            .fetch_all(&db.pool)
+            .await
+            .expect("read the ledger");
+    assert_eq!(returned, [(attempts[0].clone(), 700)]);
+    let told: Value = sqlx::query_scalar(
+        "SELECT payload FROM cw_core.subject_event WHERE event_type = 'storage.upload.failed'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("one event");
+    assert_eq!(told["attempt_id"], attempts[0]);
+    assert_eq!(told["reason"], "closed_by_operator");
+    let audited = audit::list(&db.pool, &audit_query(*owner, 100))
+        .await
+        .expect("list audit")
+        .rows;
+    assert!(audited
+        .iter()
+        .any(|row| row.action == "upload.close" && row.target_id == attempts[0]));
+}
+
+/// A create carrying an idempotency key answers 201 once and 200 with the same
+/// account on every retry, audits only the create that minted, and refuses a
+/// blank key with a 422 before writing anything. A keyless create still mints.
+#[tokio::test]
+async fn a_retried_keyed_account_create_returns_the_same_account() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let op = seed_operator(&db.pool).await;
+    let token = mint_operator_token_with_root(&db.pool, op, Duration::hours(1)).await;
+    let router = control_router(control_state(db.pool.clone()));
+    let create = |body: Option<Value>| {
+        let router = router.clone();
+        let secret = token.minted.secret.clone();
+        async move { call(&router, "POST", "/control/v1/accounts", Some(&secret), body).await }
+    };
+
+    let (status, first) = create(Some(json!({ "idempotency_key": "vendor-user-42" }))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let account_id = first["account_id"]
+        .as_str()
+        .expect("account id")
+        .to_string();
+    assert_eq!(first["status"], "active");
+
+    // The retry a client sends after losing the first response.
+    let (status, replay) = create(Some(json!({ "idempotency_key": "vendor-user-42" }))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replay["account_id"], json!(account_id));
+    assert_eq!(replay["status"], "active");
+
+    let accounts: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM cw_core.account_detail WHERE operator_id = $1")
+            .bind(op)
+            .fetch_one(&db.pool)
+            .await
+            .expect("count accounts");
+    assert_eq!(accounts, 1, "the retry minted no second account");
+    let created = audit::list(
+        &db.pool,
+        &AuditQuery {
+            action: Some("account.create".to_string()),
+            ..audit_query(op, 10)
+        },
+    )
+    .await
+    .expect("list audit")
+    .rows;
+    assert_eq!(created.len(), 1, "only the minting create is audited");
+    assert_eq!(created[0].target_id, account_id);
+
+    let (status, problem) = create(Some(json!({ "idempotency_key": " " }))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(problem["code"], "validation-failed");
+
+    // Neither a key Postgres cannot store, nor an unset or a misspelled one, may
+    // pass as "no key given".
+    for refused in [
+        json!({ "idempotency_key": "vendor\u{0}user" }),
+        json!({ "idempotency_key": null }),
+        json!({ "idempotencyKey": "vendor-user-43" }),
+    ] {
+        let (status, problem) = create(Some(refused)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(problem["code"], "validation-failed");
+    }
+
+    // A body sent without a Content-Type is refused, not read as an absent one:
+    // dropping it would mint an account the caller's key does not name.
+    let raw_create = |content_type: Option<&'static str>, body: &'static str| {
+        let router = router.clone();
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/control/v1/accounts")
+            .header("authorization", format!("Bearer {}", token.minted.secret));
+        if let Some(value) = content_type {
+            req = req.header("content-type", value);
+        }
+        let req = req.body(Body::from(body)).unwrap();
+        async move { router.oneshot(req).await.expect("router responds").status() }
+    };
+    assert_eq!(
+        raw_create(None, r#"{"idempotency_key":"vendor-user-44"}"#).await,
+        StatusCode::BAD_REQUEST
+    );
+    let accounts: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM cw_core.account_detail WHERE operator_id = $1")
+            .bind(op)
+            .fetch_one(&db.pool)
+            .await
+            .expect("count accounts");
+    assert_eq!(accounts, 1, "a refused create mints nothing");
+    // An empty body is absent even when the client labels it JSON.
+    assert_eq!(
+        raw_create(Some("application/json"), "").await,
+        StatusCode::CREATED
+    );
+
+    // A JSON body without a key, and no body at all, each mint a fresh account.
+    let (status, unkeyed) = create(Some(json!({}))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, bare) = create(None).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_ne!(unkeyed["account_id"], json!(account_id));
+    assert_ne!(bare["account_id"], unkeyed["account_id"]);
+}
+
+/// Read a list row by row, each page from where the one before ended, and expect what a
+/// single page of all its rows shows.
+async fn assert_reads_page_by_page(router: &axum::Router, path: &str, bearer: &str) {
+    let (status, whole) = call(router, "GET", path, Some(bearer), None).await;
+    assert_eq!(status, StatusCode::OK, "{path}: {whole}");
+    assert_eq!(whole["has_more"], false, "{path}");
+    assert_eq!(whole["next_cursor"], Value::Null, "{path}");
+    let whole = whole["data"].as_array().expect("a list");
+    assert!(whole.len() > 1, "{path} has nothing to page through");
+
+    let mut read = Vec::new();
+    let mut page = format!("{path}?limit=1");
+    loop {
+        let (status, body) = call(router, "GET", &page, Some(bearer), None).await;
+        assert_eq!(status, StatusCode::OK, "{page}: {body}");
+        let rows = body["data"].as_array().expect("a list");
+        assert_eq!(rows.len(), 1, "{page}");
+        read.extend(rows.clone());
+        let Some(cursor) = body["next_cursor"].as_str() else {
+            assert_eq!(body["has_more"], false, "{page}");
+            break;
+        };
+        assert_eq!(body["has_more"], true, "{page}");
+        assert!(read.len() < whole.len(), "{page} goes round in circles");
+        page = format!("{path}?limit=1&cursor={cursor}");
+    }
+    assert_eq!(&read, whole, "{path}");
+
+    let nowhere = format!("{path}?cursor=nowhere");
+    let (status, body) = call(router, "GET", &nowhere, Some(bearer), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+    assert_eq!(body["code"], "invalid-cursor", "{path}");
+}
+
+/// The provider can leave one read of many without an answer. The balances that came in time
+/// are shown, and it says which did not.
+#[tokio::test]
+async fn balances_that_were_read_in_time_are_not_lost_to_one_that_was_not() {
+    use axum::routing::post;
+    let db = TestDb::fresh().await.expect("db");
+    let op = seed_operator(&db.pool).await;
+    let bearer = mint_operator_token_with_root(&db.pool, op, Duration::hours(1)).await;
+    let mut wallets = Vec::new();
+    for seed in [0x31, 0x32] {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO cw_core.operator_wallet \
+               (id, registrar_operator_id, label, address, network) \
+             VALUES ($1, $2, 'w', $3, 'preprod')",
+        )
+        .bind(id)
+        .bind(op)
+        .bind(preprod_address(seed))
+        .execute(&db.pool)
+        .await
+        .expect("seed wallet");
+        wallets.push(id);
+    }
+    let silent = preprod_address(0x32);
+    let koios = axum::Router::new().route(
+        "/address_utxos",
+        post(move |body: String| async move {
+            if body.contains(&silent) {
+                std::future::pending::<()>().await;
+            }
+            axum::Json(json!([
+                { "tx_hash": "11".repeat(32), "tx_index": 0, "value": "5000000",
+                  "asset_list": null, "reference_script": null }
+            ]))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, koios).await.unwrap() });
+
+    let network = gateway_core::chain::params::Network::Preprod;
+    let state = control_state(db.pool.clone()).with_chain(gateway_core::api::ControlChain {
+        koios: gateway_core::chain::params::KoiosConfig {
+            base_url: Some(base_url),
+            api_key: None,
+        },
+        egress: gateway_core::chain::egress::ChainEgress::unlimited(network)
+            .provider(gateway_core::chain::gateway::ProviderKind::Koios),
+        balance_read_budget: std::time::Duration::from_secs(1),
+    });
+    let (status, body) = call(
+        &control_router(state),
+        "GET",
+        "/control/v1/wallets/operator-balance",
+        Some(&bearer.minted.secret),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["balances"][0]["wallet_id"], json!(wallets[0]));
+    assert_eq!(body["balances"][0]["balance_lovelace"], json!("5000000"));
+    assert_eq!(body["balances"][1]["wallet_id"], json!(wallets[1]));
+    assert_eq!(body["balances"][1]["balance_lovelace"], Value::Null);
+    assert!(body["balances"][1]["balance_error"].is_string());
+}
+
+/// A list that ends at the longest page would hide the rest of the operator's own accounts,
+/// keys or audit rows.
+#[tokio::test]
+async fn a_list_can_be_read_to_its_end() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let op = seed_operator(&db.pool).await;
+    let bearer = mint_operator_token_with_root(&db.pool, op, Duration::hours(1)).await;
+    mint_operator_token_with_root(&db.pool, op, Duration::hours(1)).await;
+    register_manual_adjustment_kind(&db.pool)
+        .await
+        .expect("register the kind");
+    let router = control_router(control_state(db.pool.clone()));
+    let account = seed_account(&db.pool, op).await;
+    seed_account(&db.pool, op).await;
+    for n in 0..3 {
+        issue_key(&db.pool, account, &["poe:read"]).await;
+        let (status, body) = call(
+            &router,
+            "POST",
+            &format!("/control/v1/accounts/{account}/ledger-adjustment"),
+            Some(&bearer.minted.secret),
+            Some(json!({ "amount_usd_micros": 1, "reason": "seed", "ref": format!("event-{n}") })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        sqlx::query(
+            "INSERT INTO cw_core.operator_wallet \
+               (id, registrar_operator_id, label, address, network) \
+             VALUES ($1, $2, 'w', $3, 'preprod')",
+        )
+        .bind(Uuid::now_v7())
+        .bind(op)
+        .bind(preprod_address(0x40 + n))
+        .execute(&db.pool)
+        .await
+        .expect("seed wallet");
+        let source = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO cw_core.storage_funding_source \
+               (id, owner_operator_id, label, backend, arweave_address, key_ref) \
+             VALUES ($1, $2, 's', 'turbo', $3, $3)",
+        )
+        .bind(source)
+        .bind(op)
+        .bind(format!("address-{n}"))
+        .execute(&db.pool)
+        .await
+        .expect("seed source");
+        sqlx::query(
+            "INSERT INTO cw_core.storage_topup \
+               (id, funding_source_id, initiated_by_operator, ar_amount_winston, fee_winston, \
+                target_address, tx_id, tx_json, status, registered_winc) \
+             VALUES ($1, $2, $3, 1, 1, 'target', $4, '{}'::jsonb, 'registered', 1)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(source)
+        .bind(op)
+        .bind(format!("tx-{n}"))
+        .execute(&db.pool)
+        .await
+        .expect("seed top-up");
+        sqlx::query(
+            "INSERT INTO cw_core.webhook_endpoint \
+               (id, scope_kind, operator_id, url, secret_enc, secret_fp, wrap_key_id) \
+             VALUES ($1, 'operator', $2, 'https://example.com', '', '', 'k')",
+        )
+        .bind(Uuid::now_v7())
+        .bind(op)
+        .execute(&db.pool)
+        .await
+        .expect("seed webhook endpoint");
+    }
+    for list in [
+        "accounts",
+        &format!("accounts/{account}/keys"),
+        "credentials",
+        "tokens",
+        "wallets",
+        "storage/sources",
+        "storage/top-ups",
+        "webhooks/health",
+        "audit",
+    ] {
+        assert_reads_page_by_page(
+            &router,
+            &format!("/control/v1/{list}"),
+            &bearer.minted.secret,
+        )
+        .await;
+    }
+}
+
+/// The operator console offers what this list has, so a scope a vendor added is in it.
+#[tokio::test]
+async fn the_scopes_of_the_deployment_can_be_listed() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let op = seed_operator(&db.pool).await;
+    let root = mint_root_credential(&db.pool, op, PREFIX, None)
+        .await
+        .expect("mint root");
+    sqlx::query(
+        "INSERT INTO cw_core.api_scope (scope, description, registered_by) \
+         VALUES ('acme:report', 'Read the reports.', 'acme')",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("register a vendor scope");
+    let router = control_router(control_state(db.pool.clone()));
+    let path = "/control/v1/scopes";
+    let (status, _) = call(&router, "GET", path, None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (_, listed) = call(&router, "GET", path, Some(&root.secret), None).await;
+    let scopes = listed["data"].as_array().expect("a list");
+    assert_eq!(
+        scopes[1],
+        json!({ "scope": "acme:report", "description": "Read the reports.", "registered_by": "acme" })
+    );
+    assert!(scopes.iter().any(|scope| scope["scope"] == "poe:create"));
+}
+
+/// A request the gateway does not understand whole is refused with a problem. Carried out in
+/// part, it would do something other than what it says.
+#[tokio::test]
+async fn a_request_that_is_not_understood_whole_is_refused() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let op = seed_operator(&db.pool).await;
+    let account = seed_account(&db.pool, op).await;
+    let root = mint_root_credential(&db.pool, op, PREFIX, None)
+        .await
+        .expect("mint root");
+    let router = control_router(control_state(db.pool.clone()));
+    let send = |method: &'static str, path: String, body: Option<Value>| {
+        let (router, secret) = (router.clone(), root.secret.clone());
+        async move { call(&router, method, &path, Some(&secret), body).await }
+    };
+    let keys = format!("/control/v1/accounts/{account}/keys");
+    for (method, path, body) in [
+        // A misspelled budget, which would leave the key with the default one.
+        (
+            "POST",
+            keys.clone(),
+            Some(json!({ "scopes": ["poe:read"], "rate_limit_per_minute": 5 })),
+        ),
+        // Text that no column can store.
+        (
+            "POST",
+            keys.clone(),
+            Some(json!({ "scopes": ["poe:read"], "label": "a\u{0}b" })),
+        ),
+        // The fields by their order, and not by their names.
+        ("POST", keys.clone(), Some(json!([["poe:read"], 5]))),
+        ("GET", format!("{keys}?limit=many"), None),
+        // A budget where none is read, which would leave the key with the default one.
+        (
+            "POST",
+            format!("{keys}?rate_limit_per_min=5"),
+            Some(json!({ "scopes": ["poe:read"] })),
+        ),
+        // A misspelled filter, which would leave the list unfiltered.
+        ("GET", "/control/v1/audit?actor=operator".into(), None),
+    ] {
+        let (status, problem) = send(method, path.clone(), body).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{path}: {problem}"
+        );
+        assert_eq!(problem["code"], "validation-failed", "{path}");
+    }
+    let (_, issued) = send("GET", keys.clone(), None).await;
+    assert_eq!(issued["count"], 0);
+    // A backslash before the letters of an escape is text like any other.
+    let (status, _) = send(
+        "POST",
+        keys,
+        Some(json!({ "scopes": ["poe:read"], "label": r"C:\u0000" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+}
+
 #[tokio::test]
 async fn an_account_token_cannot_reach_operator_routes() {
     let db = TestDb::fresh().await.expect("fresh db");
@@ -799,7 +1527,8 @@ async fn an_account_token_cannot_reach_operator_routes() {
     let account = seed_account(&db.pool, op).await;
     let router = control_router(control_state(db.pool.clone()));
 
-    let acct_tok = mint_owned_account_token(&db.pool, op, account, &["poe:read".to_string()]).await;
+    let scopes = ["account:read", "keys:manage", "poe:read"].map(String::from);
+    let acct_tok = mint_owned_account_token(&db.pool, op, account, &scopes).await;
 
     // An account token may not create an account (operator-only).
     let (status, _) = call(
@@ -837,6 +1566,123 @@ async fn an_account_token_cannot_reach_operator_routes() {
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
+/// A credential of an account does nothing to its keys, and issues nothing, without the scope
+/// for it. A key outlives the credential it was issued with, so it says which one that was.
+#[tokio::test]
+async fn managing_keys_takes_a_scope_of_its_own() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let op = seed_operator(&db.pool).await;
+    let account = seed_account(&db.pool, op).await;
+    let router = control_router(control_state(db.pool.clone()));
+    let all_but_keys =
+        ["poe:read", "poe:create", "account:read", "webhooks:write"].map(String::from);
+    let spender = mint_owned_account_token(&db.pool, op, account, &all_but_keys).await;
+    let scopes = ["poe:read", "keys:manage"].map(String::from);
+    let manager = mint_owned_account_token(&db.pool, op, account, &scopes).await;
+    let keys = format!("/control/v1/accounts/{account}/keys");
+    let body = json!({ "scopes": ["poe:read"] });
+
+    let (status, key) = call(
+        &router,
+        "POST",
+        &keys,
+        Some(&manager.minted.secret),
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{key}");
+    let key_path = format!("{keys}/{}", key["key_id"].as_str().unwrap());
+    let actions = [
+        ("GET", keys.clone(), None),
+        ("POST", keys.clone(), Some(body.clone())),
+        (
+            "POST",
+            format!("/control/v1/accounts/{account}/token"),
+            Some(body),
+        ),
+        ("POST", format!("{key_path}/relabel"), Some(json!({}))),
+        ("POST", format!("{key_path}/revoke"), Some(json!({}))),
+    ];
+    // The key it issued may not manage keys either: it was not given that scope.
+    for (secret, allowed) in [
+        (spender.minted.secret.as_str(), false),
+        (key["secret"].as_str().unwrap(), false),
+        (manager.minted.secret.as_str(), true),
+    ] {
+        for (method, path, body) in &actions {
+            let (status, answer) = call(&router, method, path, Some(secret), body.clone()).await;
+            assert_eq!(status.is_success(), allowed, "{method} {path}: {answer}");
+            if !allowed {
+                assert_eq!(answer["code"], json!("insufficient-scope"));
+            }
+        }
+    }
+
+    let usage = format!("/control/v1/accounts/{account}/usage");
+    let (status, _) = call(&router, "GET", &usage, Some(&spender.minted.secret), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(&router, "GET", &usage, Some(&manager.minted.secret), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (_, listing) = call(&router, "GET", &keys, Some(&manager.minted.secret), None).await;
+    let listed = listing["data"].as_array().unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(listed
+        .iter()
+        .all(|key| key["issued_by"] == json!(manager.minted.id)));
+}
+
+/// An API key with the scopes does what a token of the account does, and no more: the account
+/// is its own.
+#[tokio::test]
+async fn an_api_key_serves_its_account_on_the_control_plane() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let op = seed_operator(&db.pool).await;
+    let [account, other] = [
+        seed_account(&db.pool, op).await,
+        seed_account(&db.pool, op).await,
+    ];
+    let router = control_router(control_state(db.pool.clone()));
+    let scopes = ["account:read", "keys:manage"].map(String::from);
+    let manager = mint_owned_account_token(&db.pool, op, account, &scopes).await;
+    let keys = |account: Uuid| format!("/control/v1/accounts/{account}/keys");
+    let (status, key) = call(
+        &router,
+        "POST",
+        &keys(account),
+        Some(&manager.minted.secret),
+        Some(json!({ "scopes": scopes })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{key}");
+    let secret = key["secret"].as_str().unwrap();
+
+    let (status, issued) = call(
+        &router,
+        "POST",
+        &keys(account),
+        Some(secret),
+        Some(json!({ "scopes": ["account:read"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{issued}");
+    assert_eq!(issued["issued_by"], key["key_id"]);
+    let token = format!("/control/v1/accounts/{account}/token");
+    let (status, _) = call(&router, "POST", &token, Some(secret), Some(json!({}))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let usage = format!("/control/v1/accounts/{account}/usage");
+    let (status, _) = call(&router, "GET", &usage, Some(secret), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, listing) = call(&router, "GET", &keys(account), Some(secret), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listing["data"].as_array().unwrap().len(), 2);
+
+    let (status, _) = call(&router, "GET", &keys(other), Some(secret), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = call(&router, "GET", "/control/v1/accounts", Some(secret), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
 #[tokio::test]
 async fn a_self_service_credential_cannot_escalate_its_scopes() {
     let db = TestDb::fresh().await.expect("fresh db");
@@ -844,9 +1690,9 @@ async fn a_self_service_credential_cannot_escalate_its_scopes() {
     let account = seed_account(&db.pool, op).await;
     let router = control_router(control_state(db.pool.clone()));
 
-    // A read-only account token: the kind an operator hands out for a dashboard.
-    let read_only =
-        mint_owned_account_token(&db.pool, op, account, &["account:read".to_string()]).await;
+    // An account token that reads and issues, and may not spend.
+    let scopes = ["account:read", "keys:manage"].map(String::from);
+    let read_only = mint_owned_account_token(&db.pool, op, account, &scopes).await;
     let secret = &read_only.minted.secret;
 
     // It may not mint itself a stronger token (escalating into poe:create).
@@ -950,7 +1796,7 @@ async fn a_ledger_adjustment_over_the_cap_is_rejected() {
         "POST",
         &format!("/control/v1/accounts/{account}/ledger-adjustment"),
         Some(&token),
-        Some(json!({ "amount_usd_micros": 1_000_000, "reason": "too big" })),
+        Some(json!({ "amount_usd_micros": 1_000_000, "reason": "too big", "ref": "event-1" })),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -995,7 +1841,7 @@ async fn an_overdrawing_adjustment_is_a_validation_error_not_an_internal_error()
         "POST",
         &format!("/control/v1/accounts/{account}/ledger-adjustment"),
         Some(&token),
-        Some(json!({ "amount_usd_micros": -500_000, "reason": "debit below zero" })),
+        Some(json!({ "amount_usd_micros": -500_000, "reason": "debit below zero", "ref": "event-1" })),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -1110,7 +1956,7 @@ async fn a_credit_to_a_disabled_account_is_refused_atomically_but_a_debit_still_
         "POST",
         &adjust_path,
         Some(&token),
-        Some(json!({ "amount_usd_micros": 5_000_000, "reason": "initial funding" })),
+        Some(json!({ "amount_usd_micros": 5_000_000, "reason": "initial funding", "ref": "event-1" })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -1154,7 +2000,7 @@ async fn a_credit_to_a_disabled_account_is_refused_atomically_but_a_debit_still_
         "POST",
         &adjust_path,
         Some(&token),
-        Some(json!({ "amount_usd_micros": 2_000_000, "reason": "credit to closing" })),
+        Some(json!({ "amount_usd_micros": 2_000_000, "reason": "credit to closing", "ref": "event-2" })),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
@@ -1177,7 +2023,7 @@ async fn a_credit_to_a_disabled_account_is_refused_atomically_but_a_debit_still_
         "POST",
         &adjust_path,
         Some(&token),
-        Some(json!({ "amount_usd_micros": -1_000_000, "reason": "settle on close" })),
+        Some(json!({ "amount_usd_micros": -1_000_000, "reason": "settle on close", "ref": "event-3" })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -1203,7 +2049,7 @@ async fn a_credit_to_a_disabled_account_is_refused_atomically_but_a_debit_still_
         "POST",
         &adjust_path,
         Some(&token),
-        Some(json!({ "amount_usd_micros": 2_000_000, "reason": "credit after re-enable" })),
+        Some(json!({ "amount_usd_micros": 2_000_000, "reason": "credit after re-enable", "ref": "event-4" })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -1246,6 +2092,18 @@ async fn an_empty_ref_is_rejected_and_distinct_refs_are_independent() {
     let token = body["token"].as_str().unwrap().to_string();
 
     let path = format!("/control/v1/accounts/{account}/ledger-adjustment");
+
+    // Without a ref a repeat after a lost answer would move the balance twice.
+    let (status, problem) = call(
+        &router,
+        "POST",
+        &path,
+        Some(&token),
+        Some(json!({ "amount_usd_micros": 5_000_000, "reason": "a grant without a ref" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(problem["code"], json!("validation-failed"));
 
     // An empty ref is a 422 before any write, never a real idempotency key.
     let (status, problem) = call(
@@ -2036,6 +2894,35 @@ async fn an_account_token_authenticates_the_data_plane() {
     );
 }
 
+/// A key tells its operator that it is in use, without a write for each request.
+#[tokio::test]
+async fn the_use_of_a_key_is_recorded_by_the_hour() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let op = seed_operator(&db.pool).await;
+    let account = seed_account(&db.pool, op).await;
+    let secret = issue_key(&db.pool, account, &["poe:read"]).await;
+    let used_after = async |before: &str| {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE cw_core.api_key SET last_used_at = {before}"
+        )))
+        .execute(&db.pool)
+        .await
+        .expect("set the last use");
+        let resolved = resolve_principal(&db.pool, &secret).await.expect("resolve");
+        assert!(matches!(resolved, AuthOutcome::Resolved(_)));
+        let minutes: i32 = sqlx::query_scalar(
+            "SELECT (extract(epoch FROM now() - last_used_at) / 60)::int FROM cw_core.api_key",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .expect("the use is recorded");
+        minutes
+    };
+    assert_eq!(used_after("NULL").await, 0);
+    assert_eq!(used_after("now() - interval '40 minutes'").await, 40);
+    assert_eq!(used_after("now() - interval '80 minutes'").await, 0);
+}
+
 #[tokio::test]
 async fn revoking_a_key_kills_data_plane_auth_immediately() {
     let db = TestDb::fresh().await.expect("fresh db");
@@ -2124,7 +3011,7 @@ async fn an_adjustment_inserts_a_manual_adjustment_entry_with_an_audit_row() {
         "POST",
         &format!("/control/v1/accounts/{account}/ledger-adjustment"),
         Some(&token),
-        Some(json!({ "amount_usd_micros": 2_500_000, "reason": "goodwill credit" })),
+        Some(json!({ "amount_usd_micros": 2_500_000, "reason": "goodwill credit", "ref": "event-1" })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -2150,7 +3037,8 @@ async fn an_adjustment_inserts_a_manual_adjustment_entry_with_an_audit_row() {
         },
     )
     .await
-    .expect("list audit");
+    .expect("list audit")
+    .rows;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].target_id, account.to_string());
     assert_eq!(rows[0].actor_kind, "operator");
@@ -2171,7 +3059,7 @@ async fn an_adjustment_without_the_registered_kind_is_an_error() {
         1_000_000,
         "missing kind",
         10_000_000_000,
-        None,
+        "event-1",
         None,
     )
     .await
@@ -2210,7 +3098,7 @@ async fn a_short_reason_is_rejected_before_any_ledger_write() {
         1_000_000,
         "no",
         10_000_000_000,
-        None,
+        "event-1",
         None,
     )
     .await
@@ -2332,32 +3220,50 @@ async fn the_audit_query_filters_by_target_type_and_actor_kind() {
     };
 
     // Two operator rows on different target types, plus one account-actor row.
-    for (actor_kind, actor_id, action, target_type, target_id) in [
-        (ActorKind::Operator, op, "account.create", "account", acct),
-        (
-            ActorKind::Operator,
-            op,
-            "wallet.register",
-            "operator_wallet",
-            wallet,
-        ),
-        (ActorKind::Account, acct, "key.create", "api_key", acct),
+    let [root, key] = [Uuid::now_v7(), Uuid::now_v7()];
+    let operator = Principal::OperatorRoot {
+        operator_id: op,
+        credential_id: root,
+    };
+    let owner = Principal::ApiKey {
+        key_id: key,
+        operator_id: op,
+        account_id: acct,
+        scopes: vec!["keys:manage".to_string()],
+        rate_limit_per_min: None,
+    };
+    for (principal, action, target_type, target_id) in [
+        (&operator, "account.create", "account", acct),
+        (&operator, "wallet.register", "operator_wallet", wallet),
+        (&owner, "key.create", "api_key", acct),
     ] {
-        audit::record(
+        let entry =
+            audit::AuditEntry::by(principal, Uuid::now_v7(), action, target_type, target_id);
+        audit::record(&db.pool, &entry)
+            .await
+            .expect("record audit row");
+    }
+
+    // One credential's own rows: what to read after it leaked.
+    for (credential_id, actions) in [
+        (root, vec!["wallet.register", "account.create"]),
+        (key, vec!["key.create"]),
+    ] {
+        let rows = audit::list(
             &db.pool,
-            &audit::AuditEntry {
-                actor_kind,
-                actor_id: Some(actor_id),
-                action: action.into(),
-                target_type: target_type.into(),
-                target_id: target_id.to_string(),
-                prev_state: None,
-                new_state: None,
-                request_id: None,
+            &AuditQuery {
+                credential_id: Some(credential_id),
+                ..audit_query(op, 10)
             },
         )
         .await
-        .expect("record audit row");
+        .expect("audit by credential")
+        .rows;
+        let listed: Vec<_> = rows.iter().map(|row| row.action.as_str()).collect();
+        assert_eq!(listed, actions);
+        assert!(rows
+            .iter()
+            .all(|row| row.credential_id == Some(credential_id)));
     }
 
     // Filter by target_type narrows to the matching row.
@@ -2369,7 +3275,8 @@ async fn the_audit_query_filters_by_target_type_and_actor_kind() {
         },
     )
     .await
-    .expect("filter by target");
+    .expect("filter by target")
+    .rows;
     assert_eq!(by_target.len(), 1);
     assert_eq!(by_target[0].action, "wallet.register");
 
@@ -2382,7 +3289,8 @@ async fn the_audit_query_filters_by_target_type_and_actor_kind() {
         },
     )
     .await
-    .expect("filter by actor kind");
+    .expect("filter by actor kind")
+    .rows;
     assert_eq!(by_actor.len(), 1);
     assert_eq!(by_actor[0].action, "key.create");
 }
@@ -2506,6 +3414,7 @@ fn fx_console_state(
             default_storage_scope: gateway_core::api::DefaultStorageScope::Service,
             operator_default_margin_pct,
             fx_freshness_ceiling_seconds,
+            ..Default::default()
         },
     )
 }
@@ -2578,6 +3487,30 @@ async fn pricing_fx_returns_the_newest_snapshot_with_age_and_margin() {
     );
 }
 
+/// Rates that the configuration fixes are the ones shown, whatever an oracle has left behind.
+#[tokio::test]
+async fn pricing_fx_shows_the_fixed_rates_quotes_are_priced_at() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let op = seed_operator(&db.pool).await;
+    let tok = mint_operator_token_with_root(&db.pool, op, Duration::hours(1)).await;
+    let mut state = fx_console_state(db.pool.clone(), Decimal::ZERO, 60);
+    Arc::make_mut(&mut state.config).fixed_rates = Some(FxSnapshot {
+        ada_usd_micros: 480_000,
+        ar_usd_per_byte_femto: 1_500,
+        source: "operator-config".to_string(),
+    });
+    let router = control_router(state);
+    seed_fx_rate(&db.pool, 450_000, 20_955_000, 7_200).await;
+
+    let secret = Some(tok.minted.secret.as_str());
+    let (status, body) = call(&router, "GET", "/control/v1/pricing/fx", secret, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["ada_usd_micros"], 480_000);
+    assert_eq!(body["ar_usd_per_byte_femto"], 1_500);
+    assert_eq!(body["source"], "operator-config");
+    assert_eq!(body["stale"], false);
+}
+
 #[tokio::test]
 async fn pricing_fx_flags_a_snapshot_past_the_ceiling_as_stale() {
     let db = TestDb::fresh().await.expect("fresh db");
@@ -2628,4 +3561,26 @@ async fn pricing_fx_reports_unavailable_when_no_snapshot_exists() {
         body["ada_usd_micros"].is_null(),
         "no rate fields are present on a cold start"
     );
+}
+
+/// The operator's client reads why, as it does for every other error.
+#[tokio::test]
+async fn a_control_request_that_takes_too_long_is_a_problem() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let config = ControlConfig {
+        request_timeout: std::time::Duration::from_millis(250),
+        ..Default::default()
+    };
+    let router = control_router(ControlState::new(db.pool.clone(), config));
+    let mut blocker = db.pool.begin().await.expect("transaction");
+    sqlx::query("LOCK TABLE cw_core.access_token IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocker)
+        .await
+        .expect("lock");
+    let secret = Some("cwop_live_0000000000000000000000000000000000000000");
+    let answer = call(&router, "GET", "/control/v1/accounts", secret, None);
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(20), answer);
+    let (status, body) = answer.await.expect("an answer");
+    assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(body["code"], "request-timeout");
 }

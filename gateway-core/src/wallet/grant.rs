@@ -182,7 +182,7 @@ impl SpendPrincipal {
 /// deferred: today an account grant can be issued only for an account the wallet's
 /// registrar owns, and an account belongs to exactly one operator, so the
 /// registrar/operator arms already entitle every such spend. The arm is kept so
-/// the scope turns on additively later (see [`super::pool::pick_wallet`] for what
+/// the scope turns on additively later (see [`super::pool::spendable_wallets`] for what
 /// enabling per-account selection requires) without a schema or signature change.
 pub async fn authorize_spend(
     pool: &sqlx::PgPool,

@@ -53,6 +53,7 @@
 
 use uuid::Uuid;
 
+use crate::storage::source::{lock_own_source, SourceStatus};
 use crate::Result;
 
 /// Proof that a principal may charge a specific storage funding source.
@@ -377,13 +378,21 @@ pub enum IssueOutcome {
         /// The new grant's id.
         grant_id: Uuid,
     },
-    /// A live grant of the same scope subject, owned by THIS operator, already
-    /// exists for the source's backend, so nothing was inserted (issuing a grant is
-    /// idempotent). The id is the caller's own existing grant.
+    /// The source holds this very grant already, so nothing was inserted (issuing a
+    /// grant is idempotent).
     AlreadyGranted {
-        /// The id of the existing live grant, owned by the calling operator.
+        /// The id of the existing live grant.
         grant_id: Uuid,
     },
+    /// Another source of the same operator holds the grant, and the subject's uploads draw
+    /// from that one. [`transfer_grants`] moves it.
+    HeldByOwnSource {
+        /// The source that holds the grant.
+        source_id: Uuid,
+    },
+    /// The source is draining or retired. A grant would send its subject's uploads to a
+    /// source that takes none.
+    SourceNotActive,
     /// The backend's single live grant of this scope subject is held on a source
     /// owned by a DIFFERENT operator, so no grant could be inserted and none may be
     /// disclosed.
@@ -423,16 +432,12 @@ pub enum IssueOutcome {
 ///
 /// A service grant is unique per backend across ALL sources (the single-source rule:
 /// one live service grant per backend), so a service-scope issue for a backend that
-/// already holds one converges on that existing grant even if it draws a different
-/// source. The idempotent read-back is OWNER-SCOPED: it returns
-/// [`IssueOutcome::AlreadyGranted`] only when the existing grant is held on a source
-/// THIS operator owns. When the backend's live service grant is held on a source
-/// another operator owns, the read-back reports
-/// [`IssueOutcome::ServiceDefaultHeldByOtherOwner`] (which carries no id) rather than
-/// disclosing the foreign tenant's grant. `operator`/`account` scopes are keyed per
-/// `(backend, subject)` and their subject is always the caller's own
-/// operator/account, so their idempotent read-back can only resolve the caller's own
-/// grant.
+/// already holds one inserts nothing. Neither does an `operator` or `account` issue when
+/// another source of the operator serves that subject. The outcome says which source does
+/// ([`IssueOutcome::HeldByOwnSource`]), so that a grant that was not given is never taken
+/// for one that was. Only when that source belongs to another operator is it kept back
+/// ([`IssueOutcome::ServiceDefaultHeldByOtherOwner`]), which can happen at `service` scope
+/// alone: the subject of the other two is always the caller's own operator or account.
 ///
 /// The executor is generic over [`sqlx::Acquire`] so the issue can ride the
 /// route's transaction (committing atomically with its audit row) or run
@@ -452,22 +457,14 @@ where
     let mut txn = executor.begin().await?;
 
     // First confirm the source exists and is owned by this operator, and read its
-    // backend. The insert below is gated on the same ownership predicate, so this
-    // read is what lets a missing/foreign source report None rather than silently
-    // no-op. The backend is denormalized onto the grant FROM HERE (never from the
-    // caller), so the composite FK to (id, backend) always holds.
-    let source: Option<(Uuid, String)> = sqlx::query_as(
-        "SELECT owner_operator_id, backend FROM cw_core.storage_funding_source \
-         WHERE id = $1",
-    )
-    .bind(funding_source_id)
-    .fetch_optional(&mut *txn)
-    .await?;
-    let backend = match source {
-        Some((owner, backend)) if owner == owner_operator_id => backend,
-        // Absent, or owned by another operator: both collapse to None so a probe
-        // cannot tell a foreign source from a missing one.
-        _ => return Ok(None),
+    // backend. The backend is denormalized onto the grant FROM HERE (never from the
+    // caller), so the composite FK to (id, backend) always holds. Absent, or owned by
+    // another operator: both collapse to None so a probe cannot tell a foreign source
+    // from a missing one.
+    let Some((backend, status)) =
+        lock_own_source(&mut txn, owner_operator_id, funding_source_id).await?
+    else {
+        return Ok(None);
     };
 
     // An account grant names an account, which must belong to the SAME operator that
@@ -497,6 +494,7 @@ where
     // (columns plus the `revoked_at IS NULL` predicate) so Postgres infers it.
     let candidate_id = Uuid::now_v7();
     let inserted: Option<(Uuid,)> = match scope {
+        _ if status != SourceStatus::Active => None,
         StorageGrantScope::Service => {
             sqlx::query_as(
                 "INSERT INTO cw_core.storage_grant \
@@ -556,18 +554,12 @@ where
         return Ok(Some(IssueOutcome::Issued { grant_id }));
     }
 
-    // The insert hit the per-backend live-grant partial unique index: a grant of
-    // this subject already exists for this backend. Read it back so the call stays
-    // idempotent rather than surfacing the conflict as an error. The match keys on
-    // the backend + the scope's own subject column (NULL-safe for service, which
-    // names no subject), NOT on funding_source_id: a service grant is unique per
-    // backend across all sources, so the existing live grant may draw a DIFFERENT
-    // source than the one this call named — and that other source may be owned by a
-    // DIFFERENT operator. Join the source and read its owner so the outcome is
-    // owner-aware: the caller's own grant id is disclosed only when the conflicting
-    // grant draws a source this operator owns.
-    let existing: Option<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT g.id, s.owner_operator_id \
+    // Nothing was inserted: the subject has a live grant for this backend already, or the
+    // source may not have one. Read the live grant back to say which. It may draw another
+    // source than the one this call named, and at `service` scope that source may even
+    // belong to another operator.
+    let existing: Option<(Uuid, Uuid, Uuid)> = sqlx::query_as(
+        "SELECT g.id, s.id, s.owner_operator_id \
          FROM cw_core.storage_grant g \
          JOIN cw_core.storage_funding_source s ON s.id = g.funding_source_id \
          WHERE g.backend = $1 AND g.revoked_at IS NULL AND g.scope_kind = $2 \
@@ -581,24 +573,98 @@ where
     .fetch_optional(&mut *txn)
     .await?;
     txn.commit().await?;
-    match existing {
-        // The conflicting live grant draws a source this operator owns: the call is
-        // idempotent and may name its own grant.
-        Some((grant_id, owner)) if owner == owner_operator_id => {
-            Ok(Some(IssueOutcome::AlreadyGranted { grant_id }))
+    Ok(match existing {
+        // Its grant is one to move to another source, not one that uploads draw by.
+        Some((_, source_id, _))
+            if source_id == funding_source_id && status != SourceStatus::Active =>
+        {
+            Some(IssueOutcome::SourceNotActive)
         }
-        // The conflicting live grant draws a source ANOTHER operator owns. This is
-        // only reachable at service scope (its subject names no operator/account, so
-        // it collides across owners); report the conflict WITHOUT the foreign grant's
-        // id, so the caller surfaces a tenancy conflict rather than leaking another
-        // operator's grant identity.
-        Some(_) => Ok(Some(IssueOutcome::ServiceDefaultHeldByOtherOwner)),
+        Some((grant_id, source_id, _)) if source_id == funding_source_id => {
+            Some(IssueOutcome::AlreadyGranted { grant_id })
+        }
+        Some((_, source_id, owner)) if owner == owner_operator_id => {
+            Some(IssueOutcome::HeldByOwnSource { source_id })
+        }
+        // Reported WITHOUT the source or the grant: they are another tenant's.
+        Some(_) => Some(IssueOutcome::ServiceDefaultHeldByOtherOwner),
+        None if status != SourceStatus::Active => Some(IssueOutcome::SourceNotActive),
         // The conflicting row was revoked between the failed insert and this read (a
         // concurrent revoke). No live grant exists now; report it as a
         // not-yet-granted no-op shaped like the missing-source None so the caller
         // can retry. This is a vanishingly small window and self-heals on retry.
-        None => Ok(None),
+        None => None,
+    })
+}
+
+/// The outcome of [`transfer_grants`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferOutcome {
+    /// The live grants of the one source are on the other now.
+    Transferred {
+        /// How many there were.
+        grants: u64,
+    },
+    /// The other source is draining or retired, and would refuse the uploads.
+    TargetNotActive,
+    /// The two sources are one and the same, or belong to different backends.
+    Incompatible,
+}
+
+/// Move every live grant of one source to another source of the same operator and backend,
+/// at once: at no moment is a subject left without a source. Reports [`None`] when the
+/// operator does not own them both.
+///
+/// A grant keeps its id. The source that gives its grants away may be in any state. New
+/// charges draw from the other one from here on; an upload already charged settles by its
+/// own `funding_source_id`.
+///
+/// The executor is generic over [`sqlx::Acquire`] so the transfer can ride the route's
+/// transaction or run standalone against a pool.
+pub async fn transfer_grants<'a, A>(
+    executor: A,
+    owner_operator_id: Uuid,
+    from_source_id: Uuid,
+    to_source_id: Uuid,
+) -> Result<Option<TransferOutcome>>
+where
+    A: sqlx::Acquire<'a, Database = sqlx::Postgres>,
+{
+    let mut txn = executor.begin().await?;
+    // In one order for every caller, so that two transfers cannot wait for each other.
+    let mut ids = [from_source_id, to_source_id];
+    ids.sort_unstable();
+    let mut sources = Vec::with_capacity(ids.len());
+    for id in ids {
+        let Some(source) = lock_own_source(&mut txn, owner_operator_id, id).await? else {
+            return Ok(None);
+        };
+        sources.push((id, source));
     }
+    let [(first, (first_backend, _)), (_, (second_backend, _))] = sources.as_slice() else {
+        unreachable!("two ids were looked up")
+    };
+    if from_source_id == to_source_id || first_backend != second_backend {
+        return Ok(Some(TransferOutcome::Incompatible));
+    }
+    let (_, target_status) = &sources[usize::from(*first == from_source_id)].1;
+    if *target_status != SourceStatus::Active {
+        return Ok(Some(TransferOutcome::TargetNotActive));
+    }
+
+    // In place, so that a grant keeps its id, and a revocation that waited for this one
+    // ends the grant that is live.
+    let grants = sqlx::query(
+        "UPDATE cw_core.storage_grant SET funding_source_id = $2 \
+         WHERE funding_source_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(from_source_id)
+    .bind(to_source_id)
+    .execute(&mut *txn)
+    .await?
+    .rows_affected();
+    txn.commit().await?;
+    Ok(Some(TransferOutcome::Transferred { grants }))
 }
 
 /// The outcome of revoking a storage grant.
@@ -643,18 +709,18 @@ where
     // The CTE's existence arm pins the grant to a source this operator owns, so a
     // grant on a foreign or missing source never matches and is reported absent. The
     // conditional UPDATE stamps `revoked_at` only on a still-live grant, leaving an
-    // already-revoked one's timestamp intact. A plain committed UPDATE is enough:
-    // revocation is forward-looking, so no lock is taken.
+    // already-revoked one's timestamp intact. It asks the row itself, not the CTE: the row
+    // may have changed while the UPDATE waited for it.
     let row: Option<(bool,)> = sqlx::query_as(
         "WITH owned AS ( \
-             SELECT g.id, g.revoked_at FROM cw_core.storage_grant g \
+             SELECT g.id FROM cw_core.storage_grant g \
              JOIN cw_core.storage_funding_source s ON s.id = g.funding_source_id \
              WHERE g.id = $1 AND g.funding_source_id = $2 AND s.owner_operator_id = $3 \
          ), \
          updated AS ( \
              UPDATE cw_core.storage_grant g SET revoked_at = now() \
              FROM owned \
-             WHERE g.id = owned.id AND owned.revoked_at IS NULL \
+             WHERE g.id = owned.id AND g.revoked_at IS NULL \
              RETURNING g.id \
          ) \
          SELECT EXISTS (SELECT 1 FROM updated) AS changed FROM owned",

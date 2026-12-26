@@ -15,6 +15,6 @@
     "cbor2": "^2.3.0"
   },
   "overrides": {
-    "ip-address": "^10.7.0"
+    "ip-address": "^10.7.5"
   }
 }

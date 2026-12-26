@@ -14,13 +14,15 @@
 # ---------------------------------------------------------------------------
 # Stage 1 — builder. Compiles the release binary.
 #
-# rust:1-bookworm tracks the moving stable toolchain. The workspace is
-# rustls-only (no system OpenSSL) and its sqlx `migrate!()` macro reads the
-# migration tree from source at compile time, so the build needs no system libs
-# beyond the base image and no live database. --locked builds against the
-# committed Cargo.lock so the image resolves exactly the pinned dependency graph.
+# The compiler is named by its full version and --locked builds against the
+# committed Cargo.lock, so the same source is built by the same compiler from
+# the same dependencies whenever that happens. Raise the version by hand.
+#
+# The workspace is rustls-only (no system OpenSSL) and its sqlx `migrate!()`
+# macro reads the migration tree from source at compile time, so the build needs
+# no system libs beyond the base image and no live database.
 # ---------------------------------------------------------------------------
-FROM rust:1-bookworm AS builder
+FROM rust:1.100.1-trixie AS builder
 
 WORKDIR /build
 
@@ -40,7 +42,7 @@ RUN cargo build --release --locked -p gateway
 # operator drive root-gated control-plane routes from inside the network when
 # the control plane is not published (e.g. `docker compose exec gateway curl`).
 # ---------------------------------------------------------------------------
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim AS runtime
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
@@ -52,12 +54,12 @@ RUN groupadd --system --gid 1001 gateway \
 
 COPY --from=builder /build/target/release/gateway /usr/local/bin/gateway
 
-# Staging directories for in-flight uploads. /var/lib/gateway is a named volume
-# in the deploy compose (resumable-upload sessions and durable staging must
-# survive container recreation); creating the paths here with gateway ownership
-# lets Docker seed a fresh volume with the right owner, so the non-root process
-# can write to it from the first start.
-RUN mkdir -p /var/lib/gateway/staging /var/lib/gateway/durable \
+# The staging directory for in-flight uploads. /var/lib/gateway is a named volume
+# in the deploy compose (uploads under way must survive container recreation);
+# creating the path here with gateway ownership lets Docker seed a fresh volume
+# with the right owner, so the non-root process can write to it from the first
+# start.
+RUN mkdir -p /var/lib/gateway/durable \
  && chown -R gateway:gateway /var/lib/gateway
 
 USER gateway

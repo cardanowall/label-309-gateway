@@ -23,10 +23,11 @@
 //! [`crate::api::problem`].
 
 use axum::extract::DefaultBodyLimit;
-use axum::routing::{get, post, put};
+use axum::middleware::from_fn_with_state;
 use axum::Router;
-use tower_http::timeout::TimeoutLayer;
+use tower_http::timeout::RequestBodyTimeoutLayer;
 
+use crate::api::middleware::answer::{as_problem, in_time, Answers};
 use crate::api::state::AppState;
 
 pub mod account;
@@ -39,54 +40,71 @@ pub mod sessions;
 pub mod uploads;
 pub mod webhooks;
 
-/// The set of route templates the router serves, as `(method, path)` pairs,
-/// written as BARE suffixes (no version prefix — the router nests them under
-/// `/api/v1`).
-///
-/// This is the in-code inventory the route-coverage test cross-checks against the
-/// served OpenAPI document: every entry here must exist in the spec (whose paths
-/// are likewise bare, with the version carried by `servers`), and every spec
-/// path/method must be served. Keeping the list explicit (rather than reflecting
-/// over the axum router, which exposes no path inventory) makes the contract
-/// auditable in one place.
-pub const SERVED_ROUTES: &[(&str, &str)] = &[
-    ("post", "/poe/quote"),
-    ("post", "/poe/publish"),
-    ("post", "/poe/publish-batch"),
-    ("post", "/poe/uploads"),
-    ("get", "/poe/uploads/attempts/{attempt_id}"),
-    ("post", "/poe/uploads/sessions"),
-    ("put", "/poe/uploads/sessions/{sid}/chunks/{index}"),
-    ("get", "/poe/uploads/sessions/{sid}"),
-    ("post", "/poe/uploads/sessions/{sid}/complete"),
-    ("delete", "/poe/uploads/sessions/{sid}"),
-    ("get", "/poe/events/{poe_id}"),
-    ("get", "/records"),
-    ("get", "/records/count"),
-    ("get", "/records/{tx_hash}"),
-    ("get", "/account/balance"),
-    ("get", "/account/balance/events"),
-    ("get", "/account/ledger"),
-    ("post", "/webhooks"),
-    ("get", "/webhooks"),
-    ("get", "/webhooks/{id}"),
-    ("patch", "/webhooks/{id}"),
-    ("delete", "/webhooks/{id}"),
-    ("get", "/webhooks/{id}/deliveries"),
-    ("post", "/webhooks/{id}/deliveries/{delivery_id}/retry"),
-    ("post", "/webhooks/{id}/rotate-secret"),
-    ("post", "/webhooks/{id}/rotate-secret/commit"),
-    ("get", "/health"),
-    ("get", "/errors"),
-    ("get", "/docs"),
-    ("get", "/docs/scalar.js"),
-    ("get", "/openapi.json"),
-];
+routes! {
+    /// The uploads whose body is a whole batch of files.
+    const BATCH_UPLOAD, fn batch_upload() -> Router<AppState>;
+    post "/poe/uploads" => uploads::uploads;
+}
+
+routes! {
+    /// The uploads whose body is a piece of a file.
+    const CHUNK_UPLOAD, fn chunk_upload() -> Router<AppState>;
+    put "/poe/uploads/sessions/{sid}/chunks/{index}" => sessions::put_chunk;
+}
+
+routes! {
+    /// The other routes that run for longer than a request should.
+    const LONG_LIVED, fn long_lived() -> Router<AppState>;
+    post "/poe/uploads/sessions/{sid}/complete" => sessions::complete;
+    get "/poe/events/{poe_id}" => crate::api::sse::poe_events;
+    get "/account/balance/events" => crate::api::sse::balance_events;
+}
+
+routes! {
+    /// The ordinary exchanges of a request and a response.
+    const TIMED, fn timed() -> Router<AppState>;
+    // Public, unauthenticated.
+    get "/health" => meta::health;
+    get "/errors" => meta::errors;
+    get "/docs" => meta::docs;
+    get "/docs/scalar.js" => meta::docs_scalar_js;
+    get "/openapi.json" => meta::openapi;
+    // Creating records (poe:create).
+    post "/poe/quote" => quote::create;
+    post "/poe/publish" => publish::publish_one;
+    post "/poe/publish-batch" => publish::publish_batch;
+    get "/poe/uploads/attempts/{attempt_id}" => uploads::attempt_status;
+    post "/poe/uploads/sessions" => sessions::create;
+    get "/poe/uploads/sessions/{sid}" => sessions::status;
+    delete "/poe/uploads/sessions/{sid}" => sessions::abandon;
+    // Reading records (poe:read or anonymous).
+    get "/records" => records::list;
+    get "/records/count" => records::count;
+    get "/records/{tx_hash}" => records::get_one;
+    // The account (account:read).
+    get "/account/balance" => account::balance;
+    get "/account/ledger" => account::ledger;
+    // Webhook subscriptions (webhooks:read, webhooks:write).
+    post "/webhooks" => webhooks::create;
+    get "/webhooks" => webhooks::list;
+    get "/webhooks/{id}" => webhooks::get_one;
+    patch "/webhooks/{id}" => webhooks::patch;
+    delete "/webhooks/{id}" => webhooks::delete;
+    get "/webhooks/{id}/deliveries" => webhooks::deliveries;
+    post "/webhooks/{id}/deliveries/{delivery_id}/retry" => webhooks::retry_delivery;
+    post "/webhooks/{id}/rotate-secret" => webhooks::rotate_secret;
+    post "/webhooks/{id}/rotate-secret/commit" => webhooks::commit_rotation;
+}
+
+/// The routes of the data plane, as `(method, path)` pairs with bare paths: the version
+/// prefix is applied once, by the caller ([`crate::api::router`]).
+pub fn served_routes() -> impl Iterator<Item = (&'static str, &'static str)> {
+    [BATCH_UPLOAD, CHUNK_UPLOAD, LONG_LIVED, TIMED]
+        .concat()
+        .into_iter()
+}
 
 /// Build the data-plane router over a resolved [`AppState`].
-///
-/// Every route is declared with a bare suffix; the version segment is applied by
-/// the caller ([`crate::api::router`]) via a single `nest("/api/v1", …)`.
 pub fn build(state: AppState) -> Router {
     // The content-ingress routes carry multi-gigabyte bodies by design (content is
     // billed per byte; the only size caps are the operator-tunable DoS backstops in
@@ -101,7 +119,7 @@ pub fn build(state: AppState) -> Router {
         .config
         .upload_session_limits
         .chunk_request_body_limit();
-    let request_timeout = state.config.request_timeout;
+    let upload_idle_timeout = RequestBodyTimeoutLayer::new(state.config.upload_idle_timeout);
 
     // The streaming surfaces, exempt from the global request timeout. Each is
     // long-lived (or long-running) BY DESIGN and carries its own bound, so a
@@ -112,100 +130,31 @@ pub fn build(state: AppState) -> Router {
     // - The single-shot upload and the chunk PUT ingest bodies whose only size
     //   caps are the multi-GiB operator backstops — a legitimate client on a slow
     //   link streams for far longer than any sane request ceiling. The bytes are
-    //   bounded by the body limits, and the backend POST by the storage
-    //   `upload_timeout`.
+    //   bounded by the body limits, the wait for the next one by
+    //   `upload_idle_timeout`, and the send to the provider by the backend itself.
     // - Session `complete` hashes a file of up to the per-file ceiling and runs
-    //   the bounded backend store; its deadline is the storage `upload_timeout`,
-    //   which an operator sizes independently of (and above) the request ceiling.
-    let streaming = Router::new()
-        .route(
-            "/poe/uploads",
-            post(uploads::uploads).layer(DefaultBodyLimit::max(uploads_body_limit)),
-        )
-        .route(
-            "/poe/uploads/sessions/{sid}/chunks/{index}",
-            put(sessions::put_chunk).layer(DefaultBodyLimit::max(chunk_body_limit)),
-        )
-        .route(
-            "/poe/uploads/sessions/{sid}/complete",
-            post(sessions::complete),
-        )
-        .route("/poe/events/{poe_id}", get(crate::api::sse::poe_events))
-        .route(
-            "/account/balance/events",
-            get(crate::api::sse::balance_events),
+    //   the send to the provider, which goes on for as long as it moves.
+    let streaming = long_lived()
+        .merge(batch_upload().layer((
+            upload_idle_timeout.clone(),
+            DefaultBodyLimit::max(uploads_body_limit),
+        )))
+        .merge(
+            chunk_upload().layer((upload_idle_timeout, DefaultBodyLimit::max(chunk_body_limit))),
         );
 
     // Every other route is an ordinary request/response exchange and runs under
     // the global request timeout, so a drip-fed body, a wedged dependency, or a
     // pathological read frees its connection at the ceiling (a 408) instead of
     // pinning it for the client's lifetime.
-    let timed = Router::new()
-        // Public, unauthenticated meta routes.
-        .route("/health", get(meta::health))
-        .route("/errors", get(meta::errors))
-        .route("/docs", get(meta::docs))
-        .route("/docs/scalar.js", get(meta::docs_scalar_js))
-        .route("/openapi.json", get(meta::openapi))
-        // PoE create surface (poe:create).
-        .route("/poe/quote", post(quote::create))
-        .route("/poe/publish", post(publish::publish_one))
-        .route("/poe/publish-batch", post(publish::publish_batch))
-        .route(
-            "/poe/uploads/attempts/{attempt_id}",
-            get(uploads::attempt_status),
-        )
-        // Resumable / chunked upload sessions (additive sub-resource, poe:create).
-        .route("/poe/uploads/sessions", post(sessions::create))
-        .route(
-            "/poe/uploads/sessions/{sid}",
-            get(sessions::status).delete(sessions::abandon),
-        )
-        // PoE read surface (poe:read or anonymous).
-        .route("/records", get(records::list))
-        .route("/records/count", get(records::count))
-        .route("/records/{tx_hash}", get(records::get_one))
-        // Account surface (account:read).
-        .route("/account/balance", get(account::balance))
-        .route("/account/ledger", get(account::ledger))
-        // Webhook subscription surface (webhooks:read / webhooks:write).
-        .route("/webhooks", post(webhooks::create).get(webhooks::list))
-        .route(
-            "/webhooks/{id}",
-            get(webhooks::get_one)
-                .patch(webhooks::patch)
-                .delete(webhooks::delete),
-        )
-        .route("/webhooks/{id}/deliveries", get(webhooks::deliveries))
-        .route(
-            "/webhooks/{id}/deliveries/{delivery_id}/retry",
-            post(webhooks::retry_delivery),
-        )
-        .route(
-            "/webhooks/{id}/rotate-secret",
-            post(webhooks::rotate_secret),
-        )
-        .route(
-            "/webhooks/{id}/rotate-secret/commit",
-            post(webhooks::commit_rotation),
-        )
-        .layer(TimeoutLayer::with_status_code(
-            axum::http::StatusCode::REQUEST_TIMEOUT,
-            request_timeout,
-        ));
+    let answers = Answers::new(
+        &state.config.problem_type_base,
+        state.config.request_timeout,
+    );
+    let timed = timed().layer(from_fn_with_state(answers.clone(), in_time));
 
-    timed.merge(streaming).with_state(state)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn served_routes_are_unique() {
-        let mut seen = std::collections::HashSet::new();
-        for entry in SERVED_ROUTES {
-            assert!(seen.insert(entry), "duplicate served route {entry:?}");
-        }
-    }
+    timed
+        .merge(streaming)
+        .layer(from_fn_with_state(answers, as_problem))
+        .with_state(state)
 }

@@ -278,15 +278,18 @@ pub enum RegisterAndGrantOutcome {
 /// without writing anything; a grant that cannot resolve (the wallet or its scope
 /// account vanished mid-transaction) is reported as
 /// [`RegisterAndGrantOutcome::GrantUnresolved`] and the transaction is rolled back.
-pub async fn register_wallet_and_grant(
-    pool: &sqlx::PgPool,
+pub async fn register_wallet_and_grant<'a, A>(
+    executor: A,
     registrar_operator_id: Uuid,
     label: &str,
     address: &str,
     network: Network,
     scope: super::grant::GrantScope,
-) -> Result<RegisterAndGrantOutcome> {
-    let mut tx = pool.begin().await?;
+) -> Result<RegisterAndGrantOutcome>
+where
+    A: sqlx::Acquire<'a, Database = sqlx::Postgres>,
+{
+    let mut tx = executor.begin().await?;
 
     let registered =
         match register_wallet(&mut *tx, registrar_operator_id, label, address, network).await? {
@@ -322,20 +325,7 @@ pub async fn register_wallet_and_grant(
     // exactly when the wallet and grant do. The singleton key dedupes a re-register
     // or a racing periodic enqueue to a no-op; a suppressed enqueue is not an error
     // (another pass for this wallet is already in flight and will stock it).
-    crate::runtime::enqueue::enqueue_dedupe(
-        &mut *tx,
-        super::replenish::REPLENISH_QUEUE,
-        &super::replenish::TargetedReplenish {
-            wallet_id: registered.wallet_id,
-        },
-        crate::runtime::enqueue::EnqueueOptions {
-            singleton_key: Some(super::replenish::ReplenishPayload::singleton_key(
-                registered.wallet_id,
-            )),
-            ..Default::default()
-        },
-    )
-    .await?;
+    super::replenish::enqueue_groom(&mut tx, registered.wallet_id).await?;
 
     tx.commit().await?;
     Ok(RegisterAndGrantOutcome::Registered {
@@ -474,42 +464,55 @@ pub async fn load_wallet(pool: &sqlx::PgPool, wallet_id: Uuid) -> Result<Option<
     }))
 }
 
-/// List every active wallet whose registrar is an active operator on a network,
-/// in stable id order.
+/// A wallet the grooming pass has something to do for.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct TendedWallet {
+    /// Stable id.
+    pub id: Uuid,
+    /// Bech32 payment address.
+    pub address: String,
+    /// Whether the wallet serves publishes, and so is to be kept stocked.
+    pub active: bool,
+}
+
+/// Holds for an `operator_wallet` row `w` one of whose transactions may still land or need
+/// replacing.
+pub(super) const HAS_LIVE_ATTEMPT: &str = "EXISTS ( \
+     SELECT 1 FROM cw_core.chain_attempt a \
+     WHERE a.wallet_id = w.id AND a.status IN ('recorded', 'broadcast', 'stuck'))";
+
+/// The wallets on a network that the grooming pass tends, in stable id order, or only the
+/// named one if it is among them.
 ///
-/// This is the set the replenish job grooms: a wallet that is draining or retired,
-/// or whose registrar is disabled, is off the books and never replenished.
-/// Replenish is a registrar-side operation (it consolidates a wallet's own funds
-/// and needs the key the registrar holds), so the active-registrar gate is the
-/// right boundary; no spend grant is consulted. Ordered by id (UUIDv7, insertion
-/// order) so a pass is deterministic.
-pub async fn list_active_wallets(
+/// Those are the active wallets of active operators, and any other wallet for as long as
+/// it has a live transaction. The funds of such a wallet stay as they are, for the
+/// operator to withdraw, but its outputs are followed: replacing a stuck transaction takes
+/// one more input, and the operator may have to send it.
+///
+/// Keeping a wallet's own funds in shape is the registrar's side of things, so no spend
+/// grant is consulted.
+pub async fn wallets_to_tend(
     pool: &sqlx::PgPool,
     network: Network,
-) -> Result<Vec<OperatorWallet>> {
-    let rows = sqlx::query_as::<_, WalletRow>(
-        "SELECT w.id, w.registrar_operator_id, w.label, w.address, w.network, w.status \
-         FROM cw_core.operator_wallet w \
-         JOIN cw_core.operator o ON o.id = w.registrar_operator_id \
-         WHERE w.network = $1 AND w.status = 'active' AND o.status = 'active' \
-         ORDER BY w.id",
-    )
-    .bind(network.as_str())
-    .fetch_all(pool)
-    .await?;
-
-    rows.into_iter()
-        .map(|row| {
-            Ok(OperatorWallet {
-                id: row.id,
-                registrar_operator_id: row.registrar_operator_id,
-                label: row.label,
-                address: row.address,
-                network: Network::parse(&row.network)?,
-                status: row.status,
-            })
-        })
-        .collect()
+    only: Option<Uuid>,
+) -> Result<Vec<TendedWallet>> {
+    let sql = format!(
+        "SELECT * FROM ( \
+             SELECT w.id, w.address, w.status = 'active' AND o.status = 'active' AS active, \
+                    {HAS_LIVE_ATTEMPT} AS has_live_attempt \
+             FROM cw_core.operator_wallet w \
+             JOIN cw_core.operator o ON o.id = w.registrar_operator_id \
+             WHERE w.network = $1 AND ($2::uuid IS NULL OR w.id = $2) \
+         ) t \
+         WHERE active OR has_live_attempt \
+         ORDER BY id"
+    );
+    let wallets = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(network.as_str())
+        .bind(only)
+        .fetch_all(pool)
+        .await?;
+    Ok(wallets)
 }
 
 /// The Cardano network id a bech32 payment address encodes (1 for mainnet, 0 for

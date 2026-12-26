@@ -12,28 +12,38 @@
 
 #![cfg(feature = "pg-tests")]
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use age::secrecy::SecretString;
 use gateway_core::runtime::policy::reconcile;
-use gateway_core::testsupport::TestDb;
+use gateway_core::testsupport::{FakeUtxoSource, TestDb};
 use gateway_core::wallet::config::{LovelaceBand, Network, WalletConfig};
 use gateway_core::wallet::grant::GrantScope;
 use gateway_core::wallet::keyring::{derive_enterprise_address, unlock, UnlockedKeyring};
 use gateway_core::wallet::operator::{
-    create_operator, register_wallet_and_grant, RegisterAndGrantOutcome,
+    create_operator, register_wallet, register_wallet_and_grant, RegisterAndGrantOutcome,
+    RegisterOutcome,
 };
-use gateway_core::wallet::pool::pick_wallet;
+use gateway_core::wallet::pool::{spendable_wallets, WalletCandidate};
 use gateway_core::wallet::replenish::{
     replenish_policy, GroomOutcome, ReplenishHandler, ReplenishPayload, REPLENISH_QUEUE,
 };
 use gateway_core::wallet::submitter::StubSubmitter;
-use gateway_core::wallet::utxo::{self, ConfirmedSpend, ObservedUtxo, UtxoRef, UtxoSource};
-use gateway_core::Result;
+use gateway_core::wallet::utxo::{self, ConfirmedSpend, ObservedUtxo, UtxoRef};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use cardano_poe_tx::{ProtocolParams, SigningKey};
+
+/// The wallet a submit tries first, if any can take it.
+async fn pick_wallet(
+    pool: &sqlx::PgPool,
+    operator_id: Uuid,
+    network: Network,
+) -> gateway_core::Result<Option<WalletCandidate>> {
+    let wallets = spendable_wallets(pool, operator_id, network).await?;
+    Ok(wallets.into_iter().next())
+}
 
 /// A low scrypt work factor so the test keyring encrypt/decrypt is fast.
 const TEST_SCRYPT_LOG_N: u8 = 2;
@@ -78,25 +88,6 @@ async fn seed_params(pool: &sqlx::PgPool) {
     .expect("seed params");
 }
 
-/// A mock UTxO source returning a fixed set of observed outputs for any address.
-struct MockUtxoSource {
-    outputs: Mutex<Vec<ObservedUtxo>>,
-}
-
-impl MockUtxoSource {
-    fn new(outputs: Vec<ObservedUtxo>) -> Self {
-        Self {
-            outputs: Mutex::new(outputs),
-        }
-    }
-}
-
-impl UtxoSource for MockUtxoSource {
-    async fn address_utxos(&self, _address: &str) -> Result<Vec<ObservedUtxo>> {
-        Ok(self.outputs.lock().expect("source lock").clone())
-    }
-}
-
 /// An oversized pure-ADA source the replenisher can split into a band-mid set.
 fn splittable_source(config: &WalletConfig, byte: u8) -> ObservedUtxo {
     ObservedUtxo {
@@ -106,7 +97,7 @@ fn splittable_source(config: &WalletConfig, byte: u8) -> ObservedUtxo {
         },
         // Enough for four band-mid (6 ADA) outputs plus fee and change.
         lovelace: config.band.mid * 5 + 50_000_000,
-        pure_ada: true,
+        plain: true,
     }
 }
 
@@ -380,7 +371,7 @@ async fn targeted_pass_grooms_exactly_one_wallet() {
     let handler = ReplenishHandler::new(
         db.pool.clone(),
         keyring,
-        MockUtxoSource::new(vec![source]),
+        FakeUtxoSource::new(vec![source]),
         StubSubmitter::new(config.network).expect("stub"),
         config,
     );
@@ -407,13 +398,78 @@ async fn targeted_pass_grooms_exactly_one_wallet() {
             .expect("count b rows");
     assert_eq!(
         a_change,
-        i64::from(config.min_canonical_count),
-        "the targeted pass minted wallet A's canonical deficit as change"
+        i64::from(config.min_canonical_count) + 1,
+        "the targeted pass minted wallet A's canonical deficit, and a remainder"
     );
     assert_eq!(
         b_rows, 0,
         "the sibling wallet B was not touched by a targeted pass for A"
     );
+}
+
+/// A wallet being drained is on its way out: whatever asks for a groom of it by name,
+/// its funds stay as they are for the operator to withdraw.
+#[tokio::test]
+async fn a_draining_wallet_is_not_groomed_when_asked_for_by_name() {
+    let config = config(4);
+    let db = TestDb::fresh().await.expect("test database");
+    seed_params(&db.pool).await;
+    let operator_id = create_operator(&db.pool, "operator")
+        .await
+        .expect("operator");
+    let seed = [0x35; 32];
+    let address = derive_enterprise_address(
+        &SigningKey::from_seed(seed).verification_key(),
+        config.network,
+    )
+    .expect("address");
+    let wallet_id = match register_wallet(&db.pool, operator_id, "w", &address, config.network)
+        .await
+        .expect("register")
+    {
+        RegisterOutcome::Registered(wallet) => wallet.wallet_id,
+        other => panic!("register: {other:?}"),
+    };
+    sqlx::query("UPDATE cw_core.operator_wallet SET status = 'draining'")
+        .execute(&db.pool)
+        .await
+        .expect("drain");
+    let handler = ReplenishHandler::new(
+        db.pool.clone(),
+        unlocked_keyring(seed, &address),
+        FakeUtxoSource::new(vec![splittable_source(&config, 0xA2)]),
+        StubSubmitter::new(config.network).expect("stub"),
+        config,
+    );
+
+    let groomed = handler.run_once_for(wallet_id).await.expect("groom");
+
+    assert_eq!(groomed, GroomOutcome::Skipped);
+    let attempts: i64 = sqlx::query_scalar("SELECT count(*) FROM cw_core.chain_attempt")
+        .fetch_one(&db.pool)
+        .await
+        .expect("count attempts");
+    assert_eq!(attempts, 0);
+
+    // With a stuck transaction, though, what the operator sends for its replacement is
+    // taken note of. The rest of the funds still stay as they are.
+    sqlx::query(
+        "INSERT INTO cw_core.chain_attempt \
+           (id, kind, wallet_id, tx_hash, signed_tx, fee_lovelace, spent_inputs, status) \
+         VALUES ($1, 'split', $2, $3, '\\x00', 0, '[]', 'stuck')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(wallet_id)
+    .bind([0xA3u8; 32].as_slice())
+    .execute(&db.pool)
+    .await
+    .expect("insert a stuck attempt");
+    handler.run_once().await.expect("groom");
+    let states: Vec<String> = sqlx::query_scalar("SELECT state FROM cw_core.wallet_utxo")
+        .fetch_all(&db.pool)
+        .await
+        .expect("read outputs");
+    assert_eq!(states, ["available"]);
 }
 
 /// The exit assertion: a freshly registered, funded wallet becomes selectable for a
@@ -471,7 +527,7 @@ async fn registered_wallet_is_pickable_after_targeted_replenish_without_the_cron
     let handler = ReplenishHandler::new(
         db.pool.clone(),
         keyring,
-        MockUtxoSource::new(vec![source]),
+        FakeUtxoSource::new(vec![source]),
         StubSubmitter::new(config.network).expect("stub"),
         config,
     );

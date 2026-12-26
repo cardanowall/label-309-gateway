@@ -37,6 +37,12 @@ pub enum SubmitOutcome {
         /// The provider's rejection reason.
         reason: String,
     },
+    /// No provider has taken the transaction, or was even asked: each of them was over its
+    /// rate. No node has the bytes, and the same ones can be sent later.
+    NotTaken {
+        /// What the provider side said, for diagnostics.
+        detail: String,
+    },
     /// The submit's result is unknown (transport error, timeout): the input may
     /// or may not have been consumed. The lease holder MUST re-query the chain
     /// before releasing the UTxO, never release blindly.

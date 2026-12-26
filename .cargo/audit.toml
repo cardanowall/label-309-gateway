@@ -10,21 +10,38 @@
 
 [advisories]
 ignore = [
-    # rsa 0.9.x — RUSTSEC-2023-0071, "Marvin Attack" (timing side-channel).
+    # curve25519-dalek 4.1.3 — RUSTSEC-2026-0620, wrong scalar multiplication
+    # in the AVX-512 backend.
     #
-    # The `rsa` crate is pulled in by our `ans104` crate to produce the
-    # RSA-4096 PSS signatures that Arweave mandates for ANS-104 data items.
-    # The algorithm is fixed by the Arweave protocol and cannot be substituted.
+    # Not compiled into this workspace. In the 4.0–4.1 line the AVX-512 backend
+    # is built only by a nightly compiler (the crate's build script enables it on
+    # the nightly channel alone); the gateway builds on stable, where the serial
+    # and AVX2 backends the advisory clears are the only ones present. The fix is
+    # in 5.1.0, which the tree cannot reach yet: `pallas-crypto` 1.x requires
+    # `ed25519-dalek` 2, `age` 0.11 requires `x25519-dalek` 2, and the published
+    # `cardanowall` 0.12.0 the conformance suite pins requires both, all on
+    # `curve25519-dalek` 4, whose newest usable release is 4.1.3. Remove this
+    # entry when those three move to the 5.x line, and do not build the gateway
+    # on nightly while it stands.
+    "RUSTSEC-2026-0620",
+
+    # chrono 0.4 — RUSTSEC-2026-0543, crate no longer maintained.
     #
-    # The Marvin attack is a chosen-ciphertext timing oracle against RSA
-    # *decryption* with PKCS#1 v1.5 padding. This codebase never performs RSA
-    # decryption: the private key is used only for PSS *signing* of data items
-    # the gateway itself constructs, and the public key only for PSS
-    # verification. There is no decryption oracle, and no fine-grained signing
-    # timing oracle is exposed (signing happens server-side during an upload;
-    # the resulting signature is published on Arweave and is public anyway).
-    # No fixed release of the pure-Rust `rsa` crate exists. Risk accepted.
-    "RUSTSEC-2023-0071",
+    # Informational only (no vulnerability, no fixed version). Timestamps cross
+    # the database boundary as `chrono` types through `sqlx`, and the scheduler's
+    # cron parser (`croner`) computes its occurrences in them. The maintained
+    # alternatives do not overlap: `sqlx` offers `time`, `croner` offers `jiff`,
+    # so `chrono` is the one date type both interfaces accept today. Accepted
+    # until the workspace's date handling is moved as a whole.
+    "RUSTSEC-2026-0543",
+
+    # basic-toml 0.1.10 — RUSTSEC-2026-0374, crate no longer maintained.
+    #
+    # Informational only (no vulnerability). It parses the message-catalogue
+    # configuration inside a compile-time proc-macro that `age` 0.11 uses to embed
+    # its translations; it reads only files shipped in that crate and is not
+    # present at runtime. Accepted until the `age` line in use drops it.
+    "RUSTSEC-2026-0374",
 
     # paste 1.0.15 — RUSTSEC-2024-0436, crate no longer maintained.
     #

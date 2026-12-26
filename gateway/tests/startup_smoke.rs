@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use age::secrecy::SecretString;
-use gateway::assembly::{build_runtime, unlock_keyring};
+use gateway::assembly::{build_chain_egress, build_runtime, unlock_keyring};
 use gateway::config::GatewayConfig;
 use gateway_core::testsupport::TestDb;
 use gateway_core::wallet::config::Network;
@@ -179,9 +179,14 @@ async fn boots_registers_scheduled_jobs_and_shuts_down_cleanly() {
     // band fee-shape certification against the seeded params. A failure here
     // would mean the assembly is mis-wired.
     let runtime = Arc::new(
-        build_runtime(pool.clone(), &config, keyring)
-            .await
-            .expect("build the full runtime assembly"),
+        build_runtime(
+            pool.clone(),
+            &config,
+            keyring,
+            &build_chain_egress(&pool, &config),
+        )
+        .await
+        .expect("build the full runtime assembly"),
     );
 
     // The build provisioned the partitioned working set synchronously: the
@@ -263,6 +268,115 @@ async fn boots_registers_scheduled_jobs_and_shuts_down_cleanly() {
     let _ = std::fs::remove_dir_all(&dir);
 
     std::env::remove_var(gateway::config::WORKER_ID_ENV);
+}
+
+/// A stop waits for a client that has begun a request, and the operator who does not want to
+/// wait sends the signal again.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_second_signal_ends_the_process_at_once() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let db = TestDb::fresh().await.expect("test database");
+    seed_preprod_params(&db.pool).await;
+    let (secret, address) = test_wallet([9u8; 32], Network::Preprod);
+    let keyring = serde_json::json!({
+        "version": 1,
+        "entries": [
+            { "kind": "cardano-ed25519", "label": "primary", "address": address, "secret": secret }
+        ]
+    });
+    let dir = scratch_dir();
+    let keyring_path = dir.join("keyring.age");
+    std::fs::write(
+        &keyring_path,
+        encrypt_envelope(&keyring.to_string(), "pass"),
+    )
+    .expect("write");
+    let free_port = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let bind = free_port.local_addr().expect("address");
+    drop(free_port);
+    let config_path = dir.join("gateway.toml");
+    let config = format!(
+        r#"
+            network = "preprod"
+            keyring_path = "{}"
+            [band]
+            min = 4000000
+            max = 8000000
+            mid = 6000000
+            [wallet]
+            lease_secs = 120
+            min_canonical_count = 4
+            [chain]
+            koios_url = "http://127.0.0.1:1"
+            [static_rates]
+            ada_usd_micros = 480000
+            ar_usd_per_byte_femto = 1500
+            [http]
+            bind = "{bind}"
+            problem_type_base = "https://errors.example/v1"
+            margin_pct = 0.25
+        "#,
+        keyring_path.display()
+    );
+    std::fs::write(&config_path, config).expect("write config");
+    let log = std::fs::File::create(dir.join("log")).expect("create the log");
+    let mut gateway = std::process::Command::new(env!("CARGO_BIN_EXE_gateway"))
+        .env("GATEWAY_CONFIG", &config_path)
+        .env(gateway::config::DATABASE_URL_ENV, db_url_for(&db).await)
+        .env(gateway::config::KEYRING_PASSPHRASE_ENV, "pass")
+        .stdout(log)
+        .spawn()
+        .expect("start the gateway");
+    let signal = |pid: u32| {
+        let kill = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+        assert!(kill.expect("run kill").success());
+    };
+
+    let started = std::time::Instant::now();
+    let mut health = loop {
+        match TcpStream::connect(bind) {
+            Ok(stream) => break stream,
+            Err(_) if started.elapsed() < Duration::from_secs(30) => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => {
+                let _ = gateway.kill();
+                let log = std::fs::read_to_string(dir.join("log")).unwrap_or_default();
+                panic!("the gateway does not serve: {e}\n{log}");
+            }
+        }
+    };
+    write!(
+        health,
+        "GET /api/v1/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+    )
+    .expect("ask");
+    let mut answer = String::new();
+    health.read_to_string(&mut answer).expect("read the answer");
+    let version = format!(r#""version":"{}""#, env!("CARGO_PKG_VERSION"));
+    assert!(answer.contains(&version), "{answer}");
+
+    let mut unfinished = TcpStream::connect(bind).expect("connect");
+    unfinished.write_all(b"GET / HTTP/1.1\r\n").expect("begin");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    signal(gateway.id());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(gateway.try_wait().expect("look").is_none(), "it waits");
+    signal(gateway.id());
+    let asked = std::time::Instant::now();
+    while gateway.try_wait().expect("look").is_none() {
+        if asked.elapsed() > Duration::from_secs(10) {
+            let _ = gateway.kill();
+            panic!("the second signal is ignored");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The connection URL for this test's own database, read back from the handle's

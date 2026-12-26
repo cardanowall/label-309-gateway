@@ -339,13 +339,7 @@ async fn sequence_survives_dropping_the_partition_that_held_earlier_events() {
     );
 }
 
-/// Appending an event wakes the webhook fan-out drain in the SAME transaction
-/// as the outbox row: a `webhook_fanout` wake job (the shared wake singleton
-/// key) exists, due immediately, without waiting for the fallback cron tick.
-/// A burst of appends dedupes to ONE in-flight wake job. This is the regression
-/// guard for the firehose latency defect where nothing ever enqueued a fan-out
-/// job on an outbox write, so every lifecycle event waited for the next
-/// minute-cadence cron tick (up to ~120s outbox-to-delivery).
+/// Appending an event has the webhook fan-out run at once: without waiting for its schedule.
 #[tokio::test]
 async fn an_appended_event_wakes_the_fanout_drain_without_the_cron() {
     let db = TestDb::fresh().await.expect("test database");
@@ -360,50 +354,33 @@ async fn an_appended_event_wakes_the_fanout_drain_without_the_cron() {
     .await
     .expect("append the event");
 
-    let wakes: Vec<(String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
-        "SELECT singleton_key, run_at FROM cw_core.job \
-         WHERE queue = $1 AND state = 'available'",
+    let due: Option<bool> = sqlx::query_scalar(
+        "SELECT run_at <= now() FROM cw_core.job WHERE queue = $1 AND state = 'available'",
     )
     .bind(gateway_core::webhook::FANOUT_QUEUE)
-    .fetch_all(&db.pool)
+    .fetch_optional(&db.pool)
     .await
-    .expect("read fan-out jobs");
-    assert_eq!(
-        wakes.len(),
-        1,
-        "the append enqueued exactly one fan-out wake job"
-    );
-    assert_eq!(
-        wakes[0].0,
-        gateway_core::runtime::enqueue::WAKE_SINGLETON_KEY,
-        "the wake carries the shared wake singleton key"
-    );
-    assert!(
-        wakes[0].1 <= chrono::Utc::now(),
-        "the wake is due immediately, never deferred to a cron tick"
-    );
+    .expect("read the fan-out job");
+    assert_eq!(due, Some(true));
+}
 
-    // A burst of further appends dedupes against the in-flight wake: still one.
-    for i in 0..3 {
-        append_subject_event(
-            &db.pool,
-            "poe",
-            "wake-test",
-            "status.changed",
-            &json!({ "i": i }),
+/// A transaction that tells of one subject does not hold up those that tell of others.
+#[tokio::test]
+async fn events_of_different_subjects_are_appended_without_waiting() {
+    let db = TestDb::fresh().await.expect("test database");
+    let mut open = Vec::new();
+    for subject in ["first", "second", "third"] {
+        let mut tx = db.pool.begin().await.expect("begin");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            append_subject_event(&mut *tx, "poe", subject, "status.changed", &json!({})),
         )
         .await
-        .expect("append another event");
+        .expect("no other transaction is waited for")
+        .expect("append the event");
+        open.push(tx);
     }
-    let wake_count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM cw_core.job WHERE queue = $1 AND state = 'available'",
-    )
-    .bind(gateway_core::webhook::FANOUT_QUEUE)
-    .fetch_one(&db.pool)
-    .await
-    .expect("count fan-out jobs");
-    assert_eq!(
-        wake_count, 1,
-        "an event burst dedupes to one in-flight fan-out wake"
-    );
+    for tx in open {
+        tx.commit().await.expect("commit");
+    }
 }

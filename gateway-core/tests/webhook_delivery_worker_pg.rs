@@ -8,13 +8,13 @@
 //!   - the mid-stream cutoff is presence-based: an event fanned out before a
 //!     subscription exists is never delivered to it (no backlog replay), and one
 //!     fanned out after it exists is (no miss);
-//!   - the frontier claim keeps per-subject ordering per subscription, an exhausted
-//!     delivery unblocks the next seq (skip-after-exhaustion), and one slow
-//!     subject/endpoint never blocks another (no head-of-line blocking);
-//!   - a failing endpoint retries then dead-letters then auto-disables, emitting a
-//!     `webhook.endpoint_disabled` event;
-//!   - the delivery worker signs and POSTs a real receiver, resets the failure
-//!     budget on a 2xx, and re-schedules a failure with the capped backoff.
+//!   - the events of a subject reach a subscription in order, an exhausted delivery
+//!     unblocks the next one, and neither a subject nor an endpoint that has trouble holds
+//!     up another;
+//!   - a failing endpoint is paused, retried, and in the end disabled, emitting a
+//!     `webhook.endpoint_disabled` event; one that was merely quiet is not;
+//!   - the delivery worker signs and POSTs a real receiver, forgets the failures on a 2xx,
+//!     and re-schedules a failure with the capped backoff.
 //!
 //! Gated behind `pg-tests` so the default `cargo test` never needs a database.
 
@@ -34,10 +34,14 @@ use gateway_core::events::append_subject_event;
 use gateway_core::runtime::{JobContext, JobHandler, JobOutcome};
 use gateway_core::testsupport::TestDb;
 use gateway_core::wallet::keyring::{UnlockedKeyring, WebhookWrapKey};
-use gateway_core::webhook::delivery::{self, DeliveryPolicy};
+use gateway_core::webhook::delivery::{
+    claim_endpoints, explode_outbox_row, ClaimedDelivery, DeliveryPolicy, EndpointLease,
+};
 use gateway_core::webhook::egress::EgressConfig;
 use gateway_core::webhook::fanout::claim_unfanned;
-use gateway_core::webhook::{DeliveryHandler, FanoutHandler};
+use gateway_core::webhook::{
+    patch_endpoint, DeliveryHandler, EndpointPatch, EndpointScope, EndpointStatus, FanoutHandler,
+};
 
 // ---------------------------------------------------------------------------
 // Seed helpers (operator / account / poe_record / endpoint).
@@ -174,22 +178,64 @@ async fn append_and_fanout(pool: &sqlx::PgPool, record_id: Uuid, event_type: &st
         .expect("fanout")
 }
 
-/// Claim a specific delivery row through the lease-granting claim path and return
-/// its lease token, so a test that drives `record_failure` directly presents the
-/// claim token the terminal CAS is fenced on. The row must be the due frontier row
-/// for its (endpoint, subject); the tests that use this prepared it to be exactly
-/// that.
-async fn claim_lease_for(pool: &sqlx::PgPool, delivery_id: Uuid) -> Uuid {
-    let mut tx = pool.begin().await.expect("begin");
-    let leases = delivery::claim_due(&mut tx, 64, Duration::seconds(60))
-        .await
-        .expect("claim");
-    tx.commit().await.expect("commit");
-    leases
+/// Lease an endpoint that has something due, and get what is to be sent to it.
+async fn lease_next(pool: &sqlx::PgPool, endpoint: Uuid) -> (EndpointLease, ClaimedDelivery) {
+    let minute = Duration::seconds(60);
+    let leases = claim_endpoints(pool, 64, minute).await.expect("claim");
+    let lease = leases
         .into_iter()
-        .find(|l| l.id == delivery_id)
-        .map(|l| l.claim_token)
-        .expect("the target delivery is claimable as its due frontier row")
+        .find(|lease| lease.endpoint_id == endpoint);
+    let lease = lease.expect("the endpoint has something due");
+    let delivery = lease.next(pool, minute).await.expect("next delivery");
+    (lease, delivery.expect("a delivery is due"))
+}
+
+/// A delivery worker of the default policy that reaches the local receivers.
+fn worker(pool: &sqlx::PgPool, keyring: &Arc<UnlockedKeyring>) -> DeliveryHandler {
+    worker_with(pool, keyring, DeliveryPolicy::default())
+}
+
+fn worker_with(
+    pool: &sqlx::PgPool,
+    keyring: &Arc<UnlockedKeyring>,
+    policy: DeliveryPolicy,
+) -> DeliveryHandler {
+    DeliveryHandler::new(pool.clone(), keyring.clone(), loopback_egress(), policy)
+}
+
+/// The state of each delivery to an endpoint, oldest first.
+async fn states(pool: &sqlx::PgPool, endpoint: Uuid) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT state FROM cw_core.webhook_delivery WHERE endpoint_id = $1 ORDER BY id",
+    )
+    .bind(endpoint)
+    .fetch_all(pool)
+    .await
+    .expect("states")
+}
+
+/// Let an amount of time pass for everything the deliveries wait for.
+async fn pass_time(pool: &sqlx::PgPool, by: &str) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "UPDATE cw_core.webhook_delivery SET next_attempt_at = next_attempt_at - interval '{by}'; \
+         UPDATE cw_core.webhook_endpoint \
+            SET claim_expires_at = claim_expires_at - interval '{by}', \
+                next_send_at = next_send_at - interval '{by}', \
+                failing_since = failing_since - interval '{by}', \
+                unsigned_since = unsigned_since - interval '{by}', \
+                last_success_at = last_success_at - interval '{by}'"
+    )))
+    .execute(pool)
+    .await
+    .expect("pass time");
+}
+
+/// Give each delivery made so far one attempt.
+async fn one_attempt_each(pool: &sqlx::PgPool) {
+    sqlx::query("UPDATE cw_core.webhook_delivery SET max_attempts = 1")
+        .execute(pool)
+        .await
+        .expect("cap attempts");
 }
 
 /// Count delivery rows for an endpoint.
@@ -487,7 +533,7 @@ async fn fanout_is_exactly_once_across_a_mid_fanout_crash() {
     };
     {
         let mut tx = pool.begin().await.expect("begin");
-        delivery::explode_outbox_row(&pool, &mut tx, &row)
+        explode_outbox_row(&pool, &mut tx, &row)
             .await
             .expect("explode");
         tx.rollback().await.expect("rollback (simulated crash)");
@@ -605,167 +651,108 @@ async fn new_subscriber_starts_at_a_subject_seq_above_one() {
 }
 
 // ---------------------------------------------------------------------------
-// Delivery ordering, skip-after-exhaustion, no-HOL (the §2a claim).
+// Who waits for whom.
 // ---------------------------------------------------------------------------
 
-/// The frontier claim returns only the lowest pending seq per (endpoint, subject):
-/// seq N+1 is never claimable while seq N is still pending.
+/// The events of a subject go out in order: a later one waits until the one before it is
+/// delivered or given up. Another subject does not wait.
 #[tokio::test]
-async fn claim_returns_only_the_lowest_pending_seq_per_subject() {
+async fn an_event_waits_only_for_the_one_before_it() {
     let db = TestDb::fresh().await.expect("db");
     let pool = db.pool.clone();
-
     let operator = seed_operator(&pool).await;
     let account = seed_account(&pool, operator).await;
-    let record = seed_poe_record(&pool, operator, Some(account)).await;
     let keyring = test_keyring();
-    // The endpoint must exist for fan-out to produce delivery rows; its id is not
-    // referenced because the claim is asserted on the deliveries it produces.
-    let _ep = seed_account_endpoint(&pool, &keyring, account, "https://x/", vec![]).await;
+    let receiver = ReceiverSink::spawn(vec![500, 200, 500, 200]);
+    let ep = seed_account_endpoint(&pool, &keyring, account, &receiver.url(), vec![]).await;
 
-    // Fan out three events for one subject (seq 1, 2, 3).
-    for _ in 0..3 {
-        append_and_fanout(&pool, record, "confirmed").await;
-    }
-
-    // The claim returns exactly one row, and it is the lowest seq (1).
-    let mut tx = pool.begin().await.expect("begin");
-    let claimed = delivery::claim_due(&mut tx, 10, chrono::Duration::seconds(60))
-        .await
-        .expect("claim");
-    assert_eq!(
-        claimed.len(),
-        1,
-        "only the frontier row per (endpoint, subject) is claimable"
-    );
-    let seq: i64 =
-        sqlx::query_scalar("SELECT subject_seq FROM cw_core.webhook_delivery WHERE id = $1")
-            .bind(claimed[0].id)
-            .fetch_one(&mut *tx)
-            .await
-            .expect("seq");
-    assert_eq!(seq, 1, "the frontier is the lowest pending seq");
-    tx.rollback().await.expect("rollback");
-}
-
-/// An exhausted (failed) delivery unblocks the next seq for its (endpoint,
-/// subject): once seq 1 is terminally `failed`, the claim returns seq 2.
-#[tokio::test]
-async fn exhausted_delivery_unblocks_the_next_seq() {
-    let db = TestDb::fresh().await.expect("db");
-    let pool = db.pool.clone();
-
-    let operator = seed_operator(&pool).await;
-    let account = seed_account(&pool, operator).await;
     let record = seed_poe_record(&pool, operator, Some(account)).await;
-    let keyring = test_keyring();
-    let ep = seed_account_endpoint(&pool, &keyring, account, "https://x/", vec![]).await;
-
-    for _ in 0..2 {
-        append_and_fanout(&pool, record, "confirmed").await;
-    }
-    // Force seq 1's delivery terminal: a max_attempts=1 row that fails once is
-    // exhausted.
-    let seq1: Uuid = sqlx::query_scalar(
-        "SELECT id FROM cw_core.webhook_delivery WHERE endpoint_id = $1 AND subject_seq = 1",
-    )
-    .bind(ep)
-    .fetch_one(&pool)
-    .await
-    .expect("seq1 id");
-    sqlx::query("UPDATE cw_core.webhook_delivery SET max_attempts = 1 WHERE id = $1")
-        .bind(seq1)
+    let other = seed_poe_record(&pool, operator, Some(account)).await;
+    append_and_fanout(&pool, record, "confirmed").await;
+    append_and_fanout(&pool, record, "confirmed").await;
+    append_and_fanout(&pool, other, "confirmed").await;
+    sqlx::query("UPDATE cw_core.webhook_delivery SET max_attempts = 2")
         .execute(&pool)
         .await
         .expect("cap attempts");
 
-    // Claim seq 1 to obtain its POST lease, then record the (exhausting) failure
-    // under that lease — the terminal CAS is fenced on the claim token.
-    let token1 = claim_lease_for(&pool, seq1).await;
-    let outcome = delivery::record_failure(
-        &pool,
-        seq1,
-        token1,
-        Some(500),
-        "forced exhaustion",
-        &DeliveryPolicy::default(),
-    )
-    .await
-    .expect("record failure");
-    assert_eq!(outcome, delivery::FailureOutcome::Exhausted);
+    let worker = worker(&pool, &keyring);
+    let due = worker.run_once().await.expect("first pass");
+    assert_eq!(states(&pool, ep).await, ["pending", "pending", "delivered"]);
+    assert!(due.expect("work is left") > Utc::now(), "it is not due yet");
 
-    let state: String =
-        sqlx::query_scalar("SELECT state FROM cw_core.webhook_delivery WHERE id = $1")
-            .bind(seq1)
-            .fetch_one(&pool)
-            .await
-            .expect("state");
+    pass_time(&pool, "10 seconds").await;
+    worker.run_once().await.expect("second pass");
     assert_eq!(
-        state, "failed",
-        "the exhausted delivery is a terminal dead-letter"
+        states(&pool, ep).await,
+        ["failed", "delivered", "delivered"]
     );
-
-    // The claim now returns seq 2: the failed predecessor does not block it.
-    let mut tx = pool.begin().await.expect("begin");
-    let claimed = delivery::claim_due(&mut tx, 10, chrono::Duration::seconds(60))
-        .await
-        .expect("claim");
-    assert_eq!(claimed.len(), 1);
-    let seq: i64 =
-        sqlx::query_scalar("SELECT subject_seq FROM cw_core.webhook_delivery WHERE id = $1")
-            .bind(claimed[0].id)
-            .fetch_one(&mut *tx)
-            .await
-            .expect("seq");
-    assert_eq!(seq, 2, "skip-after-exhaustion: the next seq is unblocked");
-    tx.rollback().await.expect("rollback");
+    let sent: Vec<String> = receiver
+        .deliveries()
+        .iter()
+        .map(|sent| sent.webhook_id.replace(&format!(":{ep}"), ""))
+        .collect();
+    let first = format!("poe_record:{record}:1");
+    let second = format!("poe_record:{record}:2");
+    let third = format!("poe_record:{other}:1");
+    assert_eq!(sent, [first.clone(), third, first, second]);
 }
 
-/// No head-of-line blocking: a pending-but-not-yet-due seq 1 for one subject does
-/// not block another subject's (or another endpoint's) frontier.
+/// An endpoint that does not answer holds up nobody else. It gets one request at a time, and
+/// after a few it is left alone for a while, however much is waiting for it.
 #[tokio::test]
-async fn no_head_of_line_blocking_across_subjects_and_endpoints() {
+async fn an_endpoint_that_does_not_answer_holds_up_only_itself() {
     let db = TestDb::fresh().await.expect("db");
     let pool = db.pool.clone();
-
     let operator = seed_operator(&pool).await;
     let account = seed_account(&pool, operator).await;
     let keyring = test_keyring();
-    let ep_a = seed_account_endpoint(&pool, &keyring, account, "https://x/", vec![]).await;
-    // The second endpoint must exist so the no-HOL claim has another frontier group;
-    // its id is not referenced (the assertion is on the count of claimable rows).
-    let _ep_b = seed_account_endpoint(&pool, &keyring, account, "https://x/", vec![]).await;
+    let slow = std::time::Duration::from_secs(1);
+    let silent = ReceiverSink::spawn_with_delay(vec![503], slow);
+    let ep = seed_account_endpoint(&pool, &keyring, account, &silent.url(), vec![]).await;
+    for _ in 0..8 {
+        let record = seed_poe_record(&pool, operator, Some(account)).await;
+        append_and_fanout(&pool, record, "confirmed").await;
+    }
 
-    // Two distinct subjects, each fanned to both endpoints.
-    let record_one = seed_poe_record(&pool, operator, Some(account)).await;
-    let record_two = seed_poe_record(&pool, operator, Some(account)).await;
-    append_and_fanout(&pool, record_one, "confirmed").await;
-    append_and_fanout(&pool, record_two, "confirmed").await;
+    let worker = worker(&pool, &keyring);
+    let late_event = async {
+        // It comes up while the pass is busy with the endpoint that does not answer.
+        tokio::time::sleep(slow / 2).await;
+        let healthy = ReceiverSink::spawn(vec![200]);
+        let ep = seed_operator_endpoint(&pool, &keyring, operator, &healthy.url(), vec![]).await;
+        let record = seed_poe_record(&pool, operator, None).await;
+        append_and_fanout(&pool, record, "confirmed").await;
+        while states(&pool, ep).await != ["delivered"] {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        silent.count()
+    };
+    let (pass, sent_meanwhile) = tokio::join!(worker.run_once(), late_event);
+    pass.expect("delivery pass");
+    assert!(sent_meanwhile < 3, "it was delivered during the slow sends");
 
-    // Push endpoint A's record_one delivery into the future (a slow/retrying row).
-    sqlx::query(
-        "UPDATE cw_core.webhook_delivery SET next_attempt_at = now() + interval '1 hour' \
-         WHERE endpoint_id = $1 AND subject_id = $2",
-    )
-    .bind(ep_a)
-    .bind(record_one.to_string())
-    .execute(&pool)
-    .await
-    .expect("delay one row");
-
-    // The claim still returns the other three frontier rows (A/record_two,
-    // B/record_one, B/record_two); only A/record_one is held back by its own
-    // not-yet-due time, blocking neither the other subject nor the other endpoint.
-    let mut tx = pool.begin().await.expect("begin");
-    let claimed = delivery::claim_due(&mut tx, 10, chrono::Duration::seconds(60))
-        .await
-        .expect("claim");
+    assert_eq!(silent.count(), 3, "then the endpoint is paused");
+    worker.run_once().await.expect("a pass during the pause");
+    assert_eq!(silent.count(), 3);
+    pass_time(&pool, "10 seconds").await;
+    worker.run_once().await.expect("a pass after the pause");
     assert_eq!(
-        claimed.len(),
-        3,
-        "a not-yet-due row blocks only its own (endpoint, subject) frontier, not others"
+        silent.count(),
+        4,
+        "one request finds out that nothing changed"
     );
-    tx.rollback().await.expect("rollback");
+
+    // Its owner says that it is fixed, so it is not left to wait for the next probe.
+    let patch = EndpointPatch {
+        status: Some(EndpointStatus::Active),
+        ..EndpointPatch::default()
+    };
+    patch_endpoint(&pool, EndpointScope::Account(account), ep, &patch)
+        .await
+        .expect("activate");
+    worker.run_once().await.expect("a pass after the fix");
+    assert_eq!(silent.count(), 7);
 }
 
 // ---------------------------------------------------------------------------
@@ -835,76 +822,32 @@ async fn delivery_worker_delivers_and_marks_delivered() {
     );
 }
 
-/// A receiver that 500s then 200s: the first delivery pass records a transient
-/// failure (still pending, next_attempt_at advanced); after the row is made due
-/// again a second pass succeeds, reusing the SAME Webhook-Id and body.
+/// A delivery that failed is made again later, under the same `Webhook-Id` and with the same
+/// body.
 #[tokio::test]
 async fn delivery_worker_retries_a_500_then_succeeds() {
     let db = TestDb::fresh().await.expect("db");
     let pool = db.pool.clone();
-
     let operator = seed_operator(&pool).await;
     let account = seed_account(&pool, operator).await;
     let record = seed_poe_record(&pool, operator, Some(account)).await;
-
     let receiver = ReceiverSink::spawn(vec![500, 200]);
     let keyring = test_keyring();
     let ep = seed_account_endpoint(&pool, &keyring, account, &receiver.url(), vec![]).await;
-
     append_and_fanout(&pool, record, "confirmed").await;
 
-    let handler = DeliveryHandler::new(
-        pool.clone(),
-        keyring,
-        loopback_egress(),
-        DeliveryPolicy::default(),
-    );
+    let worker = worker(&pool, &keyring);
+    worker.run_once().await.expect("first pass");
+    assert_eq!(states(&pool, ep).await, ["pending"]);
+    assert_eq!(receiver.count(), 1, "the retry is not immediate");
+    pass_time(&pool, "10 seconds").await;
+    worker.run_once().await.expect("second pass");
+    assert_eq!(states(&pool, ep).await, ["delivered"]);
 
-    // Drive delivery passes, re-arming the row to due between passes, until the
-    // receiver has seen both the 500 and the 200. Full jitter means a retry MIGHT
-    // re-fire within one pass, so the loop bounds the run rather than asserting a
-    // single intermediate state: the contract is "a 500 is retried, not dropped,
-    // and the same delivery eventually succeeds", which the end state proves.
-    let mut state = String::new();
-    for _ in 0..5 {
-        handler.run_once().await.expect("delivery pass");
-        // Re-arm a still-pending row so the next pass retries it without waiting on
-        // the (possibly multi-second) jittered backoff.
-        sqlx::query(
-            "UPDATE cw_core.webhook_delivery SET next_attempt_at = now() \
-             WHERE endpoint_id = $1 AND state = 'pending'",
-        )
-        .bind(ep)
-        .execute(&pool)
-        .await
-        .expect("re-arm");
-        state =
-            sqlx::query_scalar("SELECT state FROM cw_core.webhook_delivery WHERE endpoint_id = $1")
-                .bind(ep)
-                .fetch_one(&pool)
-                .await
-                .expect("row");
-        if state == "delivered" {
-            break;
-        }
-    }
-    assert_eq!(
-        state, "delivered",
-        "the retry after a 500 eventually succeeds"
-    );
-
-    // The receiver saw the 500 then the 200; both POSTs carried the identical
-    // Webhook-Id and body (a retry re-uses the frozen delivery, re-signed).
     let got = receiver.deliveries();
-    assert_eq!(got.len(), 2, "exactly the 500 attempt then the 200 attempt");
-    assert_eq!(
-        got[0].webhook_id, got[1].webhook_id,
-        "a retry reuses the same Webhook-Id"
-    );
-    assert_eq!(
-        got[0].body, got[1].body,
-        "a retry signs the same frozen body"
-    );
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].webhook_id, got[1].webhook_id);
+    assert_eq!(got[0].body, got[1].body);
 }
 
 /// An endpoint that always fails accrues consecutive exhausted deliveries until the
@@ -914,61 +857,27 @@ async fn delivery_worker_retries_a_500_then_succeeds() {
 async fn sustained_failure_auto_disables_and_emits_an_event() {
     let db = TestDb::fresh().await.expect("db");
     let pool = db.pool.clone();
-
     let operator = seed_operator(&pool).await;
     let account = seed_account(&pool, operator).await;
     let keyring = test_keyring();
-    let ep = seed_account_endpoint(&pool, &keyring, account, "https://x/", vec![]).await;
+    let receiver = ReceiverSink::spawn(vec![500]);
+    let ep = seed_account_endpoint(&pool, &keyring, account, &receiver.url(), vec![]).await;
+    for _ in 0..4 {
+        let record = seed_poe_record(&pool, operator, Some(account)).await;
+        append_and_fanout(&pool, record, "confirmed").await;
+    }
+    one_attempt_each(&pool).await;
 
-    // A fast budget so the test drives it quickly: disable after 3 consecutive
-    // exhausted deliveries.
     let policy = DeliveryPolicy {
         auto_disable_consecutive: 3,
         ..DeliveryPolicy::default()
     };
-
-    // Drive three exhausted deliveries (each a distinct subject so they are
-    // independent frontier rows), forcing each to exhaust with max_attempts=1.
-    for _ in 0..3 {
-        let record = seed_poe_record(&pool, operator, Some(account)).await;
-        append_and_fanout(&pool, record, "confirmed").await;
-        let id: Uuid = sqlx::query_scalar(
-            "SELECT id FROM cw_core.webhook_delivery WHERE endpoint_id = $1 AND subject_id = $2",
-        )
-        .bind(ep)
-        .bind(record.to_string())
-        .fetch_one(&pool)
-        .await
-        .expect("delivery id");
-        sqlx::query("UPDATE cw_core.webhook_delivery SET max_attempts = 1 WHERE id = $1")
-            .bind(id)
-            .execute(&pool)
-            .await
-            .expect("cap");
-        let token = claim_lease_for(&pool, id).await;
-        delivery::record_failure(&pool, id, token, Some(500), "always fails", &policy)
-            .await
-            .expect("record failure");
-    }
-
-    // The endpoint is auto-disabled with the consecutive-failures reason.
-    let (status, reason, consecutive): (String, Option<String>, i32) = sqlx::query_as(
-        "SELECT status, disabled_reason, consecutive_failures \
-         FROM cw_core.webhook_endpoint WHERE id = $1",
-    )
-    .bind(ep)
-    .fetch_one(&pool)
-    .await
-    .expect("endpoint");
+    let worker = worker_with(&pool, &keyring, policy);
+    worker.run_once().await.expect("delivery pass");
     assert_eq!(
-        status, "disabled",
-        "the budget exhausts and auto-disables the endpoint"
+        disabled(&pool, ep).await.as_deref(),
+        Some("consecutive_failures")
     );
-    assert_eq!(reason.as_deref(), Some("consecutive_failures"));
-    assert_eq!(consecutive, 3, "three consecutive exhausted deliveries");
-
-    // A `webhook.endpoint_disabled` event was appended on the owning account's
-    // subject so the operator's firehose/SSE hears the disable.
     let disable_events: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM cw_core.subject_event \
          WHERE subject_kind = 'account' AND subject_id = $1 \
@@ -978,147 +887,100 @@ async fn sustained_failure_auto_disables_and_emits_an_event() {
     .fetch_one(&pool)
     .await
     .expect("count disable events");
+    assert_eq!(disable_events, 1);
+
+    // Another endpoint of the account is told which one it is, and why.
+    let other =
+        seed_account_endpoint(&pool, &keyring, account, "https://other.test/hook", vec![]).await;
+    FanoutHandler::new(pool.clone())
+        .run_once()
+        .await
+        .expect("fanout");
+    let told: serde_json::Value = sqlx::query_scalar(
+        "SELECT body -> 'data' FROM cw_core.webhook_delivery \
+          WHERE endpoint_id = $1 AND body ->> 'type' = 'webhook_endpoint_disabled'",
+    )
+    .bind(other)
+    .fetch_one(&pool)
+    .await
+    .expect("the event of the other endpoint");
     assert_eq!(
-        disable_events, 1,
-        "exactly one auto-disable event is emitted"
+        told,
+        serde_json::json!({ "endpoint_id": ep.to_string(), "reason": "consecutive_failures" })
     );
 
-    // A disabled endpoint contributes no claimable rows: its pending backlog freezes.
-    let mut tx = pool.begin().await.expect("begin");
-    let claimed = delivery::claim_due(&mut tx, 10, chrono::Duration::seconds(60))
+    sqlx::query("UPDATE cw_core.webhook_endpoint SET status = 'paused' WHERE id = $1")
+        .bind(other)
+        .execute(&pool)
         .await
-        .expect("claim");
-    assert!(
-        claimed.is_empty(),
-        "a disabled endpoint contributes no claimable deliveries"
+        .expect("pause the other endpoint");
+
+    // What is left waits until the endpoint is active again.
+    pass_time(&pool, "1 day").await;
+    let due = worker.run_once().await.expect("delivery pass");
+    assert_eq!((due, receiver.count()), (None, 3));
+    assert_eq!(
+        states(&pool, ep).await,
+        ["failed", "failed", "failed", "pending"]
     );
-    tx.rollback().await.expect("rollback");
 }
 
-/// Regression: a second exhaustion that finds the endpoint already auto-disabled
-/// appends NO second `webhook.endpoint_disabled` event.
-///
-/// `disable_endpoint` once appended the disable event unconditionally, gated only by
-/// a `status <> 'disabled'` UPDATE whose row count it ignored. Two exhaustions that
-/// both crossed the budget therefore each emitted the subject event, so a downstream
-/// automation fired the disable twice for one logical enabled→disabled transition.
-/// The fix gates the event on the flip's `rows_affected`: only the transition emits
-/// it. This drives two exhausting deliveries on the same endpoint (distinct subjects,
-/// so independent frontier rows) past a budget of 1 and asserts exactly one event.
+/// Why an endpoint is disabled, if it is.
+async fn disabled(pool: &sqlx::PgPool, endpoint: Uuid) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT disabled_reason FROM cw_core.webhook_endpoint WHERE id = $1 \
+            AND (status = 'disabled') = (disabled_reason IS NOT NULL)",
+    )
+    .bind(endpoint)
+    .fetch_one(pool)
+    .await
+    .expect("endpoint")
+}
+
+/// How long an endpoint has been failing counts from its first failure. That nothing was sent
+/// to it over a quiet week says nothing about it.
 #[tokio::test]
-async fn a_second_exhaustion_on_an_already_disabled_endpoint_emits_no_duplicate_event() {
+async fn an_endpoint_is_disabled_for_failing_and_not_for_being_quiet() {
     let db = TestDb::fresh().await.expect("db");
     let pool = db.pool.clone();
-
     let operator = seed_operator(&pool).await;
     let account = seed_account(&pool, operator).await;
     let keyring = test_keyring();
-    let ep = seed_account_endpoint(&pool, &keyring, account, "https://x/", vec![]).await;
-
-    // Disable on the FIRST exhaustion, so the second exhaustion finds the endpoint
-    // already disabled — the duplicate-event path.
-    let policy = DeliveryPolicy {
-        auto_disable_consecutive: 1,
-        ..DeliveryPolicy::default()
-    };
-
-    // Fan out two deliveries on distinct subjects (independent frontier rows for the
-    // same endpoint) BEFORE either exhausts, so BOTH delivery rows exist while the
-    // endpoint is still active. (A disabled endpoint is excluded from fan-out, so the
-    // second row would never be created if we disabled before fanning it out.)
-    let mut delivery_ids = Vec::new();
-    for _ in 0..2 {
+    let receiver = ReceiverSink::spawn(vec![200, 500]);
+    let ep = seed_account_endpoint(&pool, &keyring, account, &receiver.url(), vec![]).await;
+    let worker = worker(&pool, &keyring);
+    let send_one = async || {
         let record = seed_poe_record(&pool, operator, Some(account)).await;
         append_and_fanout(&pool, record, "confirmed").await;
-        let id: Uuid = sqlx::query_scalar(
-            "SELECT id FROM cw_core.webhook_delivery WHERE endpoint_id = $1 AND subject_id = $2",
-        )
-        .bind(ep)
-        .bind(record.to_string())
-        .fetch_one(&pool)
-        .await
-        .expect("delivery id");
-        sqlx::query("UPDATE cw_core.webhook_delivery SET max_attempts = 1 WHERE id = $1")
-            .bind(id)
-            .execute(&pool)
-            .await
-            .expect("cap");
-        delivery_ids.push(id);
-    }
-
-    // Claim BOTH leases up front while the endpoint is still active (the first
-    // exhaustion will disable it, after which claim_due excludes its rows). Both
-    // distinct-subject frontier rows are claimable in one pass.
-    let tokens: Vec<(Uuid, Uuid)> = {
-        let mut tx = pool.begin().await.expect("begin claim");
-        let leases = delivery::claim_due(&mut tx, 64, Duration::seconds(60))
-            .await
-            .expect("claim both leases");
-        tx.commit().await.expect("commit claim");
-        delivery_ids
-            .iter()
-            .map(|id| {
-                let token = leases
-                    .iter()
-                    .find(|l| l.id == *id)
-                    .map(|l| l.claim_token)
-                    .expect("both deliveries are claimable while active");
-                (*id, token)
-            })
-            .collect()
+        one_attempt_each(&pool).await;
+        worker.run_once().await.expect("delivery pass");
+        disabled(&pool, ep).await
     };
 
-    // Exhaust both, one after another. The first crosses the budget and disables; the
-    // second crosses it again (consecutive_failures = 2 >= 1) and re-enters
-    // disable_endpoint, which must now be a no-op because the endpoint is already
-    // disabled — emitting no second event.
-    for (id, token) in tokens {
-        delivery::record_failure(&pool, id, token, Some(500), "always fails", &policy)
-            .await
-            .expect("record failure");
-    }
-
-    // The endpoint is disabled, and its consecutive counter kept climbing (the second
-    // exhaustion still accrued), proving the second pass DID re-enter the disable
-    // decision — yet emitted no second event.
-    let (status, consecutive): (String, i32) = sqlx::query_as(
-        "SELECT status, consecutive_failures FROM cw_core.webhook_endpoint WHERE id = $1",
-    )
-    .bind(ep)
-    .fetch_one(&pool)
-    .await
-    .expect("endpoint");
-    assert_eq!(status, "disabled");
+    assert_eq!(send_one().await, None, "it is delivered");
+    pass_time(&pool, "7 days").await;
     assert_eq!(
-        consecutive, 2,
-        "both exhaustions accrued, so the second re-entered the disable decision"
+        send_one().await,
+        None,
+        "its first failure after a quiet week"
     );
+    pass_time(&pool, "4 days").await;
+    assert_eq!(send_one().await.as_deref(), Some("stale"));
 
-    let disable_events: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM cw_core.subject_event \
-         WHERE subject_kind = 'account' AND subject_id = $1 \
-           AND event_type = 'webhook.endpoint_disabled'",
-    )
-    .bind(account.to_string())
-    .fetch_one(&pool)
-    .await
-    .expect("count disable events");
-    assert_eq!(
-        disable_events, 1,
-        "exactly one disable event for one logical transition; the second exhaustion appends none"
-    );
+    // Its owner activates it, and with that it has failed for no time at all.
+    let patch = EndpointPatch {
+        status: Some(EndpointStatus::Active),
+        ..EndpointPatch::default()
+    };
+    patch_endpoint(&pool, EndpointScope::Account(account), ep, &patch)
+        .await
+        .expect("activate");
+    assert_eq!(send_one().await, None);
 }
 
-/// Regression: a replica that does not hold an endpoint's wrap key must NOT burn the
-/// delivery's attempt budget or auto-disable a live endpoint.
-///
-/// `deliver_one` once recorded a custody gap (this instance lacks the wrap key) as a
-/// delivery failure, bumping `attempts` and feeding the auto-disable accumulator — so
-/// a keyless replica repeatedly winning a row could dead-letter the delivery and
-/// disable a perfectly reachable endpoint. The fix releases the lease and re-arms the
-/// row without consuming the budget. This drives a delivery worker whose keyring does
-/// NOT hold the endpoint's wrap key and asserts the row stays pending with attempts
-/// unchanged, the lease released, and the endpoint still active.
+/// A replica that does not hold an endpoint's wrap key cannot sign for it. That is no failure
+/// of the endpoint: no attempt is counted, it is not disabled, and a replica that holds the
+/// key delivers.
 #[tokio::test]
 async fn a_replica_without_the_wrap_key_does_not_burn_attempts_or_disable_the_endpoint() {
     let db = TestDb::fresh().await.expect("db");
@@ -1179,15 +1041,13 @@ async fn a_replica_without_the_wrap_key_does_not_burn_attempts_or_disable_the_en
         "a keyless replica never POSTs (it cannot sign the delivery)"
     );
 
-    // The delivery is still pending, its attempt budget untouched, and its lease
-    // released for a key-holding replica to claim.
-    let (state, attempts, claim_token): (String, i32, Option<Uuid>) = sqlx::query_as(
-        "SELECT state, attempts, claim_token FROM cw_core.webhook_delivery WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_one(&pool)
-    .await
-    .expect("delivery row");
+    // The delivery is still pending, its attempt budget untouched.
+    let (state, attempts): (String, i32) =
+        sqlx::query_as("SELECT state, attempts FROM cw_core.webhook_delivery WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("delivery row");
     assert_eq!(
         state, "pending",
         "the delivery stays pending, not dead-lettered"
@@ -1195,10 +1055,6 @@ async fn a_replica_without_the_wrap_key_does_not_burn_attempts_or_disable_the_en
     assert_eq!(
         attempts, 0,
         "a local custody gap burns no attempt (budget of 1 is intact)"
-    );
-    assert_eq!(
-        claim_token, None,
-        "the lease is released for a key-holding replica"
     );
 
     // The endpoint is still active: a missing key on one replica must never
@@ -1216,13 +1072,9 @@ async fn a_replica_without_the_wrap_key_does_not_burn_attempts_or_disable_the_en
     );
     assert_eq!(consecutive, 0, "the auto-disable accumulator is untouched");
 
-    // The key-holding replica then claims the re-armed row and delivers it: the
-    // custody gap only deferred the delivery, never failed it.
-    sqlx::query("UPDATE cw_core.webhook_delivery SET next_attempt_at = now() WHERE id = $1")
-        .bind(id)
-        .execute(&pool)
-        .await
-        .expect("re-arm to due now");
+    // The key-holding replica then delivers it: the custody gap only deferred the
+    // delivery, never failed it.
+    pass_time(&pool, "10 seconds").await;
     DeliveryHandler::new(
         pool.clone(),
         key_holding_keyring,
@@ -1249,61 +1101,126 @@ async fn a_replica_without_the_wrap_key_does_not_burn_attempts_or_disable_the_en
     );
 }
 
-/// A transient failure re-arms the delivery with a capped backoff: the
-/// `next_attempt_at` is in the future but never beyond the 6h cap.
+/// A secret that cannot be read is of its own endpoint only. The others get what is due, and
+/// when the gap has lasted as long as an endpoint may keep failing, the owner hears of it.
 #[tokio::test]
-async fn transient_failure_reschedules_within_the_backoff_cap() {
+async fn an_unreadable_secret_stops_nothing_but_its_own_endpoint() {
     let db = TestDb::fresh().await.expect("db");
     let pool = db.pool.clone();
-
     let operator = seed_operator(&pool).await;
     let account = seed_account(&pool, operator).await;
-    let record = seed_poe_record(&pool, operator, Some(account)).await;
     let keyring = test_keyring();
-    let ep = seed_account_endpoint(&pool, &keyring, account, "https://x/", vec![]).await;
-
-    append_and_fanout(&pool, record, "confirmed").await;
-    let id: Uuid =
-        sqlx::query_scalar("SELECT id FROM cw_core.webhook_delivery WHERE endpoint_id = $1")
-            .bind(ep)
-            .fetch_one(&pool)
-            .await
-            .expect("id");
-
-    let policy = DeliveryPolicy::default();
-    let before = Utc::now();
-    let token = claim_lease_for(&pool, id).await;
-    let outcome = delivery::record_failure(&pool, id, token, Some(503), "transient", &policy)
+    let receiver = ReceiverSink::spawn(vec![200]);
+    let unreadable = seed_account_endpoint(&pool, &keyring, account, &receiver.url(), vec![]).await;
+    let sound = seed_account_endpoint(&pool, &keyring, account, &receiver.url(), vec![]).await;
+    sqlx::query("UPDATE cw_core.webhook_endpoint SET secret_enc = $2 WHERE id = $1")
+        .bind(unreadable)
+        .bind(vec![0u8; 64])
+        .execute(&pool)
         .await
-        .expect("record failure");
-    match outcome {
-        delivery::FailureOutcome::Retry { next_attempt_at } => {
-            assert!(
-                next_attempt_at >= before,
-                "the next attempt is not in the past"
-            );
-            assert!(
-                next_attempt_at <= before + Duration::hours(6) + Duration::seconds(2),
-                "the next attempt is within the 6h cap"
-            );
-        }
-        delivery::FailureOutcome::Exhausted => {
-            panic!("a single failure on a 12-attempt budget is not exhausted")
-        }
-    }
+        .expect("spoil the secret");
+    let record = seed_poe_record(&pool, operator, Some(account)).await;
+    append_and_fanout(&pool, record, "submitted").await;
+    append_and_fanout(&pool, record, "confirmed").await;
 
-    // The row is still pending and re-armed.
-    let (state, next_due): (String, chrono::DateTime<Utc>) =
-        sqlx::query_as("SELECT state, next_attempt_at FROM cw_core.webhook_delivery WHERE id = $1")
-            .bind(id)
-            .fetch_one(&pool)
-            .await
-            .expect("row");
-    assert_eq!(state, "pending");
-    assert!(
-        next_due > before,
-        "the delivery is re-armed for a future attempt"
+    let worker = worker(&pool, &keyring);
+    worker.run_once().await.expect("delivery pass");
+    assert_eq!(states(&pool, sound).await, ["delivered", "delivered"]);
+    assert_eq!(states(&pool, unreadable).await, ["pending", "pending"]);
+    let attempts: i64 = sqlx::query_scalar(
+        "SELECT sum(attempts) FROM cw_core.webhook_delivery WHERE endpoint_id = $1",
+    )
+    .bind(unreadable)
+    .fetch_one(&pool)
+    .await
+    .expect("attempts");
+    assert_eq!(attempts, 0);
+
+    pass_time(&pool, "2 days").await;
+    worker.run_once().await.expect("delivery pass");
+    assert_eq!(disabled(&pool, unreadable).await, None);
+    pass_time(&pool, "2 days").await;
+    worker.run_once().await.expect("delivery pass");
+    assert_eq!(
+        disabled(&pool, unreadable).await.as_deref(),
+        Some("signing_unavailable")
     );
+    assert_eq!(receiver.count(), 2);
+}
+
+/// How long the receiver has been failing says nothing about the key: an instance without it
+/// that comes upon such an endpoint leaves it to the others.
+#[tokio::test]
+async fn an_instance_without_the_key_does_not_end_a_failing_endpoint() {
+    let db = TestDb::fresh().await.expect("db");
+    let pool = db.pool.clone();
+    let operator = seed_operator(&pool).await;
+    let account = seed_account(&pool, operator).await;
+    let keyring = test_keyring();
+    let receiver = ReceiverSink::spawn(vec![500, 200]);
+    let endpoint = seed_account_endpoint(&pool, &keyring, account, &receiver.url(), vec![]).await;
+    let record = seed_poe_record(&pool, operator, Some(account)).await;
+    append_and_fanout(&pool, record, "confirmed").await;
+
+    worker(&pool, &keyring).run_once().await.expect("a failure");
+    pass_time(&pool, "4 days").await;
+    let keyless = Arc::new(UnlockedKeyring::for_webhook_tests(vec![]));
+    worker(&pool, &keyless).run_once().await.expect("no key");
+    assert_eq!(disabled(&pool, endpoint).await, None);
+    pass_time(&pool, "1 minute").await;
+    worker(&pool, &keyring).run_once().await.expect("a success");
+    assert_eq!(states(&pool, endpoint).await, ["delivered"]);
+}
+
+/// The owner of an endpoint reads why a delivery failed, and not what its host name leads to
+/// from inside the operator's network.
+#[tokio::test]
+async fn the_reason_of_a_failure_names_no_address() {
+    let db = TestDb::fresh().await.expect("db");
+    let pool = db.pool.clone();
+    let operator = seed_operator(&pool).await;
+    let account = seed_account(&pool, operator).await;
+    let keyring = test_keyring();
+    let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+    let nobody = format!("http://{}/hook", closed.local_addr().expect("addr"));
+    drop(closed);
+    let silent = ReceiverSink::spawn_with_delay(vec![200], std::time::Duration::from_secs(12));
+
+    for (url, egress, reason) in [
+        (
+            "https://localhost/hook",
+            EgressConfig::default(),
+            "blocked-ip-range",
+        ),
+        (nobody.as_str(), loopback_egress(), "connection-failed"),
+        (silent.url().as_str(), loopback_egress(), "timeout"),
+    ] {
+        let ep = seed_account_endpoint(&pool, &keyring, account, url, vec![]).await;
+        let record = seed_poe_record(&pool, operator, Some(account)).await;
+        append_and_fanout(&pool, record, "confirmed").await;
+        DeliveryHandler::new(
+            pool.clone(),
+            Arc::clone(&keyring),
+            egress,
+            DeliveryPolicy::default(),
+        )
+        .run_once()
+        .await
+        .expect("delivery pass");
+        let told: Option<String> = sqlx::query_scalar(
+            "SELECT last_error FROM cw_core.webhook_delivery WHERE endpoint_id = $1",
+        )
+        .bind(ep)
+        .fetch_one(&pool)
+        .await
+        .expect("delivery");
+        assert_eq!(told.as_deref(), Some(reason), "{url}");
+        sqlx::query("UPDATE cw_core.webhook_endpoint SET deleted_at = now() WHERE id = $1")
+            .bind(ep)
+            .execute(&pool)
+            .await
+            .expect("remove the endpoint");
+    }
 }
 
 /// The delivery handler, driven through the runtime `JobHandler` surface, defers to
@@ -1367,46 +1284,8 @@ async fn delivery_handler_defers_when_work_remains_and_completes_when_idle() {
 }
 
 // ---------------------------------------------------------------------------
-// Exclusive POST claim-lease (no routine concurrent double-delivery).
+// One sender for an endpoint.
 // ---------------------------------------------------------------------------
-
-/// The claim grants an exclusive POST lease: once one worker claims a due delivery,
-/// a second worker's claim sees the lease held and returns nothing for that row, so
-/// only one worker ever owns the POST window. This is the database-level invariant
-/// the concurrent-race test exercises end to end.
-#[tokio::test]
-async fn a_held_lease_excludes_a_second_claim() {
-    let db = TestDb::fresh().await.expect("db");
-    let pool = db.pool.clone();
-
-    let operator = seed_operator(&pool).await;
-    let account = seed_account(&pool, operator).await;
-    let record = seed_poe_record(&pool, operator, Some(account)).await;
-    let keyring = test_keyring();
-    let _ep = seed_account_endpoint(&pool, &keyring, account, "https://x/", vec![]).await;
-
-    append_and_fanout(&pool, record, "confirmed").await;
-
-    // Worker A claims the row, granting itself the lease.
-    let mut tx_a = pool.begin().await.expect("begin A");
-    let claimed_a = delivery::claim_due(&mut tx_a, 10, Duration::seconds(60))
-        .await
-        .expect("claim A");
-    tx_a.commit().await.expect("commit A");
-    assert_eq!(claimed_a.len(), 1, "worker A claims the one due delivery");
-
-    // Worker B claims while A still holds the (unexpired) lease: the row is excluded
-    // even though it is still `pending` and due.
-    let mut tx_b = pool.begin().await.expect("begin B");
-    let claimed_b = delivery::claim_due(&mut tx_b, 10, Duration::seconds(60))
-        .await
-        .expect("claim B");
-    tx_b.commit().await.expect("commit B");
-    assert!(
-        claimed_b.is_empty(),
-        "the held lease excludes a second claim of the same pending row"
-    );
-}
 
 /// Two delivery workers racing one due delivery POST it exactly once: the lease
 /// makes the claim exclusive across the network POST, so a POST-counting receiver
@@ -1458,191 +1337,216 @@ async fn two_workers_racing_one_delivery_post_it_exactly_once() {
     assert_eq!(attempts, 1, "the delivery counts exactly one attempt");
 }
 
-/// A crashed worker's lease lapses and another worker reclaims and redelivers:
-/// at-least-once is preserved. The first claim grants a lease that is then forced to
-/// have already expired (modeling a worker that died mid-POST); the worker reclaims
-/// the now-lapsed row and delivers it.
+/// The endpoint of a worker that died while it was sending is served again once the lease has
+/// lapsed. What the worker records after that, if it was only paused, no longer counts.
 #[tokio::test]
-async fn a_lapsed_lease_is_reclaimed_and_redelivered() {
+async fn a_lapsed_lease_is_taken_over_and_its_holder_records_nothing() {
     let db = TestDb::fresh().await.expect("db");
     let pool = db.pool.clone();
-
     let operator = seed_operator(&pool).await;
     let account = seed_account(&pool, operator).await;
     let record = seed_poe_record(&pool, operator, Some(account)).await;
-
     let receiver = ReceiverSink::spawn(vec![200]);
     let keyring = test_keyring();
     let ep = seed_account_endpoint(&pool, &keyring, account, &receiver.url(), vec![]).await;
-
     append_and_fanout(&pool, record, "confirmed").await;
 
-    // A worker claims the row, then "crashes" mid-POST: the row stays pending but
-    // holds a lease. Force the lease to have already lapsed to model the crashed
-    // owner without waiting out a real TTL.
-    let mut tx = pool.begin().await.expect("begin");
-    let claimed = delivery::claim_due(&mut tx, 10, Duration::seconds(60))
+    let (paused, delivery) = lease_next(&pool, ep).await;
+    let worker = worker(&pool, &keyring);
+    worker.run_once().await.expect("a pass during the lease");
+    assert_eq!(receiver.count(), 0);
+    pass_time(&pool, "1 minute").await;
+    let policy = DeliveryPolicy {
+        auto_disable_consecutive: 0,
+        ..DeliveryPolicy::default()
+    };
+    let (taken_over, _) = lease_next(&pool, ep).await;
+    paused
+        .record_failure(&pool, &delivery, Some(500), "too late", &policy)
         .await
-        .expect("claim");
-    tx.commit().await.expect("commit");
-    assert_eq!(claimed.len(), 1, "the crashed worker claimed the row");
-    sqlx::query(
-        "UPDATE cw_core.webhook_delivery SET claim_expires_at = now() - interval '1 minute' \
-         WHERE id = $1",
-    )
-    .bind(claimed[0].id)
-    .execute(&pool)
-    .await
-    .expect("force the lease to lapse");
-
-    // The row is still pending (no terminal write happened), and its lapsed lease
-    // makes it reclaimable.
-    let state: String =
-        sqlx::query_scalar("SELECT state FROM cw_core.webhook_delivery WHERE id = $1")
-            .bind(claimed[0].id)
-            .fetch_one(&pool)
-            .await
-            .expect("state");
-    assert_eq!(
-        state, "pending",
-        "a crashed mid-POST leaves the row pending"
-    );
-
-    // A fresh worker reclaims the lapsed-lease row and delivers it: at-least-once is
-    // preserved (a real crash mid-POST may redeliver; the receiver dedupes on id).
-    DeliveryHandler::new(
-        pool.clone(),
-        keyring,
-        loopback_egress(),
-        DeliveryPolicy::default(),
-    )
-    .run_once()
-    .await
-    .expect("redelivery pass");
-
-    let state: String =
-        sqlx::query_scalar("SELECT state FROM cw_core.webhook_delivery WHERE endpoint_id = $1")
+        .expect("a late failure");
+    paused
+        .record_success(&pool, &delivery, 200)
+        .await
+        .expect("a late success");
+    assert_eq!(states(&pool, ep).await, ["pending"]);
+    let failures: i32 =
+        sqlx::query_scalar("SELECT failed_sends FROM cw_core.webhook_endpoint WHERE id = $1")
             .bind(ep)
             .fetch_one(&pool)
             .await
-            .expect("state");
-    assert_eq!(state, "delivered", "the reclaimed row is redelivered");
-    assert_eq!(receiver.count(), 1, "the redelivery POSTed the row");
+            .expect("endpoint");
+    assert_eq!(failures, 0);
+    let minute = Duration::seconds(60);
+    assert!(paused.next(&pool, minute).await.expect("next").is_none());
+
+    taken_over.release(&pool).await.expect("release");
+    worker.run_once().await.expect("a pass after the release");
+    assert_eq!(states(&pool, ep).await, ["delivered"]);
+    assert_eq!(receiver.count(), 1);
 }
 
-/// The token fence settles a lapsed-lease takeover deterministically: after worker
-/// B reclaims a row whose lease lapsed under worker A and records its own outcome,
-/// worker A's terminal CAS with its now-stale token is a no-op. The row reflects
-/// B's outcome only; A's late write changes nothing, so a takeover never produces a
-/// double terminal write. This holds whether or not the claim CTE was already
-/// exclusive, because it is the `WHERE claim_token = $token` fence on
-/// `record_success`/`record_failure` that decides the terminal state.
+/// What the old URL answers after its owner has given the endpoint another one says nothing
+/// about the new one, which gets the event. It gets it when the send to the old one is over at
+/// the latest, so that changing URLs does not get an owner more than their share.
 #[tokio::test]
-async fn a_stale_token_terminal_write_is_a_no_op_after_a_lapsed_lease_takeover() {
+async fn a_new_url_does_not_inherit_the_answer_of_the_old_one() {
     let db = TestDb::fresh().await.expect("db");
     let pool = db.pool.clone();
-
     let operator = seed_operator(&pool).await;
     let account = seed_account(&pool, operator).await;
     let record = seed_poe_record(&pool, operator, Some(account)).await;
     let keyring = test_keyring();
-    let ep = seed_account_endpoint(&pool, &keyring, account, "https://x/", vec![]).await;
-
+    let old = "https://old.example/hook";
+    let ep = seed_account_endpoint(&pool, &keyring, account, old, vec![]).await;
     append_and_fanout(&pool, record, "confirmed").await;
-    let delivery_id: Uuid =
-        sqlx::query_scalar("SELECT id FROM cw_core.webhook_delivery WHERE endpoint_id = $1")
-            .bind(ep)
-            .fetch_one(&pool)
-            .await
-            .expect("delivery row");
+    one_attempt_each(&pool).await;
 
-    // Worker A claims row R, taking lease token T_a, and is now "mid-POST" (it has
-    // not yet recorded its outcome).
-    let token_a = claim_lease_for(&pool, delivery_id).await;
-
-    // R's lease lapses (A died mid-POST, or its POST outran the TTL).
-    sqlx::query(
-        "UPDATE cw_core.webhook_delivery SET claim_expires_at = now() - interval '1 minute' \
-         WHERE id = $1",
-    )
-    .bind(delivery_id)
-    .execute(&pool)
-    .await
-    .expect("force A's lease to lapse");
-
-    // Worker B reclaims the now-lapsed row, taking a distinct lease token T_b, and
-    // delivers it (records success under T_b).
-    let token_b = claim_lease_for(&pool, delivery_id).await;
-    assert_ne!(
-        token_a, token_b,
-        "the takeover grants a fresh lease token, not A's stale one"
-    );
-    delivery::record_success(&pool, delivery_id, token_b, 200)
+    let (lease, last_attempt) = lease_next(&pool, ep).await;
+    let fixed = ReceiverSink::spawn(vec![200]);
+    let patch = EndpointPatch {
+        url: Some(fixed.url()),
+        ..EndpointPatch::default()
+    };
+    patch_endpoint(&pool, EndpointScope::Account(account), ep, &patch)
         .await
-        .expect("B records its delivery");
-
-    // The row is now B's terminal outcome.
-    let (state_after_b, attempts_after_b, last_status): (String, i32, Option<i32>) =
-        sqlx::query_as(
-            "SELECT state, attempts, last_status FROM cw_core.webhook_delivery WHERE id = $1",
+        .expect("move the endpoint");
+    lease
+        .record_failure(
+            &pool,
+            &last_attempt,
+            Some(500),
+            "from the old URL",
+            &DeliveryPolicy::default(),
         )
-        .bind(delivery_id)
-        .fetch_one(&pool)
         .await
-        .expect("state after B");
-    assert_eq!(state_after_b, "delivered", "B's success is the row's state");
-    assert_eq!(attempts_after_b, 1, "exactly one terminal write counted");
-    assert_eq!(last_status, Some(200));
+        .expect("a late failure");
 
-    // Worker A now resumes from its (completed) POST and attempts its terminal CAS
-    // with the STALE token T_a. Both terminal writes must be no-ops: the token fence
-    // `WHERE claim_token = T_a` matches zero rows because B cleared the lease on its
-    // terminal write, so A's late outcome cannot overwrite B's.
-    delivery::record_success(&pool, delivery_id, token_a, 200)
+    assert_eq!(states(&pool, ep).await, ["pending"]);
+    let worker = worker(&pool, &keyring);
+    worker.run_once().await.expect("a pass during the old send");
+    assert_eq!(fixed.count(), 0);
+    pass_time(&pool, "1 minute").await;
+    worker.run_once().await.expect("a pass to the new URL");
+    assert_eq!(states(&pool, ep).await, ["delivered"]);
+    assert_eq!(fixed.count(), 1);
+}
+
+/// One account cannot take up a whole pass with its own endpoints, however many it has: the
+/// others get their events meanwhile, and its own wait for each other.
+#[tokio::test]
+async fn the_endpoints_of_one_account_leave_room_for_others() {
+    let db = TestDb::fresh().await.expect("db");
+    let pool = db.pool.clone();
+    let operator = seed_operator(&pool).await;
+    let keyring = test_keyring();
+    let mut busy = Vec::new();
+    let mut endpoints = Vec::new();
+    let accounts = [
+        seed_account(&pool, operator).await,
+        seed_account(&pool, operator).await,
+    ];
+    for account in accounts {
+        let url = "https://receiver.example/hook";
+        for _ in 0..6 {
+            endpoints.push(seed_account_endpoint(&pool, &keyring, account, url, vec![]).await);
+        }
+        let record = seed_poe_record(&pool, operator, Some(account)).await;
+        append_and_fanout(&pool, record, "confirmed").await;
+        busy.push(endpoints.split_off(endpoints.len() - 6));
+    }
+    let claim = async || {
+        let minute = Duration::seconds(60);
+        claim_endpoints(&pool, 16, minute).await.expect("claim")
+    };
+    let of = |leases: &[EndpointLease], account: usize| {
+        let its_own = |lease: &&EndpointLease| busy[account].contains(&lease.endpoint_id);
+        leases.iter().filter(its_own).count()
+    };
+
+    let mut first = claim().await;
+    assert_eq!([of(&first, 0), of(&first, 1)], [4, 4]);
+    assert!(claim().await.is_empty(), "both have as many as they may");
+
+    let its_own = |lease: &&EndpointLease| busy[1].contains(&lease.endpoint_id);
+    let moved = first.iter().find(its_own).expect("a lease").endpoint_id;
+    let patch = EndpointPatch {
+        url: Some("https://elsewhere.example/hook".to_string()),
+        ..EndpointPatch::default()
+    };
+    patch_endpoint(&pool, EndpointScope::Account(accounts[1]), moved, &patch)
         .await
-        .expect("A's stale record_success runs without error");
-    let stale_failure = delivery::record_failure(
-        &pool,
-        delivery_id,
-        token_a,
-        Some(500),
-        "A's stale outcome",
-        &DeliveryPolicy::default(),
-    )
-    .await
-    .expect("A's stale record_failure runs without error");
-    // A lost the lease, so its failure path bumps no attempt and re-schedules
-    // nothing: it reports Exhausted (the no-row terminal short-circuit), not a Retry.
-    assert_eq!(
-        stale_failure,
-        delivery::FailureOutcome::Exhausted,
-        "a stale-token failure is a no-op, not a re-schedule"
-    );
+        .expect("move an endpoint");
+    assert!(claim().await.is_empty(), "the old send may still go on");
 
-    // The row still reflects B's outcome ONLY: A's stale writes changed nothing.
-    let (state_final, attempts_final, last_status_final, last_error): (
-        String,
-        i32,
-        Option<i32>,
-        Option<String>,
-    ) = sqlx::query_as(
-        "SELECT state, attempts, last_status, last_error FROM cw_core.webhook_delivery \
-         WHERE id = $1",
+    let done = first
+        .iter()
+        .position(|lease| busy[0].contains(&lease.endpoint_id));
+    let done = first.swap_remove(done.expect("a lease of the first account"));
+    let served = done.endpoint_id;
+    done.release(&pool).await.expect("release");
+    let next = claim().await;
+    assert_eq!([of(&next, 0), of(&next, 1)], [1, 0]);
+    assert_ne!(next[0].endpoint_id, served, "the others were first");
+}
+
+/// The share of an owner holds when two workers choose at the same time, and when one comes
+/// back to a lease that has run out: others may have been served in its place since.
+#[tokio::test]
+async fn the_share_of_an_owner_holds_between_workers() {
+    let db = TestDb::fresh().await.expect("db");
+    let pool = db.pool.clone();
+    let operator = seed_operator(&pool).await;
+    let account = seed_account(&pool, operator).await;
+    let keyring = test_keyring();
+    let url = "https://receiver.example/hook";
+    let mut endpoints = Vec::new();
+    for _ in 0..8 {
+        endpoints.push(seed_account_endpoint(&pool, &keyring, account, url, vec![]).await);
+    }
+    let record = seed_poe_record(&pool, operator, Some(account)).await;
+    append_and_fanout(&pool, record, "confirmed").await;
+    let minute = Duration::seconds(60);
+
+    // The four that another worker takes were served before, so the others come first now.
+    sqlx::query("UPDATE cw_core.webhook_endpoint SET claim_expires_at = now() WHERE id = ANY($1)")
+        .bind(&endpoints[..4])
+        .execute(&pool)
+        .await
+        .expect("served before");
+    let mut another = pool.begin().await.expect("begin");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('webhook_endpoint_claim')::bigint)")
+        .execute(&mut *another)
+        .await
+        .expect("another worker chooses");
+    sqlx::query(
+        "UPDATE cw_core.webhook_endpoint \
+         SET claim_token = gen_random_uuid(), claim_expires_at = now() + interval '1 minute' \
+         WHERE id = ANY($1)",
     )
-    .bind(delivery_id)
-    .fetch_one(&pool)
+    .bind(&endpoints[..4])
+    .execute(&mut *another)
     .await
-    .expect("final state");
-    assert_eq!(state_final, "delivered", "B's terminal state is preserved");
+    .expect("it takes four");
+    let claim = tokio::spawn({
+        let pool = pool.clone();
+        async move { claim_endpoints(&pool, 16, minute).await.expect("claim") }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    another.commit().await.expect("commit");
+    assert!(claim.await.expect("the claim").is_empty());
+
+    pass_time(&pool, "2 minutes").await;
+    let held = claim_endpoints(&pool, 1, minute).await.expect("claim")[0];
+    pass_time(&pool, "2 minutes").await;
     assert_eq!(
-        attempts_final, 1,
-        "A's stale writes bumped no attempt (no double terminal write)"
+        claim_endpoints(&pool, 16, minute)
+            .await
+            .expect("claim")
+            .len(),
+        4
     );
-    assert_eq!(last_status_final, Some(200), "A's stale 500 did not land");
-    assert_eq!(
-        last_error, None,
-        "A's stale error did not overwrite B's clean success"
-    );
+    assert!(held.next(&pool, minute).await.expect("next").is_none());
 }
 
 // ---------------------------------------------------------------------------
@@ -1677,25 +1581,12 @@ async fn operator_firehose_auto_disable_fans_to_the_firehose_without_wedging() {
     };
     let record = seed_poe_record(&pool, operator, Some(account)).await;
     append_and_fanout(&pool, record, "confirmed").await;
-    let target_delivery: Uuid = sqlx::query_scalar(
-        "SELECT id FROM cw_core.webhook_delivery WHERE endpoint_id = $1 AND subject_id = $2",
-    )
-    .bind(target)
-    .bind(record.to_string())
-    .fetch_one(&pool)
-    .await
-    .expect("target delivery");
-    sqlx::query("UPDATE cw_core.webhook_delivery SET max_attempts = 1 WHERE id = $1")
-        .bind(target_delivery)
-        .execute(&pool)
+    one_attempt_each(&pool).await;
+    let (lease, delivery) = lease_next(&pool, target).await;
+    lease
+        .record_failure(&pool, &delivery, Some(500), "fail", &policy)
         .await
-        .expect("cap");
-    let token = claim_lease_for(&pool, target_delivery).await;
-    let outcome =
-        delivery::record_failure(&pool, target_delivery, token, Some(500), "fail", &policy)
-            .await
-            .expect("record failure");
-    assert_eq!(outcome, delivery::FailureOutcome::Exhausted);
+        .expect("record failure");
 
     // The disable event landed on the operator subject.
     let disable_events: i64 = sqlx::query_scalar(

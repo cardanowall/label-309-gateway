@@ -23,9 +23,14 @@
 //! named database in place. It is not safe to call concurrently against the same
 //! name, which is why concurrent per-test callers use [`TestDb::fresh`] instead.
 
+use std::collections::HashMap;
+use std::sync::Mutex;
+
 use sqlx::Connection;
 use tokio::sync::Semaphore;
 
+use crate::storage::{StagedFile, StagingArea, StagingLimits, StorageReceipt};
+use crate::wallet::utxo::{ObservedUtxo, UtxoRef, UtxoSource};
 use crate::{Error, Result};
 
 /// The environment variable carrying the engine test database URL.
@@ -133,6 +138,28 @@ impl TestDb {
             .max_connections(max_connections)
             .connect(&self.url)
             .await?)
+    }
+
+    /// Return once a query in this handle's database waits for a lock.
+    ///
+    /// # Panics
+    ///
+    /// When none does within ten seconds.
+    pub async fn until_a_query_waits(&self) {
+        let waits = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                      WHERE datname = current_database() AND wait_event_type = 'Lock')";
+        let looks = async {
+            while !sqlx::query_scalar::<_, bool>(waits)
+                .fetch_one(&self.pool)
+                .await
+                .expect("look at the queries")
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), looks)
+            .await
+            .expect("a query that waits for a lock");
     }
 }
 
@@ -313,4 +340,109 @@ fn with_database_name(url: &str, db_name: &str) -> Result<String> {
         Some(q) => format!("{prefix}/{db_name}?{q}"),
         None => format!("{prefix}/{db_name}"),
     })
+}
+
+/// How many rows of a `cw_core` table have been read so far, by the pool's own statistics.
+///
+/// The pool must have one connection: what another one has read is not counted yet. Whether
+/// a query goes through a whole table shows here only when the table is large enough for the
+/// planner to mind, and has been analyzed.
+pub async fn rows_read(pool: &sqlx::PgPool, table: &str) -> Result<i64> {
+    sqlx::query("SELECT pg_stat_force_next_flush()")
+        .execute(pool)
+        .await?;
+    let read = sqlx::query_scalar(
+        "SELECT seq_tup_read + coalesce(idx_tup_fetch, 0) FROM pg_stat_user_tables \
+          WHERE schemaname = 'cw_core' AND relname = $1",
+    )
+    .bind(table)
+    .fetch_one(pool)
+    .await?;
+    Ok(read)
+}
+
+/// An in-memory [`UtxoSource`]: what the chain lists at any address, and what it
+/// answers about an output by name.
+#[derive(Default)]
+pub struct FakeUtxoSource {
+    /// The outputs a listing returns.
+    pub listed: Mutex<Vec<ObservedUtxo>>,
+    /// Whether an output is spent. One missing here is unspent when listed, and
+    /// otherwise unknown to the chain.
+    pub spent: Mutex<HashMap<UtxoRef, bool>>,
+}
+
+impl FakeUtxoSource {
+    /// A chain that lists these outputs.
+    #[must_use]
+    pub fn new(listed: Vec<ObservedUtxo>) -> Self {
+        Self {
+            listed: Mutex::new(listed),
+            spent: Mutex::default(),
+        }
+    }
+}
+
+impl UtxoSource for FakeUtxoSource {
+    async fn address_utxos(&self, _address: &str) -> Result<Vec<ObservedUtxo>> {
+        Ok(self.listed.lock().expect("listed").clone())
+    }
+
+    async fn spent_status(&self, outputs: &[UtxoRef]) -> Result<HashMap<UtxoRef, bool>> {
+        let listed = self.address_utxos("").await?;
+        let spent = self.spent.lock().expect("spent");
+        let status = |output: &UtxoRef| {
+            let known = spent.get(output).copied();
+            known.or_else(|| listed.iter().any(|o| o.utxo == *output).then_some(false))
+        };
+        let answers = outputs.iter().filter_map(|o| Some((*o, status(o)?)));
+        Ok(answers.collect())
+    }
+}
+
+/// A staging area over `dir` that keeps no disk reserve, so a suite's outcome does not
+/// depend on how full the machine's disk is.
+#[must_use]
+pub fn staging_area(dir: &std::path::Path) -> StagingArea {
+    let limits = StagingLimits {
+        min_free_disk_bytes: 0,
+        ..StagingLimits::default()
+    };
+    StagingArea::open(dir.to_path_buf(), limits).expect("open the staging area")
+}
+
+/// Receive `content` into `area` the way the upload route does.
+pub async fn stage(area: &StagingArea, content: &[u8]) -> StagedFile {
+    let body = futures_util::stream::iter([Ok::<_, std::convert::Infallible>(content.to_vec())]);
+    area.stage(uuid::Uuid::nil(), 1 << 20, body)
+        .await
+        .expect("stage the content")
+}
+
+/// Leave the receipt of an earlier upload, as if `account_id` had stored the content before.
+pub async fn seed_receipt(
+    pool: &sqlx::PgPool,
+    account_id: uuid::Uuid,
+    sha256: &[u8; 32],
+    bytes: i64,
+    backend: &str,
+    receipt: &StorageReceipt,
+) {
+    sqlx::query(
+        "INSERT INTO cw_core.storage_upload \
+           (id, account_id, sha256, bytes, uri, data_item_id, raw_receipt, root_tx_id, backend) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+    )
+    .bind(uuid::Uuid::now_v7())
+    .bind(account_id)
+    .bind(sha256.as_slice())
+    .bind(bytes)
+    .bind(&receipt.uri)
+    .bind(&receipt.data_item_id)
+    .bind(&receipt.raw_receipt)
+    .bind(&receipt.root_tx_id)
+    .bind(backend)
+    .execute(pool)
+    .await
+    .expect("seed a receipt");
 }

@@ -1,9 +1,9 @@
 //! The worker loop: claim, dispatch to a handler, apply the outcome.
 //!
-//! The loop blends a NOTIFY wake-hint with an interval poll: it `LISTEN`s on
-//! [`crate::JOB_AVAILABLE_CHANNEL`] to wake promptly when a job is enqueued, but
-//! always falls back to a periodic poll so a missed notification only ever
-//! delays work, never drops it.
+//! The loop blends a wake-hint with an interval poll: the runtime wakes it when a
+//! notification on [`crate::JOB_AVAILABLE_CHANNEL`] names one of its queues, but it
+//! always falls back to a periodic poll so a missed notification only ever delays
+//! work, never drops it.
 //!
 //! For each claimed job it builds a [`super::JobContext`], invokes the
 //! registered [`super::JobHandler`], and translates the returned
@@ -18,16 +18,16 @@ use std::sync::Arc;
 use futures_util::FutureExt;
 
 use super::{claim, Backoff, ClaimToken, Job, JobContext, JobError, JobHandler, JobOutcome};
-use crate::{Error, Result};
+use crate::Error;
 
 /// Tuning for a worker loop.
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
     /// Queues this worker pulls from.
     pub queues: Vec<String>,
-    /// How many jobs to claim per tick.
-    pub batch_size: i64,
-    /// Fallback poll interval when no NOTIFY arrives.
+    /// How many jobs run at a time.
+    pub concurrency: usize,
+    /// Fallback poll interval when nothing wakes the loop.
     pub poll_interval: std::time::Duration,
     /// How often to refresh the heartbeat on an in-flight job.
     pub heartbeat_interval: std::time::Duration,
@@ -36,6 +36,9 @@ pub struct WorkerConfig {
 /// Drives claim/dispatch/outcome for one worker over the given queues until
 /// `shutdown` resolves.
 ///
+/// `wake` says that there may be work before the next poll. A wake that comes while the loop
+/// is busy is kept for when it waits again.
+///
 /// `handler_for` resolves a queue name to its registered handler; a job for a
 /// queue with no handler is failed with a structured error rather than left
 /// claimed.
@@ -43,104 +46,76 @@ pub struct WorkerConfig {
 /// On shutdown the loop stops claiming new work, lets every in-flight job finish
 /// (and apply its outcome), then returns. A worker never abandons a job it
 /// already claimed: that would strand the row until the sweeper reclaimed it.
+///
+/// A claim that fails is tried again on the next poll. The database being away for a moment
+/// is no reason to stop, least of all while jobs are running that have yet to end.
 pub async fn run_worker<F>(
     pool: sqlx::PgPool,
     worker_id: String,
     config: WorkerConfig,
+    wake: Arc<tokio::sync::Notify>,
     handler_for: F,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
-) -> Result<()>
-where
-    F: Fn(&str) -> Option<Arc<dyn ErasedHandler>> + Send + Sync + 'static,
-{
-    let handler_for = Arc::new(handler_for);
-
-    // LISTEN is best-effort: a listener that fails to connect or drops mid-run
-    // only costs us the wake-hint, so the loop degrades to pure interval polling
-    // rather than failing. The interval tick is the correctness fallback.
-    let mut listener = match sqlx::postgres::PgListener::connect_with(&pool).await {
-        Ok(mut l) => match l.listen(crate::JOB_AVAILABLE_CHANNEL).await {
-            Ok(()) => Some(l),
-            Err(err) => {
-                tracing::warn!(error = %err, "job-available LISTEN failed; falling back to polling");
-                None
-            }
-        },
-        Err(err) => {
-            tracing::warn!(error = %err, "could not open NOTIFY listener; falling back to polling");
-            None
-        }
-    };
-
-    let mut ticker = tokio::time::interval(config.poll_interval);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-    loop {
-        if *shutdown.borrow() {
-            return Ok(());
-        }
-
-        // Drain as many due jobs as are available this wake, in batches, until a
-        // claim returns nothing. Each batch is processed concurrently up to
-        // batch_size. We re-check shutdown between batches so a shutdown request
-        // stops new claims promptly while letting the current batch finish.
-        loop {
-            if *shutdown.borrow() {
-                return Ok(());
-            }
-
-            let claimed =
-                claim::claim_batch(&pool, &worker_id, &config.queues, config.batch_size.max(1))
-                    .await?;
-
-            if claimed.is_empty() {
-                break;
-            }
-
-            process_batch(&pool, &config, &handler_for, claimed).await;
-
-            // If we got a full batch there may be more ready; loop again.
-            // A short batch means the queue is drained for now.
-        }
-
-        // Sleep until the next tick or a wake-hint, whichever comes first. A
-        // shutdown signal also wakes us so we return promptly.
-        wait_for_work(&mut ticker, listener.as_mut(), &mut shutdown).await;
-    }
-}
-
-/// Process one claimed batch concurrently, applying each job's outcome.
-async fn process_batch<F>(
-    pool: &sqlx::PgPool,
-    config: &WorkerConfig,
-    handler_for: &Arc<F>,
-    claimed: Vec<(Job, ClaimToken)>,
 ) where
     F: Fn(&str) -> Option<Arc<dyn ErasedHandler>> + Send + Sync + 'static,
 {
-    let mut set = tokio::task::JoinSet::new();
-    for (job, token) in claimed {
-        let pool = pool.clone();
-        let handler = handler_for(&job.queue);
-        let heartbeat_interval = config.heartbeat_interval;
-        set.spawn(async move {
-            process_one(pool, job, token, handler, heartbeat_interval).await;
-        });
-    }
-    // Drain the set so the batch is fully resolved before we claim the next one.
-    // `process_one` catches a panicking handler internally and turns it into a
-    // recorded job outcome, so a per-job task does not normally panic. We still
-    // inspect each join result: a `JoinError` here would mean the task was
-    // cancelled or panicked in the runtime's own dispatch code (not the
-    // handler), which must be surfaced rather than silently swallowed — a
-    // discarded join result is how a recurring subsystem can die unobserved.
-    while let Some(joined) = set.join_next().await {
-        if let Err(join_err) = joined {
-            tracing::error!(
-                error = %join_err,
-                "job dispatch task did not complete cleanly (cancelled or panicked outside the handler)"
-            );
+    let mut ticker = tokio::time::interval(config.poll_interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let slots = config.concurrency.max(1);
+    let mut running = tokio::task::JoinSet::new();
+    while !*shutdown.borrow() {
+        // Fill the free slots. A job takes a slot for as long as it runs, so a long one
+        // leaves the others to the rest of the queue.
+        let free = slots - running.len();
+        if free > 0 {
+            let limit = i64::try_from(free).unwrap_or(i64::MAX);
+            match claim::claim_batch(&pool, &worker_id, &config.queues, limit).await {
+                Ok(claimed) => {
+                    for (job, token) in claimed {
+                        let handler = handler_for(&job.queue);
+                        let heartbeat_interval = config.heartbeat_interval;
+                        running.spawn(process_one(
+                            pool.clone(),
+                            job,
+                            token,
+                            handler,
+                            heartbeat_interval,
+                        ));
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "no jobs could be claimed; trying again on the next poll");
+                }
+            }
         }
+
+        // Come back when a slot is freed or, with one free already, when there may be
+        // work. A shutdown is noticed by the wait or once the next job ends.
+        let has_free_slot = running.len() < slots;
+        tokio::select! {
+            Some(ended) = running.join_next() => report_dispatch(ended),
+            _ = ticker.tick(), if has_free_slot => {}
+            () = wake.notified(), if has_free_slot => {}
+            _ = shutdown.changed(), if has_free_slot => {}
+        }
+    }
+    while let Some(ended) = running.join_next().await {
+        report_dispatch(ended);
+    }
+}
+
+/// Report a dispatch task that did not end cleanly.
+///
+/// [`process_one`] catches a panicking handler itself and records it as the outcome of the
+/// job. A failure here is one of the dispatch code, and must not pass unseen: that is how
+/// a recurring subsystem dies without anybody noticing.
+fn report_dispatch(ended: std::result::Result<(), tokio::task::JoinError>) {
+    if let Err(join_err) = ended {
+        tracing::error!(
+            error = %join_err,
+            "job dispatch task did not complete cleanly (cancelled or panicked outside the handler)"
+        );
     }
 }
 
@@ -190,12 +165,14 @@ async fn process_one(
         defer_count: job.defer_count,
     };
 
-    // Spawn the heartbeat task. It refreshes heartbeat_at on the interval; the
-    // moment a fenced heartbeat reports lost ownership (the sweeper reclaimed
-    // this job), it stops. The handler keeps running but its outcome will no-op
-    // against the row a fresh claimant now owns, which the apply step detects.
+    // The heartbeat task refreshes heartbeat_at on the interval; the moment a fenced
+    // heartbeat reports lost ownership (the sweeper reclaimed this job), it stops. The
+    // handler keeps running but its outcome will no-op against the row a fresh claimant now
+    // owns, which the apply step detects. The task lives in a set of its own, which aborts
+    // it when this future is dropped: a job that nobody runs any more must not look alive.
     let hb_pool = pool.clone();
-    let heartbeat = tokio::spawn(async move {
+    let mut heartbeat = tokio::task::JoinSet::new();
+    heartbeat.spawn(async move {
         let mut ticker = tokio::time::interval(heartbeat_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // First tick fires immediately; skip it so we do not double-write the
@@ -244,19 +221,33 @@ async fn process_one(
     // a panic anyway: the future and its captures are dropped, and the only
     // post-panic action is the fenced fail write below, which reads solely from
     // the job row.
-    let handled = std::panic::AssertUnwindSafe(async move { handler.handle(ctx).await })
-        .catch_unwind()
-        .await;
+    let limit = handler.time_limit();
+    let handled = std::panic::AssertUnwindSafe(async move {
+        tokio::time::timeout(limit, handler.handle(ctx)).await
+    })
+    .catch_unwind()
+    .await;
 
     // Stop the heartbeat before applying the terminal/retry write so the two
     // never race on the same row. This runs on both the normal and the panicked
     // path: a panic is caught above rather than unwinding past this point, so the
     // lease is always released and the heartbeat task never leaks detached.
-    heartbeat.abort();
-    let _ = heartbeat.await;
+    heartbeat.shutdown().await;
 
     let outcome = match handled {
-        Ok(outcome) => outcome,
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(_elapsed)) => {
+            tracing::error!(
+                job = %job_id,
+                queue = %queue,
+                attempt,
+                limit_seconds = limit.as_secs(),
+                "job handler is stuck; giving the attempt up"
+            );
+            JobOutcome::Fail {
+                error: JobError::new("handler_stuck", format!("not done within {limit:?}")),
+            }
+        }
         Err(panic) => {
             let detail = panic_message(panic.as_ref());
             // Name the queue (the subsystem) and the job so a dead recurring
@@ -331,36 +322,6 @@ async fn apply_outcome(
     }
 }
 
-/// Block until there is plausibly work to do: the poll tick fired, a NOTIFY
-/// wake-hint arrived, or shutdown was signalled.
-async fn wait_for_work(
-    ticker: &mut tokio::time::Interval,
-    listener: Option<&mut sqlx::postgres::PgListener>,
-    shutdown: &mut tokio::sync::watch::Receiver<bool>,
-) {
-    match listener {
-        Some(listener) => {
-            tokio::select! {
-                _ = ticker.tick() => {}
-                notification = listener.recv() => {
-                    if let Err(err) = notification {
-                        // A dropped listener just removes the wake-hint; the
-                        // interval keeps the loop correct.
-                        tracing::warn!(error = %err, "NOTIFY listener errored; continuing on poll interval");
-                    }
-                }
-                _ = shutdown.changed() => {}
-            }
-        }
-        None => {
-            tokio::select! {
-                _ = ticker.tick() => {}
-                _ = shutdown.changed() => {}
-            }
-        }
-    }
-}
-
 /// Object-safe erasure over [`JobHandler`] so handlers for different queues can
 /// be stored in one registry and resolved by name.
 pub trait ErasedHandler: Send + Sync + 'static {
@@ -369,6 +330,9 @@ pub trait ErasedHandler: Send + Sync + 'static {
         &'a self,
         ctx: super::JobContext,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = super::JobOutcome> + Send + 'a>>;
+
+    /// How long an attempt may take.
+    fn time_limit(&self) -> std::time::Duration;
 }
 
 impl<H: JobHandler> ErasedHandler for H {
@@ -377,5 +341,9 @@ impl<H: JobHandler> ErasedHandler for H {
         ctx: super::JobContext,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = super::JobOutcome> + Send + 'a>> {
         Box::pin(JobHandler::handle(self, ctx))
+    }
+
+    fn time_limit(&self) -> std::time::Duration {
+        JobHandler::time_limit(self)
     }
 }

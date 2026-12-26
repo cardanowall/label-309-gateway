@@ -1,12 +1,11 @@
 //! Keeping each wallet stocked with canonical UTxOs.
 //!
-//! A submit consumes one canonical UTxO and (once confirmed) produces one
-//! canonical change output, so a steady-state wallet roughly holds its count. But
-//! a wallet seeded with one large source UTxO has zero canonical UTxOs until it is
-//! split, and a burst of submits can drain the canonical set faster than
-//! confirmations refill it. The replenish job watches each active wallet's
-//! canonical available count and, when it falls below the configured minimum,
-//! splits a large source UTxO into band-sized outputs.
+//! A submit consumes one canonical UTxO and (once confirmed) produces one change output,
+//! canonical while its value stays in the band. Two kinds of output are left that no
+//! submit can spend: a deposit above the band, and change that shrank below it. The
+//! replenish job watches each active wallet's canonical available count and, when it
+//! falls below the configured minimum, makes band-sized outputs of those: it splits the
+//! large ones and merges the small ones, in one transaction.
 //!
 //! # The split, and the index-cap invariant
 //!
@@ -22,7 +21,7 @@
 //! settlement, promotes the minted outputs to canonical through the same wallet
 //! promotion a publish uses. A split is thus a first-class confirmable attempt, not
 //! a fire-and-forget mint, so its minted outputs are always eventually promoted (or,
-//! on a settlement-deep conflicting spend, its source is restored).
+//! on a settlement-deep conflicting spend, its sources are restored).
 //!
 //! The single-change-output Proof-of-Existence builder cannot emit several
 //! self-outputs, so the split transaction is assembled here directly with the
@@ -44,7 +43,7 @@ use super::config::{Network, WalletConfig, MAX_CANONICAL_OUTPUT_INDEX};
 use super::keyring::WalletSigner;
 use super::pool::try_lock_wallet;
 use super::submitter::{SubmitOutcome, Submitter};
-use super::utxo::{self, ChangeOutput, ObservedUtxo, SpentInput, UtxoLease, UtxoRef, UtxoSource};
+use super::utxo::{self, ChangeOutput, ObservedUtxo, SpentInput, UtxoRef, UtxoSource};
 use crate::chain::attempt::{self, AttemptInput, AttemptKind, AttemptOutput, NewAttempt};
 use crate::{Error, Result};
 
@@ -55,13 +54,16 @@ use crate::{Error, Result};
 /// output caps the self-output count at one below the index ceiling.
 pub const MAX_SPLIT_OUTPUTS: u32 = MAX_CANONICAL_OUTPUT_INDEX - 1;
 
-/// A planned split of one source UTxO into band-mid canonical outputs.
+/// The most outputs one split may spend. It keeps the transaction far below the size
+/// limit of the ledger whatever a stranger sends to the wallet's address.
+const MAX_SPLIT_INPUTS: usize = 100;
+
+/// A planned split: which of the wallet's outputs to spend, and how many band-mid ones
+/// to make of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SplitPlan {
-    /// The source UTxO to spend.
-    pub source: UtxoRef,
-    /// The lovelace the source holds.
-    pub source_lovelace: u64,
+    /// The outputs to spend. At most `MAX_SPLIT_INPUTS`.
+    pub sources: Vec<ObservedUtxo>,
     /// How many band-mid outputs to mint (each at a distinct index below the
     /// canonical cap). Bounded by [`MAX_SPLIT_OUTPUTS`].
     pub output_count: u32,
@@ -69,85 +71,83 @@ pub struct SplitPlan {
     pub per_output_lovelace: u64,
 }
 
-/// Plan a split for a wallet that has fallen below its canonical minimum.
+impl SplitPlan {
+    /// The lovelace the sources hold together.
+    fn source_lovelace(&self) -> u64 {
+        self.sources.iter().map(|source| source.lovelace).sum()
+    }
+}
+
+/// Plan a split for a wallet that has fallen below its canonical minimum, from its
+/// `ungroomed` outputs: the plain, free ones no submit can spend.
 ///
-/// Sizes the split to the smallest of three bounds: the per-transaction index cap
-/// ([`MAX_SPLIT_OUTPUTS`]), how many more canonical UTxOs the wallet needs to
-/// reach its configured minimum, and how many band-mid outputs the source UTxO can
-/// fund once room is left for the fee and a minimum-ADA change output. The fee and
-/// change reserve are derived from the live protocol parameters the caller passes
-/// in, never from a hardcoded fee. Returns `None` when no single source UTxO is
-/// large enough to mint even one band-mid output beyond the fee.
+/// The largest are taken until they fund what the wallet lacks, which leaves the rest of
+/// its deposits out of a transaction that may be slow to land. Change below the band is
+/// taken along always: an input costs a fraction of a cent, and left alone such change
+/// would pile up at the address.
+///
+/// The number of outputs is the smallest of what the wallet lacks, what the output index
+/// cap allows ([`MAX_SPLIT_OUTPUTS`]), and what the sources fund once the fee and a
+/// minimum-ADA change output are set aside, both by the live protocol parameters.
+/// Returns `None` when the wallet lacks nothing or its outputs do not fund even one.
 #[must_use]
 pub fn plan_split(
-    source_lovelace: u64,
-    source: UtxoRef,
+    mut ungroomed: Vec<ObservedUtxo>,
     current_canonical_count: i64,
     params: &ProtocolParams,
     config: &WalletConfig,
 ) -> Option<SplitPlan> {
     let per_output = config.band.mid;
-    if per_output == 0 {
-        return None;
+    let have = u64::try_from(current_canonical_count).unwrap_or(0);
+    let wanted = u64::from(config.min_canonical_count)
+        .saturating_sub(have)
+        .min(u64::from(MAX_SPLIT_OUTPUTS));
+
+    let reserve = linear_fee(params, params.max_tx_size)
+        .saturating_add(min_ada_for_output(params, CHANGE_OUTPUT_SIZE_FLOOR));
+    let funded = |lovelace: u64| {
+        lovelace
+            .saturating_sub(reserve)
+            .checked_div(per_output)
+            .unwrap_or(0)
+    };
+
+    ungroomed.sort_by_key(|output| std::cmp::Reverse(output.lovelace));
+    let mut total = 0u64;
+    let mut sources = Vec::new();
+    for output in ungroomed {
+        let needed = funded(total) < wanted || output.lovelace < config.band.min;
+        if needed && sources.len() < MAX_SPLIT_INPUTS {
+            total = total.saturating_add(output.lovelace);
+            sources.push(output);
+        }
     }
 
-    // How many more canonical UTxOs the wallet wants. A non-positive deficit means
-    // the wallet is already stocked and should not split at all.
-    let have = current_canonical_count.max(0) as u64;
-    let want = u64::from(config.min_canonical_count);
-    let deficit = want.saturating_sub(have);
-    if deficit == 0 {
-        return None;
-    }
-
-    // Reserve enough for the worst-case fee plus one minimum-ADA change output so
-    // the planner never proposes a count the exact-fee build cannot fund. Both come
-    // from the live parameters; the build's exact balancing refines the fee.
-    let fee_reserve = linear_fee(params, params.max_tx_size);
-    let fee_and_change_reserve =
-        fee_reserve.saturating_add(min_ada_for_output(params, CHANGE_OUTPUT_SIZE_FLOOR));
-    let spendable = source_lovelace.saturating_sub(fee_and_change_reserve);
-    let fundable = spendable / per_output;
-    if fundable == 0 {
-        return None;
-    }
-
-    let output_count = deficit
-        .min(u64::from(MAX_SPLIT_OUTPUTS))
-        .min(fundable)
-        // `fundable` and the index cap are both bounded well within u32, so the
-        // min is too.
-        .min(u64::from(u32::MAX)) as u32;
-    if output_count == 0 {
-        return None;
-    }
-
-    Some(SplitPlan {
-        source,
-        source_lovelace,
+    let output_count = u32::try_from(funded(total).min(wanted)).ok()?;
+    (output_count > 0).then_some(SplitPlan {
+        sources,
         output_count,
         per_output_lovelace: per_output,
     })
 }
 
 /// Run one replenish pass for a single wallet, under the wallet's advisory lock:
-/// ingest its chain UTxOs, and if it is below the canonical minimum, lease a source
-/// UTxO, plan a split, build + sign it, record the split as a `kind='split'` chain
-/// attempt before broadcast, and broadcast the recorded bytes.
+/// ingest its chain UTxOs, and if it is below the canonical minimum, plan a split, lease
+/// its sources, build + sign it, record the split as a `kind='split'` chain attempt
+/// before broadcast, and broadcast the recorded bytes.
 ///
 /// Generic over the [`UtxoSource`] (for ingest) and the [`Submitter`] (for the
 /// split tx) so tests drive it with a mock source and the stub submitter. The
 /// wallet's [`WalletSigner`] signs the split body; its key never leaves the
 /// signer. Returns the outcome of the pass.
 ///
-/// The whole select-source -> build -> sign -> record -> broadcast window runs under
-/// the same per-wallet session advisory lock the submit path holds, and the source
-/// is leased through the [`utxo`] state machine (`claim_source` then the
-/// record-before-broadcast spend) exactly like a publish leases its inputs. That is
-/// what stops two concurrent replenish passes (or a replenish racing a submit) from
-/// building against the same source: only the lock holder can lease the source, and
-/// the source moves `available -> in_flight -> pending_spent` fenced on a token, so a
-/// second pass finds it already leased and cannot double-spend it.
+/// The whole plan -> lease -> build -> sign -> record -> broadcast window runs under
+/// the same per-wallet session advisory lock the submit path holds, and the sources
+/// are leased through the [`utxo`] state machine exactly like a publish leases its
+/// inputs. That is what stops two concurrent replenish passes (or a replenish racing a
+/// submit) from building against the same source: a source moves
+/// `available -> in_flight -> pending_spent` fenced on a token, so a second pass finds
+/// it already leased and cannot double-spend it.
 pub async fn replenish_wallet<S, U>(
     pool: &sqlx::PgPool,
     wallet_id: Uuid,
@@ -195,19 +195,20 @@ where
     //
     // The cached count is only trustworthy while the local view is FRESH. A wallet
     // spent out of band (a shared keyring across replicas, or a manual operator
-    // spend) leaves a canonical `available` row that vanished on chain still counted
-    // locally, so a genuinely-understocked wallet can read at/above its minimum. The
-    // only code that reconciles such a vanished row down to `confirmed_spent` is the
-    // snapshot ingest below, so the idle short-circuit is taken ONLY when the count
-    // is high AND the local view was reconciled against the chain recently. A stale
-    // (or never-ingested) wallet falls through to a fresh snapshot, which runs the
-    // vanished-output reconciliation before the AlreadyStocked decision, so an
-    // out-of-band deficit is always discovered. A freshly-ingested stocked wallet
+    // spend) leaves a canonical `available` row that is gone from the chain still
+    // counted locally, so a genuinely-understocked wallet can read at/above its
+    // minimum. The only code that retires such a row is the reconciliation below, so
+    // the idle short-circuit is taken ONLY when the count is high AND the local view
+    // was reconciled against the chain recently. A stale (or never-ingested) wallet
+    // falls through to it before the AlreadyStocked decision, so an out-of-band
+    // deficit is always discovered. So does a wallet with quarantined outputs, which
+    // only the chain can clear. A freshly-ingested stocked wallet
     // still short-circuits, so the idle efficiency win holds for the common
     // single-spender case; only a stale wallet pays a bounded periodic snapshot.
     let canonical_count = utxo::canonical_ready_count(pool, wallet_id).await?;
     if canonical_count >= i64::from(config.min_canonical_count)
         && canonical_view_is_fresh(pool, wallet_id).await?
+        && !utxo::has_quarantined(pool, wallet_id).await?
     {
         return Ok(ReplenishOutcome::AlreadyStocked { canonical_count });
     }
@@ -215,12 +216,12 @@ where
     // Below the minimum, or the local view is stale: bring local state in line with
     // the chain. A split that already landed since the last tick shows up here as
     // canonical change, which can lift the wallet above its minimum and skip a
-    // needless second split; an out-of-band spend shows up as a vanished `available`
-    // row reconciled to `confirmed_spent`, which lowers the count to the real
-    // deficit. The gate is re-checked after the fresh ingest, and the ingest stamps
+    // needless second split; an out-of-band spend shows up as an `available` row the
+    // chain reports spent, and retiring it lowers the count to the real deficit. The
+    // gate is re-checked after the fresh ingest, and the ingest stamps
     // `last_ingest_at` so a now-fresh stocked wallet short-circuits on later ticks.
-    let observed = utxo_source.address_utxos(signer.address()).await?;
-    utxo::ingest_snapshot(pool, wallet_id, &observed, config).await?;
+    let observed =
+        utxo::reconcile_with_chain(pool, wallet_id, signer.address(), utxo_source, config).await?;
     mark_ingested(pool, wallet_id).await?;
 
     let canonical_count = utxo::canonical_ready_count(pool, wallet_id).await?;
@@ -232,144 +233,84 @@ where
     // hardcoded fee. They are read from Postgres with no network call.
     let params = load_split_params(pool, config.network).await?;
 
-    // Iterate the wallet's splittable sources in descending lovelace order and
-    // commit to the first one that actually funds and records a split. A single
-    // maximal source that cannot fund a split (too small once the fee and a
-    // minimum-ADA change output are reserved, or already leased) must not fail the
-    // whole pass when a smaller source could fund it, so the loop falls through to
-    // the next candidate. `NoFundableSource` is returned only after the ordered set
-    // is exhausted.
-    let candidates = splittable_sources_descending(&observed, config);
-    if candidates.is_empty() {
+    let ungroomed = utxo::ungroomed_outputs(pool, wallet_id).await?;
+    let sources = observed
+        .into_iter()
+        .filter(|output| output.plain && ungroomed.contains(&output.utxo))
+        .collect();
+    let Some(plan) = plan_split(sources, canonical_count, &params, config) else {
         return Ok(ReplenishOutcome::NoFundableSource);
-    }
-
-    for source in candidates {
-        match try_split_source(
-            pool,
-            wallet_id,
-            signer,
-            submitter,
-            &source,
-            canonical_count,
-            &params,
-            config,
-        )
-        .await?
-        {
-            SourceAttempt::Split { minted } => return Ok(ReplenishOutcome::Split { minted }),
-            SourceAttempt::WalletBusy => return Ok(ReplenishOutcome::WalletBusy),
-            // This source could not fund or claim a split; fall through to the next
-            // candidate in descending order.
-            SourceAttempt::NotFundable => {}
-        }
-    }
-
-    // Every splittable source was unfundable or already claimed.
-    Ok(ReplenishOutcome::NoFundableSource)
+    };
+    execute_split(pool, wallet_id, signer, submitter, &plan, &params, config).await
 }
 
-/// The outcome of trying to split one candidate source: a recorded+broadcast split,
-/// a wallet-contention yield, or "this source cannot fund a split, try the next".
-enum SourceAttempt {
-    /// A split was recorded before broadcast and broadcast through the submitter.
-    Split { minted: u32 },
-    /// A lease was reaped out from under the record-before-broadcast commit, so the
-    /// pass reruns once the lease state settles.
-    WalletBusy,
-    /// This source cannot fund or claim a split; the caller falls through to the
-    /// next candidate.
-    NotFundable,
-}
-
-/// Try to fund, record, and broadcast a split off one candidate source, under the
-/// wallet lock the caller already holds.
-///
-/// Plans a split for the source; if it cannot fund one (`plan_split` returns
-/// `None`) or the source is already leased (`claim_source` returns `None`), reports
-/// [`SourceAttempt::NotFundable`] so the caller falls through to the next candidate
-/// without consuming this pass. A build error returns the leased source to
-/// `available` and propagates the error (the caller's loop does not swallow it; a
-/// build failure on the chosen source is a real fault). On a fundable, leased source
-/// it records the split as a `kind='split'` attempt before broadcast and sends the
-/// recorded bytes.
-#[allow(clippy::too_many_arguments)]
-async fn try_split_source<S>(
+/// Build and sign a planned split, lease its sources, record it, and broadcast the
+/// recorded bytes, under the wallet lock the caller holds.
+async fn execute_split<S>(
     pool: &sqlx::PgPool,
     wallet_id: Uuid,
     signer: &WalletSigner,
     submitter: &S,
-    source: &ObservedUtxo,
-    canonical_count: i64,
+    plan: &SplitPlan,
     params: &ProtocolParams,
     config: &WalletConfig,
-) -> Result<SourceAttempt>
+) -> Result<ReplenishOutcome>
 where
     S: Submitter,
 {
-    let Some(plan) = plan_split(
-        source.lovelace,
-        source.utxo,
-        canonical_count,
-        params,
-        config,
-    ) else {
-        return Ok(SourceAttempt::NotFundable);
-    };
-
-    // Lease the source through the state machine BEFORE building against it, under
-    // the wallet lock, so the spend is fenced on a token exactly like a publish. The
-    // source is the freshest observed snapshot but is now a tracked row (ingest
-    // inserted it `available`); a concurrent pass that already leased it sees `None`
-    // here and this candidate is skipped.
-    let canonical_token = Uuid::now_v7();
-    let Some(lease) =
-        utxo::claim_source(pool, wallet_id, source.utxo, canonical_token, config).await?
-    else {
-        return Ok(SourceAttempt::NotFundable);
-    };
-
-    let built = match build_split_tx(
-        &plan,
+    let built = build_split_tx(
+        plan,
         signer.address(),
         signer.verification_key(),
         params,
         config,
-    ) {
-        Ok(built) => built,
-        Err(e) => {
-            // Build failed: return the leased source to `available` so the next pass
-            // can retry it rather than wait for the reaper, and propagate the fault.
-            let _ = utxo::release(pool, wallet_id, lease.utxo, lease.lease_token).await;
-            return Err(e);
-        }
-    };
+    )?;
     let (signed_tx, tx_hash) = built.sign(signer);
+    let attempt_id = attempt::attempt_id_for(pool, &tx_hash).await?;
+
+    // Fenced on a token before the spend is recorded, exactly like a publish.
+    let refs: Vec<UtxoRef> = plan.sources.iter().map(|source| source.utxo).collect();
+    let lease_token = Uuid::now_v7();
+    let Some(leases) = utxo::claim_sources(pool, wallet_id, &refs, lease_token, config).await?
+    else {
+        return Ok(ReplenishOutcome::WalletBusy);
+    };
 
     // RECORD-BEFORE-BROADCAST: in ONE transaction (attempt -> wallet, the lock order
     // for a split, which has no record), insert the chain_attempt row carrying the
-    // signed bytes and advance the leased source to pending_spent with the minted
-    // outputs as the attempt's produced outputs. The signed bytes are durable BEFORE
-    // they ever reach the wire, so a crash after this commit leaves a recorded split
-    // the confirm authority reconciles, and a crash before it leaves nothing on chain
-    // to lose.
-    let attempt_id = Uuid::now_v7();
-    let recorded =
-        record_split_attempt(pool, wallet_id, attempt_id, &lease, &signed_tx, &built).await?;
+    // signed bytes and advance the leased sources to pending_spent with the
+    // transaction's outputs as the attempt's produced outputs. The signed bytes are
+    // durable BEFORE they ever reach the wire, so a crash after this commit leaves a
+    // recorded split the confirm authority reconciles, and a crash before it leaves
+    // nothing on chain to lose.
+    let recorded = record_split_attempt(
+        pool, wallet_id, attempt_id, plan, &leases, &signed_tx, &built,
+    )
+    .await?;
     if !recorded {
-        // The source lease was reaped between claim and record (only possible if the
+        // A source lease was reaped between claim and record (only possible if the
         // lock fencing was violated); nothing was recorded and nothing is on the
         // wire. Report contention so the pass reruns once the lease state settles.
-        return Ok(SourceAttempt::WalletBusy);
+        return Ok(ReplenishOutcome::WalletBusy);
     }
+    tracing::info!(
+        wallet_id = %wallet_id,
+        tx_hash = %hex::encode(tx_hash),
+        inputs = plan.sources.len(),
+        input_lovelace = plan.source_lovelace(),
+        minted = plan.output_count,
+        fee_lovelace = built.fee,
+        "the wallet's funds are regrouped into outputs a publish can spend"
+    );
 
-    // BROADCAST the recorded bytes. A deterministic rejection (the node refused the
-    // body and no node could ever accept it) is the ONE abandon not gated on a
-    // settlement-deep conflicting spend: the transaction was never accepted by any
-    // node, so it can never land, and the recorded attempt is abandoned with its
-    // source restored immediately. An ambiguous submit or a transport error leaves
-    // the recorded attempt in-flight for the confirm authority, which abandons it
-    // ONLY on a settlement-deep conflicting spend, never on absence or age.
+    // BROADCAST the recorded bytes. A deterministic rejection of the only copy is the ONE
+    // abandon not gated on a settlement-deep conflicting spend: no node has the
+    // transaction, so it can never land, and its sources are let go of immediately. An
+    // ambiguous submit or a transport error leaves the recorded attempt in-flight for the
+    // recovery sweep and the confirm authority.
+    if !attempt::admit_send(pool, attempt_id).await? {
+        return Ok(ReplenishOutcome::WalletBusy);
+    }
     match submitter.submit(&signed_tx, tx_hash).await {
         Ok(SubmitOutcome::Accepted { tx_hash: echoed }) => {
             // The node must echo the id the builder computed; a mismatch means a
@@ -381,22 +322,27 @@ where
             if echoed == built.tx_hash {
                 let _ = attempt::mark_broadcast(pool, attempt_id).await?;
             }
-            Ok(SourceAttempt::Split {
+            Ok(ReplenishOutcome::Split {
                 minted: plan.output_count,
             })
         }
         Ok(SubmitOutcome::Rejected { reason }) => {
-            // Deterministic reject: abandon the recorded attempt and restore its
-            // source in one transaction. This is a true, immediate death proof
-            // distinct from "absent after broadcast".
-            abandon_split_attempt(pool, wallet_id, attempt_id, &reason).await?;
+            let_go_of_split(pool, attempt_id, &reason, false).await?;
             Err(Error::WalletBuild(format!(
                 "the split transaction was rejected: {reason}"
             )))
         }
+        Ok(SubmitOutcome::NotTaken { detail }) => {
+            // The recovery sweep sends the recorded bytes. Counted as a copy, this send
+            // would keep a later refusal of the only one from letting go of the sources.
+            attempt::take_back_send(pool, attempt_id).await?;
+            Err(Error::WalletBuild(format!(
+                "no provider took the split transaction: {detail}"
+            )))
+        }
         Ok(SubmitOutcome::Ambiguous { detail }) => {
             // The submit may or may not have landed; do NOT abandon and do NOT
-            // restore the source. Leave the recorded attempt for the confirm
+            // restore the sources. Leave the recorded attempt for the confirm
             // authority to reconcile against chain truth.
             Err(Error::WalletBuild(format!(
                 "the split transaction submit was ambiguous: {detail}"
@@ -405,7 +351,7 @@ where
         Err(e) => {
             // Transport/setup error before any acceptance signal: the body may
             // already be on the wire, so the recorded attempt stays in-flight for the
-            // confirm authority. Never restore the source on a transport error.
+            // confirm authority. Never restore the sources on a transport error.
             Err(e)
         }
     }
@@ -414,28 +360,35 @@ where
 /// Record a split as a `kind='split'` chain attempt before broadcast, in ONE
 /// transaction in the lock order attempt -> wallet (a split has no record).
 ///
-/// Inserts the attempt row (status='recorded') carrying the signed bytes, the source
-/// as the single spent input, and the minted band-mid outputs as the attempt's
-/// produced outputs; then advances the leased source to `pending_spent` and inserts
-/// the minted outputs as `change`-sourced rows the confirm authority later promotes
-/// to canonical. Returns `false` when the source lease was reaped out from under the
+/// Inserts the attempt row (status='recorded') carrying the signed bytes, the sources
+/// as the spent inputs, and every output, the remainder included, as the attempt's
+/// produced outputs; then advances the leased sources to `pending_spent` and inserts
+/// the outputs as `change`-sourced rows, which nothing spends until the confirm
+/// authority promotes them. An output left out would come in with the next listing as
+/// if it were a deposit, spendable while a rollback can still take it away. Returns
+/// `false` when a source lease was reaped out from under the
 /// commit (the whole transaction rolls back so nothing is half-recorded), in which
 /// case the caller treats it as wallet contention.
 async fn record_split_attempt(
     pool: &sqlx::PgPool,
     wallet_id: Uuid,
     attempt_id: Uuid,
-    lease: &UtxoLease,
+    plan: &SplitPlan,
+    leases: &[SpentInput],
     signed_tx: &[u8],
     built: &BuiltSplitTx,
 ) -> Result<bool> {
-    let spent_input = AttemptInput {
-        tx_hash: hex::encode(lease.utxo.tx_hash),
-        index: lease.utxo.output_index,
-        lovelace: lease.lovelace,
-    };
-    let minted = minted_outputs(built, built.tx_hash);
-    let produced_outputs: Vec<AttemptOutput> = minted
+    let spent_inputs = plan
+        .sources
+        .iter()
+        .map(|source| AttemptInput {
+            tx_hash: hex::encode(source.utxo.tx_hash),
+            index: source.utxo.output_index,
+            lovelace: source.lovelace,
+        })
+        .collect();
+    let outputs = built.outputs();
+    let produced_outputs: Vec<AttemptOutput> = outputs
         .iter()
         .map(|output| AttemptOutput {
             index: output.utxo.output_index,
@@ -453,19 +406,14 @@ async fn record_split_attempt(
         // exactly these.
         signed_tx: signed_tx.to_vec(),
         fee_lovelace: built.fee,
-        spent_inputs: vec![spent_input],
+        spent_inputs,
         produced_outputs,
         replaces_tx_hash: None,
     };
 
-    let spent = SpentInput {
-        utxo: lease.utxo,
-        lease_token: lease.lease_token,
-    };
-
     let mut tx = pool.begin().await?;
     attempt::record_attempt_in_tx(&mut tx, &new_attempt).await?;
-    let applied = utxo::apply_split_in_tx(&mut tx, wallet_id, &spent, &minted).await?;
+    let applied = utxo::apply_split_in_tx(&mut tx, wallet_id, leases, &outputs).await?;
     if !applied {
         tx.rollback().await?;
         return Ok(false);
@@ -474,95 +422,47 @@ async fn record_split_attempt(
     Ok(true)
 }
 
-/// Abandon a recorded split attempt the node rejected deterministically, restoring
-/// its source and tombstoning its (uncreated) minted outputs, in ONE transaction.
+/// Let go of the sources of a split that a node refused, and take back its outputs, in one
+/// transaction. A split has no record, so there is no refund.
 ///
-/// A split has no record, so there is no refund: the abandon restores the source
-/// input to `available` (the rejected transaction was never accepted by any node, so
-/// the source is live again) and deletes the minted `change`-sourced rows that never
-/// existed on chain. The reject evidence rides the attempt's subject events so an
-/// operator can trace this immediate node-reject abandon distinctly from one driven
-/// by a confirmed conflicting spend.
-async fn abandon_split_attempt(
+/// When the refused copy was the only one, the split is dead and is abandoned. Otherwise
+/// another copy may have got through, and the split keeps its sources until it is `given_up`.
+/// From then on others may spend them, and the split is watched until one of the two has
+/// settled. The sources are checked against the chain before anything spends them.
+pub(crate) async fn let_go_of_split(
     pool: &sqlx::PgPool,
-    wallet_id: Uuid,
     attempt_id: Uuid,
     reason: &str,
+    given_up: bool,
 ) -> Result<()> {
     let Some(attempt) = attempt::load_attempt(pool, attempt_id).await? else {
         return Ok(());
     };
 
     let mut tx = pool.begin().await?;
-    let evidence = serde_json::json!({
-        "reason": "node_rejected",
-        "detail": reason,
-    });
-    // Only proceed when THIS call actually transitioned the attempt to
-    // abandoned: a zero-row abandon means a racing path already terminalised it
-    // (confirmed it, or abandoned it first), and the source restore and the
-    // minted-output tombstones must follow that path's decision, not this stale
-    // one — the same guard the submit-path abandon applies.
-    let abandoned = attempt::mark_abandoned_in_tx(&mut tx, attempt_id).await?;
-    if !abandoned {
+    if attempt::mark_refused_in_tx(&mut tx, attempt_id).await? {
+        crate::events::append_subject_event(
+            &mut tx,
+            "chain_attempt",
+            &attempt_id.to_string(),
+            "attempt_abandoned",
+            &serde_json::json!({ "reason": "node_rejected", "detail": reason }),
+        )
+        .await?;
+    } else if !(given_up && attempt::retire_split_in_tx(&mut tx, attempt_id).await?) {
         tx.rollback().await?;
         return Ok(());
     }
-    crate::events::append_subject_event(
-        &mut tx,
-        "chain_attempt",
-        &attempt_id.to_string(),
-        "attempt_abandoned",
-        &evidence,
-    )
-    .await?;
 
     let refs: Vec<UtxoRef> = attempt
         .spent_inputs
         .iter()
         .map(AttemptInput::utxo_ref)
         .collect::<Result<_>>()?;
-    utxo::restore_inputs_in_tx(&mut tx, wallet_id, &refs).await?;
-    utxo::tombstone_outputs_in_tx(&mut tx, wallet_id, attempt.tx_hash).await?;
+    utxo::quarantine_inputs_in_tx(&mut tx, attempt.wallet_id, &refs).await?;
+    utxo::tombstone_outputs_in_tx(&mut tx, attempt.wallet_id, attempt.tx_hash).await?;
     tx.commit().await?;
     Ok(())
-}
-
-/// The minted band-mid outputs an accepted split produced: the self-outputs at
-/// indexes `0..count`, each referenced by the split transaction id. Confirmation
-/// later promotes these `change`-sourced rows to canonical.
-fn minted_outputs(built: &BuiltSplitTx, tx_hash: [u8; 32]) -> Vec<ChangeOutput> {
-    (0..built.minted)
-        .map(|index| ChangeOutput {
-            utxo: UtxoRef {
-                tx_hash,
-                output_index: index,
-            },
-            lovelace: built.per_output_lovelace,
-        })
-        .collect()
-}
-
-/// The wallet's pure-ADA, non-canonical (oversized) outputs in descending lovelace
-/// order, the candidate sources the replenisher tries in turn.
-///
-/// A band-sized output is already groomed and must not be consumed to mint more, so
-/// only outputs above the band are candidates. Ordering largest-first means the
-/// replenisher prefers the source that funds the most outputs, but the caller falls
-/// through to a smaller fundable source if the largest cannot fund or claim a split,
-/// so a wallet with several mid-size outputs (none individually maximal-but-fundable)
-/// still replenishes. Returns an empty vector when no oversized source exists.
-fn splittable_sources_descending(
-    observed: &[ObservedUtxo],
-    config: &WalletConfig,
-) -> Vec<ObservedUtxo> {
-    let mut candidates: Vec<ObservedUtxo> = observed
-        .iter()
-        .filter(|o| o.pure_ada && o.lovelace > config.band.max)
-        .copied()
-        .collect();
-    candidates.sort_by_key(|o| std::cmp::Reverse(o.lovelace));
-    candidates
 }
 
 /// What one [`replenish_wallet`] pass did.
@@ -578,7 +478,7 @@ pub enum ReplenishOutcome {
         /// How many band-mid outputs the split minted.
         minted: u32,
     },
-    /// The wallet was below the minimum but no source UTxO could fund a split.
+    /// The wallet was below the minimum but its outputs could not fund a split.
     NoFundableSource,
     /// The wallet's advisory lock was already held (a concurrent replenish or a
     /// live submit), so this pass yielded without touching the wallet's UTxOs.
@@ -594,13 +494,26 @@ struct BuiltSplitTx {
     tx_hash: [u8; 32],
     /// The fee the transaction body encodes, recorded on the attempt.
     fee: u64,
-    /// How many band-mid self-outputs the split minted (at indexes `0..minted`).
-    minted: u32,
-    /// The lovelace value of each minted output.
-    per_output_lovelace: u64,
+    /// The lovelace of each output, in the body's order: the minted ones, then the
+    /// remainder if there is one.
+    output_lovelace: Vec<u64>,
 }
 
 impl BuiltSplitTx {
+    /// Every output of the transaction. All of them pay the wallet.
+    fn outputs(&self) -> Vec<ChangeOutput> {
+        (0..)
+            .zip(&self.output_lovelace)
+            .map(|(output_index, &lovelace)| ChangeOutput {
+                utxo: UtxoRef {
+                    tx_hash: self.tx_hash,
+                    output_index,
+                },
+                lovelace,
+            })
+            .collect()
+    }
+
     /// Sign the split body with the wallet's signer, returning the complete signed
     /// transaction bytes and the transaction id (unchanged by signing).
     fn sign(&self, signer: &WalletSigner) -> (Vec<u8>, [u8; 32]) {
@@ -614,7 +527,7 @@ impl BuiltSplitTx {
     }
 }
 
-/// Build the unsigned split transaction for a plan: one input (the source), the
+/// Build the unsigned split transaction for a plan: its sources as the inputs, the
 /// `output_count` band-mid self-outputs at indexes `0..count`, and a change output
 /// at the next index for the remainder.
 ///
@@ -632,29 +545,22 @@ fn build_split_tx(
 ) -> Result<BuiltSplitTx> {
     let address = Address::from_bech32(self_address)
         .map_err(|e| Error::WalletBuild(format!("invalid wallet address: {e}")))?;
-    let minted = u64::from(plan.output_count);
-    let minted_total = plan
-        .per_output_lovelace
-        .checked_mul(minted)
-        .ok_or_else(|| Error::WalletBuild("split mint total overflows".to_string()))?;
+    let assemble = |fee| assemble_split_at_fee(&address, plan, params, config, fee);
+    let required_fee = |body: &BuiltSplitTx| {
+        linear_fee(
+            params,
+            signed_size(&body.unsigned_tx_bytes, verification_key),
+        )
+    };
 
-    // Fee fixpoint over the change-bearing shape: change moves opposite the fee as
-    // both CBOR widths shift, so iterate until the fee the size implies matches the
-    // fee the body encoded. A split spends a single input, so a few steps suffice.
+    // Change moves opposite the fee as both CBOR widths shift, so iterate until the
+    // fee the size implies matches the fee the body encoded.
     let mut fee = linear_fee(params, 0);
     for _ in 0..FEE_FIXPOINT_STEPS {
-        let unsigned = assemble_split_at_fee(&address, plan, params, config, minted_total, fee)?;
-        let signed_size = signed_size(&unsigned, verification_key);
-        let required = linear_fee(params, signed_size);
+        let built = assemble(fee)?;
+        let required = required_fee(&built);
         if required == fee {
-            let tx_hash = body_hash(&unsigned);
-            return Ok(BuiltSplitTx {
-                unsigned_tx_bytes: unsigned,
-                tx_hash,
-                fee,
-                minted: plan.output_count,
-                per_output_lovelace: plan.per_output_lovelace,
-            });
+            return Ok(built);
         }
         fee = required;
     }
@@ -663,101 +569,63 @@ fn build_split_tx(
     // oscillation across a CBOR boundary). Settle on a shape whose ENCODED fee is at
     // least the fee its signed size implies, so the body is never underfunded: meter
     // one more shape at the last fee, then re-assemble paying the larger of that fee
-    // and the size-implied fee (folding the extra into a reduced change output, or
-    // dropping change below floor as the convergent path already does). A body that
-    // pays less than its size implies would be rejected (or, worse on some encodings,
-    // accepted underfunded), so emitting the max-fee shape is the only safe fallback.
-    // If the source cannot fund that fee, the build fails rather than emit an invalid
-    // transaction, and the caller's source fall-through tries the next source.
-    let metered = assemble_split_at_fee(&address, plan, params, config, minted_total, fee)?;
-    let metered_size = signed_size(&metered, verification_key);
-    let required = linear_fee(params, metered_size);
-    let settled_fee = fee.max(required);
-    let unsigned =
-        assemble_split_at_fee(&address, plan, params, config, minted_total, settled_fee)?;
-    let tx_hash = body_hash(&unsigned);
-    Ok(BuiltSplitTx {
-        unsigned_tx_bytes: unsigned,
-        tx_hash,
-        fee: settled_fee,
-        minted: plan.output_count,
-        per_output_lovelace: plan.per_output_lovelace,
-    })
+    // and the size-implied fee.
+    let metered = assemble(fee)?;
+    assemble(fee.max(required_fee(&metered)))
 }
 
-/// Assemble one split shape at a fixed fee: balance the change as
-/// `source - minted_total - fee`, keep the change output only when it clears the
-/// minimum-ADA floor (otherwise fold the residual into the fee), and error when the
-/// source cannot fund the minted total plus the fee. Shared by every fixpoint step
-/// and the non-converging fallback so a fee can always be re-encoded into a balanced
-/// body whose change reflects it.
+/// Assemble one split shape at a fixed fee: the source inputs, the band-mid self-outputs
+/// first (indexes `0..count`), then the change output with what is left of the sources.
+///
+/// A plan sets aside enough for the fee and a change output above the minimum-ADA floor,
+/// so a remainder that falls short of it means that the plan is not to be built.
 fn assemble_split_at_fee(
     address: &Address,
     plan: &SplitPlan,
     params: &ProtocolParams,
     config: &WalletConfig,
-    minted_total: u64,
     fee: u64,
-) -> Result<Vec<u8>> {
-    let consumed = minted_total
-        .checked_add(fee)
-        .ok_or_else(|| Error::WalletBuild("split spend overflows".to_string()))?;
-    if plan.source_lovelace < consumed {
-        return Err(Error::WalletBuild(format!(
-            "source {} cannot fund {} minted lovelace plus fee {}",
-            plan.source_lovelace, minted_total, fee
-        )));
-    }
-    let change_value = plan.source_lovelace - consumed;
+) -> Result<BuiltSplitTx> {
+    let source_lovelace = plan.source_lovelace();
+    let change = plan
+        .per_output_lovelace
+        .checked_mul(u64::from(plan.output_count))
+        .and_then(|minted| source_lovelace.checked_sub(minted))
+        .and_then(|left| left.checked_sub(fee))
+        .filter(|change| *change >= min_change_value(params, address, *change))
+        .ok_or_else(|| {
+            Error::WalletBuild(format!(
+                "sources of {source_lovelace} lovelace do not fund {} outputs of {}, the fee \
+                 {fee} and a change output",
+                plan.output_count, plan.per_output_lovelace
+            ))
+        })?;
+    let mut output_lovelace = vec![plan.per_output_lovelace; plan.output_count as usize];
+    output_lovelace.push(change);
 
-    // Keep the change output only when it clears the minimum-ADA floor; otherwise
-    // fold the residual into the fee (a small remainder is not worth an extra
-    // output, and a below-floor output is ledger-invalid).
-    let change = if change_value == 0 {
-        None
-    } else {
-        let change_floor = min_change_value(params, address, change_value);
-        if change_value >= change_floor {
-            Some(change_value)
-        } else {
-            None
-        }
-    };
-
-    assemble_split(address, plan, config.network.network_id(), fee, change)
-}
-
-/// Assemble the unsigned split transaction: the source input, the band-mid
-/// self-outputs first (indexes `0..count`), then the change output if kept.
-fn assemble_split(
-    address: &Address,
-    plan: &SplitPlan,
-    network_id: u8,
-    fee: u64,
-    change: Option<u64>,
-) -> Result<Vec<u8>> {
     let mut staging = StagingTransaction::new()
-        .network_id(network_id)
-        .fee(fee)
-        .input(Input::new(
-            plan.source.tx_hash.into(),
-            u64::from(plan.source.output_index),
+        .network_id(config.network.network_id())
+        .fee(fee);
+    for source in &plan.sources {
+        staging = staging.input(Input::new(
+            source.utxo.tx_hash.into(),
+            u64::from(source.utxo.output_index),
         ));
-
-    // Minted outputs come first so they occupy indexes 0..count; the Conway
-    // builder preserves output order, which keeps every minted output below the
-    // canonical index cap.
-    for _ in 0..plan.output_count {
-        staging = staging.output(Output::new(address.clone(), plan.per_output_lovelace));
     }
-    if let Some(value) = change {
-        staging = staging.output(Output::new(address.clone(), value));
+    for lovelace in &output_lovelace {
+        staging = staging.output(Output::new(address.clone(), *lovelace));
     }
-
-    let built = staging
+    let unsigned_tx_bytes = staging
         .build_conway_raw()
-        .map_err(|e| Error::WalletBuild(format!("assembling the split transaction: {e}")))?;
-    Ok(built.tx_bytes.0)
+        .map_err(|e| Error::WalletBuild(format!("assembling the split transaction: {e}")))?
+        .tx_bytes
+        .0;
+    Ok(BuiltSplitTx {
+        tx_hash: body_hash(&unsigned_tx_bytes),
+        unsigned_tx_bytes,
+        fee,
+        output_lovelace,
+    })
 }
 
 /// The minimum-ADA value a change output carrying `change` lovelace must hold,
@@ -832,7 +700,7 @@ async fn load_split_params(pool: &sqlx::PgPool, network: Network) -> Result<Prot
 /// tick keeps a stocked, single-spender wallet on the cheap cached-count path for
 /// most ticks while bounding how long an out-of-band spend (shared keyring across
 /// replicas, or a manual operator spend) can leave a wallet understocked-but-stale
-/// before the next snapshot reconciles its vanished UTxOs. One hour caps the
+/// before the next snapshot retires its spent UTxOs. One hour caps the
 /// blind spot while still skipping ~3 of every 4 ticks' chain calls for an idle
 /// stocked wallet.
 const CANONICAL_VIEW_STALENESS: std::time::Duration = std::time::Duration::from_secs(60 * 60);
@@ -873,9 +741,12 @@ async fn mark_ingested(pool: &sqlx::PgPool, wallet_id: Uuid) -> Result<()> {
 const CHANGE_OUTPUT_SIZE_FLOOR: u64 = 80;
 
 /// Upper bound on the split fee fixpoint iterations. The fee changes by a few
-/// bytes' worth between steps over a single input, so it settles quickly; this
+/// bytes' worth between steps, so it settles quickly; this
 /// caps a pathological coin-width oscillation.
 const FEE_FIXPOINT_STEPS: usize = 8;
+
+/// How soon a targeted groom looks again at a wallet a submit was holding.
+const BUSY_WALLET_RETRY: chrono::Duration = chrono::Duration::seconds(5);
 
 /// The queue the replenish job runs on.
 pub const REPLENISH_QUEUE: &str = "wallet_replenish";
@@ -883,7 +754,7 @@ pub const REPLENISH_QUEUE: &str = "wallet_replenish";
 /// What a replenish job is asked to groom.
 ///
 /// The periodic cron enqueues a [`Null`](serde_json::Value::Null) payload and
-/// grooms every active wallet. Wallet registration enqueues a [`Targeted`] payload
+/// grooms every wallet. Wallet registration enqueues a [`Targeted`] payload
 /// naming the just-registered wallet so it is stocked on the next worker tick
 /// rather than waiting for the periodic pass. Both run the same per-wallet body, so
 /// a targeted pass racing the periodic one is idempotent (the per-wallet lock and
@@ -893,7 +764,7 @@ pub const REPLENISH_QUEUE: &str = "wallet_replenish";
 /// [`Targeted`]: ReplenishPayload::Wallet
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplenishPayload {
-    /// Groom every active wallet (the periodic cron pass).
+    /// Groom every wallet (the periodic cron pass).
     AllWallets,
     /// Groom only the named wallet (enqueued at registration).
     Wallet(Uuid),
@@ -932,6 +803,18 @@ impl ReplenishPayload {
     }
 }
 
+/// Ask for a groom of one wallet as soon as possible, visible when the caller's
+/// transaction commits. One request per wallet waits at a time; another changes nothing.
+pub async fn enqueue_groom(tx: &mut sqlx::PgConnection, wallet_id: Uuid) -> Result<()> {
+    let opts = crate::runtime::enqueue::EnqueueOptions {
+        singleton_key: Some(ReplenishPayload::singleton_key(wallet_id)),
+        ..Default::default()
+    };
+    let payload = TargetedReplenish { wallet_id };
+    crate::runtime::enqueue::enqueue_dedupe(tx, REPLENISH_QUEUE, &payload, opts).await?;
+    Ok(())
+}
+
 /// The serializable form of a targeted replenish payload, the JSON the register
 /// route enqueues: `{ "wallet_id": <uuid> }`. The periodic cron enqueues a bare
 /// `serde_json::Value::Null` instead, which [`ReplenishPayload::parse`] reads as
@@ -954,7 +837,7 @@ pub fn replenish_policy() -> crate::runtime::policy::QueuePolicy {
     )
 }
 
-/// A periodic schedule for the replenish job: groom every active wallet's
+/// A periodic schedule for the replenish job: groom every wallet's
 /// canonical band a few times an hour. The pass is idempotent (an already-stocked
 /// wallet short-circuits; the per-wallet lock and lease fencing make a re-run
 /// safe), so a coarse cadence that keeps wallets ahead of a submit burst is
@@ -971,7 +854,7 @@ pub fn replenish_schedule() -> crate::runtime::scheduler::CronSchedule {
 /// What one [`ReplenishHandler`] pass did across the wallets it groomed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ReplenishPassOutcome {
-    /// How many active wallets were inspected this pass.
+    /// How many wallets were inspected this pass.
     pub wallets_seen: u64,
     /// How many wallets were split (restocked) this pass.
     pub wallets_split: u64,
@@ -979,14 +862,15 @@ pub struct ReplenishPassOutcome {
     pub outputs_minted: u64,
 }
 
-/// The replenish job handler: groom every active wallet on the configured network.
+/// The replenish job handler: groom the wallets on the configured network.
 ///
 /// Register it on the runtime against [`REPLENISH_QUEUE`] with [`replenish_policy`]
 /// and [`replenish_schedule`], mirroring the wallet-maintenance handler. Each pass
-/// lists the active wallets, resolves each to its keyring signer, and runs one
+/// resolves each active wallet to its keyring signer, and runs one
 /// [`replenish_wallet`] pass per wallet under that wallet's advisory lock; a wallet
 /// whose key is not loaded, or whose lock is held by a live submit, is skipped this
-/// pass and retried on the next tick.
+/// pass and retried on the next tick. A wallet out of service that still has a live
+/// transaction only has its outputs followed.
 ///
 /// Generic over the [`UtxoSource`] (chain ingest) and [`Submitter`] (split tx) so
 /// production wires the keyless chain source and the real submitter while tests
@@ -1024,18 +908,20 @@ where
         }
     }
 
-    /// Run one replenish pass over every active wallet on the configured network.
+    /// Run one replenish pass over every wallet there is something to do for on the
+    /// configured network.
     ///
     /// One wallet's failure (a build error, a rejected split) is logged and does
     /// not abort the pass; the remaining wallets are still groomed. A pass that
     /// touched no wallet is a successful no-op.
     pub async fn run_once(&self) -> Result<ReplenishPassOutcome> {
-        let wallets = super::operator::list_active_wallets(&self.pool, self.config.network).await?;
+        let wallets =
+            super::operator::wallets_to_tend(&self.pool, self.config.network, None).await?;
 
         let mut outcome = ReplenishPassOutcome::default();
         for wallet in wallets {
             outcome.wallets_seen += 1;
-            match self.groom_one(wallet.id).await {
+            match self.groom_one(&wallet).await {
                 Ok(GroomOutcome::Split { minted }) => {
                     outcome.wallets_split += 1;
                     outcome.outputs_minted += u64::from(minted);
@@ -1065,13 +951,25 @@ where
     /// targeted pass racing the periodic one (or a live submit) yields rather than
     /// double-builds.
     pub async fn run_once_for(&self, wallet_id: Uuid) -> Result<GroomOutcome> {
-        self.groom_one(wallet_id).await
+        let network = self.config.network;
+        match super::operator::wallets_to_tend(&self.pool, network, Some(wallet_id))
+            .await?
+            .first()
+        {
+            Some(wallet) => self.groom_one(wallet).await,
+            None => Ok(GroomOutcome::Skipped),
+        }
     }
 
     /// One wallet's groom: authorize the system spend, resolve the signer, and run
     /// a replenish pass. Shared by the all-wallets loop and the targeted pass so
     /// there is exactly one per-wallet body.
-    async fn groom_one(&self, wallet_id: Uuid) -> Result<GroomOutcome> {
+    async fn groom_one(&self, wallet: &super::operator::TendedWallet) -> Result<GroomOutcome> {
+        let wallet_id = wallet.id;
+        if !wallet.active {
+            return self.follow_outputs(wallet).await;
+        }
+
         // Replenish is a system action: it consolidates a wallet's OWN funds, not a
         // cross-tenant spend, so its authority is physical key possession rather
         // than a grant. The system principal is always entitled, so authorize_spend
@@ -1102,10 +1000,29 @@ where
         .await?;
         Ok(match outcome {
             ReplenishOutcome::Split { minted } => GroomOutcome::Split { minted },
-            ReplenishOutcome::AlreadyStocked { .. }
-            | ReplenishOutcome::NoFundableSource
-            | ReplenishOutcome::WalletBusy => GroomOutcome::NotSplit,
+            ReplenishOutcome::AlreadyStocked { .. } | ReplenishOutcome::NoFundableSource => {
+                GroomOutcome::NotSplit
+            }
+            ReplenishOutcome::WalletBusy => GroomOutcome::WalletBusy,
         })
+    }
+
+    /// Follow the outputs of a wallet out of service on chain, and spend none of them.
+    async fn follow_outputs(&self, wallet: &super::operator::TendedWallet) -> Result<GroomOutcome> {
+        let Some(lock) = try_lock_wallet(&self.pool, wallet.id).await? else {
+            return Ok(GroomOutcome::WalletBusy);
+        };
+        let followed = utxo::reconcile_with_chain(
+            &self.pool,
+            wallet.id,
+            &wallet.address,
+            &self.utxo_source,
+            &self.config,
+        )
+        .await;
+        let _ = lock.release().await;
+        followed?;
+        Ok(GroomOutcome::NotSplit)
     }
 }
 
@@ -1118,10 +1035,12 @@ pub enum GroomOutcome {
         minted: u32,
     },
     /// The wallet was inspected but no split was needed or possible this pass
-    /// (already stocked, no fundable source, or its lock was held).
+    /// (already stocked, no fundable source, or not a wallet to be stocked).
     NotSplit,
-    /// The wallet's signing key is not held by this deployment, so the pass was a
-    /// no-op; another replica may hold it.
+    /// A submit held the wallet, so nothing was looked at.
+    WalletBusy,
+    /// The wallet is out of service with nothing left to finish, or its signing key is not
+    /// held by this deployment (another replica may hold it), so the pass was a no-op.
     Skipped,
 }
 
@@ -1131,7 +1050,7 @@ where
     U: UtxoSource + 'static,
 {
     async fn handle(&self, ctx: crate::runtime::JobContext) -> crate::runtime::JobOutcome {
-        // A null payload (the periodic cron) grooms every active wallet; a
+        // A null payload (the periodic cron) grooms every wallet; a
         // `{ "wallet_id": <uuid> }` payload (enqueued at registration) grooms only
         // that wallet so it is stocked on the next tick rather than waiting for the
         // periodic pass. A malformed payload is a hard fail, not a silent
@@ -1155,15 +1074,23 @@ where
                     "replenish pass complete"
                 );
             }),
-            ReplenishPayload::Wallet(wallet_id) => {
-                self.run_once_for(wallet_id).await.map(|outcome| {
+            ReplenishPayload::Wallet(wallet_id) => match self.run_once_for(wallet_id).await {
+                // Asked for this wallet by name, so wait for the submit to finish
+                // rather than leave it to the next periodic pass.
+                Ok(GroomOutcome::WalletBusy) => {
+                    let until = chrono::Utc::now() + BUSY_WALLET_RETRY;
+                    return crate::runtime::JobOutcome::Defer { until };
+                }
+                Ok(outcome) => {
                     tracing::info!(
                         wallet_id = %wallet_id,
                         outcome = ?outcome,
                         "targeted replenish complete"
                     );
-                })
-            }
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            },
         };
 
         match result {
@@ -1278,304 +1205,162 @@ mod tests {
         );
     }
 
-    #[test]
-    fn split_count_caps_at_the_index_ceiling() {
-        // A source large enough to fund hundreds of band-mid outputs is still
-        // capped at MAX_SPLIT_OUTPUTS so every minted output stays below the
-        // canonical index cap.
-        let config = config_with_min(1_000);
-        let huge = config.band.mid * 1_000 + 50_000_000;
-        let plan = plan_split(huge, source_ref(0xAA, 7), 0, &test_params(), &config)
-            .expect("a huge source funds a capped split");
-        assert_eq!(
-            plan.output_count, MAX_SPLIT_OUTPUTS,
-            "the split is capped at one below the index ceiling"
-        );
-        assert!(
-            plan.output_count < MAX_CANONICAL_OUTPUT_INDEX,
-            "every minted output index is below the canonical cap"
-        );
-        assert_eq!(plan.per_output_lovelace, config.band.mid);
-    }
-
-    #[test]
-    fn split_count_is_bounded_by_the_canonical_deficit() {
-        // The wallet wants 4 and has 1, so it needs 3 even though the source could
-        // fund far more.
-        let config = config_with_min(4);
-        let big = config.band.mid * 50 + 50_000_000;
-        let plan = plan_split(big, source_ref(0xBB, 0), 1, &test_params(), &config)
-            .expect("a big source funds the deficit");
-        assert_eq!(
-            plan.output_count, 3,
-            "the split mints only the canonical deficit"
-        );
-    }
-
-    #[test]
-    fn split_count_is_bounded_by_what_the_source_funds() {
-        // A source that funds only two band-mid outputs beyond the fee+change
-        // reserve mints two even though the deficit is larger.
-        let config = config_with_min(10);
-        let params = test_params();
-        let reserve = linear_fee(&params, params.max_tx_size)
-            + min_ada_for_output(&params, CHANGE_OUTPUT_SIZE_FLOOR);
-        let source = config.band.mid * 2 + reserve + 1;
-        let plan = plan_split(source, source_ref(0xCC, 0), 0, &params, &config)
-            .expect("the source funds two outputs");
-        assert_eq!(plan.output_count, 2, "the split is funded-bounded to two");
-    }
-
-    #[test]
-    fn split_is_none_when_the_source_cannot_fund_one_output() {
-        let config = config_with_min(4);
-        // A source below band-mid + reserve cannot mint even one band-mid output.
-        let too_small = config.band.mid; // no room for fee or change reserve
-        assert!(
-            plan_split(too_small, source_ref(0xDD, 0), 0, &test_params(), &config).is_none(),
-            "a source that cannot fund one band-mid output yields no plan"
-        );
-    }
-
-    #[test]
-    fn split_is_none_when_already_stocked() {
-        let config = config_with_min(4);
-        let big = config.band.mid * 50 + 50_000_000;
-        let params = test_params();
-        assert!(
-            plan_split(big, source_ref(0xEE, 0), 4, &params, &config).is_none(),
-            "a wallet at its minimum needs no split"
-        );
-        assert!(
-            plan_split(big, source_ref(0xEE, 0), 5, &params, &config).is_none(),
-            "a wallet above its minimum needs no split"
-        );
-    }
-
-    /// The split builder produces a real, signable, fee-balanced multi-output
-    /// transaction: every minted output sits below the canonical index cap, the
-    /// fee equals the linear fee over the signed size, and the value balances
-    /// (inputs == minted + change + fee). This exercises the actual Conway builder
-    /// and ed25519 signing path with a local test key.
-    #[test]
-    fn split_builder_emits_a_balanced_multi_output_tx() {
-        let config = config_with_min(4);
-        let params = test_params();
-        // A preprod enterprise address for a known key; the build only needs a
-        // network-matching bech32 address, so derive one from the test key.
-        let seed = [9u8; 32];
-        let secret = SecretKey::from(seed);
-        let vk: [u8; 32] = {
-            let pk = secret.public_key();
-            let mut out = [0u8; 32];
-            out.copy_from_slice(pk.as_ref());
-            out
-        };
-        let address = enterprise_addr_preprod(&vk);
-
-        // min_canonical_count is 4 and the wallet has 0, so the deficit is 4; the
-        // source is large enough to fund all four band-mid outputs.
-        let plan = plan_split(
-            config.band.mid * 6 + 50_000_000,
-            source_ref(0x42, 3),
-            0,
-            &params,
-            &config,
-        )
-        .expect("plan a split");
-        assert_eq!(plan.output_count, 4, "deficit-bounded to four outputs");
-
-        let built = build_split_tx(&plan, &address, vk, &params, &config).expect("build the split");
-        assert_eq!(built.minted, 4);
-
-        // The minted outputs are at indexes 0..4 by construction (all < the cap),
-        // and the unsigned tx re-decodes to the expected output count.
-        let tx = ConwayTx::decode_fragment(&built.unsigned_tx_bytes).expect("decode tx");
-        let outputs = &tx.transaction_body.outputs;
-        assert!(
-            outputs.len() >= 4,
-            "at least the four minted outputs are present"
-        );
-        assert!(
-            (outputs.len() as u32) <= MAX_CANONICAL_OUTPUT_INDEX,
-            "the change output keeps the total within the index cap"
-        );
-
-        // Sign with the test key and confirm the witnessed tx re-encodes (a real,
-        // submittable transaction).
-        let signature = secret.sign(built.tx_hash);
-        let mut sig64 = [0u8; 64];
-        sig64.copy_from_slice(<_ as AsRef<[u8]>>::as_ref(&signature));
-        let signed = witness_tx(&built.unsigned_tx_bytes, vk, &sig64);
-        assert!(
-            ConwayTx::decode_fragment(&signed).is_ok(),
-            "the signed split transaction re-decodes"
-        );
-
-        // Value conservation: the body carries exactly one input (the source) and
-        // a fee that is the exact linear fee over the signed size. The change is
-        // source - minted_total - fee by construction, so the minted-plus-change
-        // plus fee equals the source.
-        let fee = tx.transaction_body.fee;
-        let minted_total = plan.per_output_lovelace * u64::from(plan.output_count);
-        assert_eq!(
-            tx.transaction_body.inputs.len(),
-            1,
-            "the split spends exactly the single source input"
-        );
-        let signed_size = signed_size(&built.unsigned_tx_bytes, vk);
-        assert_eq!(
-            fee,
-            linear_fee(&params, signed_size),
-            "the split fee is the exact linear fee over the signed size"
-        );
-        // The change the build kept is the source minus the minted total and the
-        // fee, and it must clear the minimum-ADA floor (so it was kept, not folded)
-        // for this well-funded source.
-        let expected_change = plan.source_lovelace - minted_total - fee;
-        assert!(expected_change > 0, "a well-funded split leaves change");
-        assert_eq!(
-            outputs.len() as u32,
-            plan.output_count + 1,
-            "the minted outputs plus one change output are present"
-        );
-    }
-
-    fn observed(byte: u8, lovelace: u64, pure_ada: bool) -> ObservedUtxo {
+    fn plain(byte: u8, lovelace: u64) -> ObservedUtxo {
         ObservedUtxo {
             utxo: source_ref(byte, 0),
             lovelace,
-            pure_ada,
+            plain: true,
         }
     }
 
-    /// Candidate sources are returned largest-first, and only pure-ADA outputs above
-    /// the band are candidates: a band-sized or token-bearing output is never a split
-    /// source. The descending order is what lets the replenisher prefer the source
-    /// that funds the most outputs while still falling through to a smaller one.
-    #[test]
-    fn splittable_sources_are_ordered_largest_first_and_filtered() {
-        let config = config_with_min(4);
-        let observed = vec![
-            observed(0x01, config.band.max + 5_000_000, true), // candidate (mid)
-            observed(0x02, config.band.max + 9_000_000, true), // candidate (largest)
-            observed(0x03, config.band.mid, true),             // in-band: not a source
-            observed(0x04, config.band.max + 12_000_000, false), // token-bearing: excluded
-            observed(0x05, config.band.max + 1_000_000, true), // candidate (smallest)
-        ];
-
-        let ordered = splittable_sources_descending(&observed, &config);
-        let lovelaces: Vec<u64> = ordered.iter().map(|o| o.lovelace).collect();
-        assert_eq!(
-            lovelaces,
-            vec![
-                config.band.max + 9_000_000,
-                config.band.max + 5_000_000,
-                config.band.max + 1_000_000,
-            ],
-            "only oversized pure-ADA sources, descending; the in-band and \
-             token-bearing outputs are excluded"
-        );
+    /// What the planner sets aside for the fee and the change output.
+    fn reserve() -> u64 {
+        let params = test_params();
+        linear_fee(&params, params.max_tx_size)
+            + min_ada_for_output(&params, CHANGE_OUTPUT_SIZE_FLOOR)
     }
 
-    /// A wallet with no oversized pure-ADA output has no splittable source at all, so
-    /// the candidate set is empty and the pass returns `NoFundableSource` without
-    /// leasing anything.
-    #[test]
-    fn no_oversized_source_yields_no_candidates() {
-        let config = config_with_min(4);
-        let observed = vec![
-            observed(0x01, config.band.mid, true),              // in-band
-            observed(0x02, config.band.max, true),              // exactly at the cap, not above
-            observed(0x03, config.band.max + 9_000_000, false), // token-bearing
-        ];
-        assert!(
-            splittable_sources_descending(&observed, &config).is_empty(),
-            "no source above the band means no candidate to split"
-        );
+    /// How many outputs a plan makes of the given amounts.
+    fn planned(amounts: &[u64], have: i64, min_canonical_count: u32) -> Option<u32> {
+        let outputs = amounts.iter().map(|&lovelace| plain(1, lovelace)).collect();
+        let config = config_with_min(min_canonical_count);
+        plan_split(outputs, have, &test_params(), &config).map(|plan| plan.output_count)
     }
 
-    /// The fee fixpoint's non-converging fallback never emits an underfunded body:
-    /// the fee the body encodes is always at least the linear fee its signed size
-    /// implies. This is the invariant the `fee = max(metered, required)` fallback
-    /// guarantees, so a fee-increase oscillation across a CBOR boundary can never
-    /// settle on a body that pays less fee than its size demands. Asserted directly
-    /// over the assembled-at-max-fee shape so it does not depend on contriving a real
-    /// oscillation.
     #[test]
-    fn fee_fallback_is_never_underfunded() {
+    fn the_split_count_is_the_smallest_of_its_bounds() {
+        let mid = band().mid;
+        // Any number of outputs a huge source funds still fits below the index cap.
+        assert_eq!(planned(&[mid * 2_000], 0, 1_000), Some(MAX_SPLIT_OUTPUTS));
+        // What the wallet lacks.
+        assert_eq!(planned(&[mid * 50], 1, 4), Some(3));
+        assert_eq!(planned(&[mid * 50], 4, 4), None);
+        assert_eq!(planned(&[mid * 50], 5, 4), None);
+        // What the sources fund, together.
+        assert_eq!(planned(&[mid * 2 + reserve()], 0, 10), Some(2));
+        assert_eq!(planned(&[mid * 2 + reserve() - 1], 0, 10), Some(1));
+        assert_eq!(planned(&[mid], 0, 4), None);
+        assert_eq!(planned(&[mid, reserve()], 0, 4), Some(1));
+        assert_eq!(planned(&[], 0, 4), None);
+    }
+
+    #[test]
+    fn a_split_takes_the_largest_sources_it_needs_and_all_small_change() {
+        let config = config_with_min(4);
+        let outputs = vec![
+            plain(1, 3_900_000),
+            plain(2, 20_000_000),
+            plain(3, 100_000_000),
+            plain(4, 1_000_000),
+        ];
+        let plan = plan_split(outputs, 0, &test_params(), &config).expect("a plan");
+        let taken: Vec<u8> = plan
+            .sources
+            .iter()
+            .map(|source| source.utxo.tx_hash[0])
+            .collect();
+        assert_eq!(taken, [3, 1, 4], "the second deposit is not needed");
+    }
+
+    #[test]
+    fn a_split_spends_a_bounded_number_of_outputs() {
+        let config = config_with_min(4);
+        let outputs = (0..MAX_SPLIT_INPUTS as u32 + 50)
+            .map(|index| ObservedUtxo {
+                utxo: source_ref(7, index),
+                lovelace: 1_000_000,
+                plain: true,
+            })
+            .collect();
+        let params = test_params();
+        let plan = plan_split(outputs, 0, &params, &config).expect("a plan");
+        assert_eq!(plan.sources.len(), MAX_SPLIT_INPUTS);
+
+        let vk = test_key().1;
+        let built = build_split_tx(&plan, &enterprise_addr_preprod(&vk), vk, &params, &config)
+            .expect("build the split");
+        assert!(signed_size(&built.unsigned_tx_bytes, vk) < params.max_tx_size / 2);
+    }
+
+    /// A signing key and its verification key.
+    fn test_key() -> (SecretKey, [u8; 32]) {
+        let secret = SecretKey::from([9u8; 32]);
+        let mut vk = [0u8; 32];
+        vk.copy_from_slice(secret.public_key().as_ref());
+        (secret, vk)
+    }
+
+    /// The builder produces a signable transaction that spends every source, pays
+    /// exactly the fee its signed size implies, and loses no value.
+    #[test]
+    fn split_builder_emits_a_balanced_tx() {
         let config = config_with_min(4);
         let params = test_params();
-        let seed = [0x17u8; 32];
-        let secret = SecretKey::from(seed);
-        let vk: [u8; 32] = {
-            let pk = secret.public_key();
-            let mut out = [0u8; 32];
-            out.copy_from_slice(pk.as_ref());
-            out
-        };
-        let address = enterprise_addr_preprod(&vk);
-        let address_parsed = Address::from_bech32(&address).expect("address");
+        let (secret, vk) = test_key();
+        let sources = vec![plain(0x42, config.band.mid * 6), plain(0x43, 3_000_000)];
+        let plan = plan_split(sources, 0, &params, &config).expect("plan a split");
+        assert_eq!(plan.output_count, 4);
 
-        let plan = plan_split(
-            config.band.mid * 6 + 50_000_000,
-            source_ref(0x42, 3),
-            0,
-            &params,
-            &config,
-        )
-        .expect("plan a split");
-        let minted_total = plan.per_output_lovelace * u64::from(plan.output_count);
+        let built = build_split_tx(&plan, &enterprise_addr_preprod(&vk), vk, &params, &config)
+            .expect("build the split");
 
-        // Reproduce the fallback's settle step: meter a low fee, then re-assemble at
-        // the larger of that fee and the size-implied fee. The emitted body's encoded
-        // fee must be >= the linear fee its signed size implies (never underfunded),
-        // even when the starting fee was deliberately too low.
-        let low_fee = linear_fee(&params, 0);
-        let metered = assemble_split_at_fee(
-            &address_parsed,
-            &plan,
-            &params,
-            &config,
-            minted_total,
-            low_fee,
-        )
-        .expect("assemble at low fee");
-        let metered_size = signed_size(&metered, vk);
-        let required = linear_fee(&params, metered_size);
-        let settled_fee = low_fee.max(required);
-        let body = assemble_split_at_fee(
-            &address_parsed,
-            &plan,
-            &params,
-            &config,
-            minted_total,
-            settled_fee,
-        )
-        .expect("assemble at settled fee");
-
-        let tx = ConwayTx::decode_fragment(&body).expect("decode body");
-        let encoded_fee = tx.transaction_body.fee;
-        let size_implied = linear_fee(&params, signed_size(&body, vk));
-        assert!(
-            encoded_fee >= size_implied,
-            "the fallback body pays at least the fee its size implies: \
-             encoded {encoded_fee} >= size-implied {size_implied}"
-        );
-
-        // The whole builder also upholds the invariant on its returned body, whether
-        // it converged or fell through, and the recorded fee matches the encoded one.
-        let built = build_split_tx(&plan, &address, vk, &params, &config).expect("build");
-        let built_tx = ConwayTx::decode_fragment(&built.unsigned_tx_bytes).expect("decode built");
-        assert!(
-            built_tx.transaction_body.fee
-                >= linear_fee(&params, signed_size(&built.unsigned_tx_bytes, vk)),
-            "build_split_tx never returns an underfunded body"
-        );
+        let signature = secret.sign(built.tx_hash);
+        let mut sig64 = [0u8; 64];
+        sig64.copy_from_slice(signature.as_ref());
+        let signed = witness_tx(&built.unsigned_tx_bytes, vk, &sig64);
+        let tx = ConwayTx::decode_fragment(&signed).expect("the signed split decodes");
+        assert_eq!(tx.transaction_body.inputs.len(), 2);
+        assert_eq!(tx.transaction_body.fee, built.fee);
+        assert_eq!(built.fee, linear_fee(&params, signed.len() as u64));
+        let values: Vec<u64> = tx
+            .transaction_body
+            .outputs
+            .iter()
+            .map(output_lovelace)
+            .collect();
+        let minted = [config.band.mid; 4];
+        assert_eq!(values[..4], minted, "the minted outputs come first");
+        assert_eq!(values.len(), 5, "and one change output after them");
+        let journalled: Vec<u64> = built.outputs().iter().map(|o| o.lovelace).collect();
+        assert_eq!(journalled, values, "the journal names every output");
         assert_eq!(
-            built.fee, built_tx.transaction_body.fee,
-            "the recorded fee matches the encoded body fee"
+            values.iter().sum::<u64>() + built.fee,
+            plan.source_lovelace()
         );
+    }
+
+    fn output_lovelace(output: &pallas_primitives::conway::TransactionOutput) -> u64 {
+        use pallas_primitives::conway::{TransactionOutput, Value};
+        let value = match output {
+            TransactionOutput::PostAlonzo(output) => &output.value,
+            TransactionOutput::Legacy(_) => panic!("a split makes no legacy output"),
+        };
+        match value {
+            Value::Coin(lovelace) | Value::Multiasset(lovelace, _) => *lovelace,
+        }
+    }
+
+    /// Whatever the remainder comes to, and however wide it is in CBOR, the fee covers the
+    /// signed size and the body balances.
+    #[test]
+    fn a_split_is_never_underfunded() {
+        let config = config_with_min(4);
+        let params = test_params();
+        let (_, vk) = test_key();
+        let address = enterprise_addr_preprod(&vk);
+        let least = config.band.mid * 4 + reserve();
+        let widest_u32 = config.band.mid * 4 + u64::from(u32::MAX) + 170_000;
+        for from in [least, widest_u32] {
+            for source in (from..from + 20_000).step_by(97) {
+                let plan = plan_split(vec![plain(0x42, source)], 0, &params, &config)
+                    .expect("plan a split");
+                let built = build_split_tx(&plan, &address, vk, &params, &config).expect("build");
+                let size = signed_size(&built.unsigned_tx_bytes, vk);
+                assert!(built.fee >= linear_fee(&params, size), "source of {source}");
+                let paid: u64 = built.output_lovelace.iter().sum();
+                assert_eq!(paid + built.fee, source);
+            }
+        }
     }
 
     /// Derive a preprod enterprise bech32 address from a verification key for the

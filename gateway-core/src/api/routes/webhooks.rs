@@ -19,6 +19,7 @@
 //! after its row commits; there is no cutoff value to read or freeze, so the route
 //! never touches the outbox.
 
+use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -30,13 +31,11 @@ use crate::api::middleware::scope;
 use crate::api::problem::Problem;
 use crate::api::routes::guard;
 use crate::api::state::{AppState, WebhookState};
-use crate::api::wire::is_wire_event_name;
+use crate::api::webhook_wire::{self, CreateBody, PatchBody};
+use crate::page::Page;
 use crate::webhook::registration::{
-    self, CreatedEndpoint, DeliveryView, EndpointChange, EndpointPatch, EndpointScope,
-    EndpointStatus, EndpointView, NewEndpoint, RedriveOutcome, RotatedSecret,
+    self, DeliveryState, EndpointChange, EndpointScope, RedriveOutcome,
 };
-
-use cardanowall::verifier::fetch::{assert_webhook_url_safe, WebhookUrlUnsafeError};
 
 /// Resolve the webhook seam or return the feature-unavailable problem.
 ///
@@ -92,38 +91,32 @@ pub async fn create(
         }
     };
 
-    let enabled_events = match validate_events(&parsed.enabled_events, &base, trace) {
-        Ok(v) => v,
-        Err(resp) => return finish(resp, &decision),
-    };
-
-    // Validate the target URL through the SDK's SSRF guard (HTTPS-only by default,
-    // resolve A+AAAA, reject any blocked range). DNS resolution is blocking, so it
-    // runs on a blocking task.
-    if let Err(resp) = validate_url(&parsed.url, webhook, &base, trace).await {
-        return finish(resp, &decision);
-    }
-
-    let input = NewEndpoint {
-        scope: EndpointScope::Account(viewer.account_id),
-        url: parsed.url,
-        enabled_events,
-        label: parsed.label,
+    let scope = EndpointScope::Account(viewer.account_id);
+    let input = match parsed.validate(scope, webhook).await {
+        Ok(input) => input,
+        Err(problem) => return finish(problem.into_response_with(&base, trace), &decision),
     };
 
     let created =
         match registration::create_endpoint(&state.pool, webhook.secret_wrap(), &input).await {
-            Ok(c) => c,
-            Err(_) => {
+            Ok(Some(created)) => created,
+            Ok(None) => {
+                return finish(
+                    webhook_wire::too_many().into_response_with(&base, trace),
+                    &decision,
+                )
+            }
+            Err(e) => {
                 return finish(
                     Problem::of("service-unavailable", "could not register the subscription")
+                        .caused_by(&e)
                         .into_response_with(&base, trace),
                     &decision,
                 )
             }
         };
 
-    let body = create_response_body(&created);
+    let body = webhook_wire::created_json(&created);
     let response = (
         StatusCode::CREATED,
         [(header::CONTENT_TYPE, "application/json")],
@@ -155,16 +148,17 @@ pub async fn list(State(state): State<AppState>, headers: HeaderMap) -> Response
             .await
         {
             Ok(v) => v,
-            Err(_) => {
+            Err(e) => {
                 return finish(
                     Problem::of("service-unavailable", "could not list subscriptions")
+                        .caused_by(&e)
                         .into_response_with(&base, trace),
                     &decision,
                 )
             }
         };
 
-    let items: Vec<Value> = views.iter().map(view_to_json).collect();
+    let items: Vec<Value> = views.iter().map(webhook_wire::view_json).collect();
     let body = json!({ "items": items });
     let response = (
         StatusCode::OK,
@@ -205,7 +199,7 @@ pub async fn get_one(
         .await
     {
         Ok(Some(view)) => {
-            let body = view_to_json(&view);
+            let body = webhook_wire::view_json(&view);
             let response = (
                 StatusCode::OK,
                 [(header::CONTENT_TYPE, "application/json")],
@@ -215,8 +209,9 @@ pub async fn get_one(
             finish(response, &decision)
         }
         Ok(None) => finish(not_found(&base, trace), &decision),
-        Err(_) => finish(
+        Err(e) => finish(
             Problem::of("service-unavailable", "could not read the subscription")
+                .caused_by(&e)
                 .into_response_with(&base, trace),
             &decision,
         ),
@@ -266,9 +261,9 @@ pub async fn patch(
         }
     };
 
-    let patch = match build_patch(parsed, webhook, &base, trace).await {
-        Ok(p) => p,
-        Err(resp) => return finish(resp, &decision),
+    let patch = match parsed.validate(webhook).await {
+        Ok(patch) => patch,
+        Err(problem) => return finish(problem.into_response_with(&base, trace), &decision),
     };
 
     match registration::patch_endpoint(
@@ -290,7 +285,7 @@ pub async fn patch(
             .await
             {
                 Ok(Some(view)) => {
-                    let body = view_to_json(&view);
+                    let body = webhook_wire::view_json(&view);
                     let response = (
                         StatusCode::OK,
                         [(header::CONTENT_TYPE, "application/json")],
@@ -303,8 +298,9 @@ pub async fn patch(
             }
         }
         Ok(EndpointChange::NotFound) => finish(not_found(&base, trace), &decision),
-        Err(_) => finish(
+        Err(e) => finish(
             Problem::of("service-unavailable", "could not update the subscription")
+                .caused_by(&e)
                 .into_response_with(&base, trace),
             &decision,
         ),
@@ -349,8 +345,9 @@ pub async fn delete(
             finish(response, &decision)
         }
         Ok(EndpointChange::NotFound) => finish(not_found(&base, trace), &decision),
-        Err(_) => finish(
+        Err(e) => finish(
             Problem::of("service-unavailable", "could not delete the subscription")
+                .caused_by(&e)
                 .into_response_with(&base, trace),
             &decision,
         ),
@@ -359,17 +356,16 @@ pub async fn delete(
 
 /// `GET /api/v1/webhooks/{id}/deliveries` — list a subscription's deliveries.
 ///
-/// Requires `webhooks:read`. This is the dead-letter view: every delivery state
-/// (`pending`, `delivered`, `failed`) is returned, newest first, so a subscriber
-/// sees both what is in flight and what was dropped after exhausting attempts. The
-/// endpoint is the single ownership gate — a foreign, soft-deleted, or absent
+/// Requires `webhooks:read`. This is the dead-letter view: newest first, in every state
+/// (`pending`, `delivered`, `failed`) or the one that `state` names, so a subscriber sees
+/// both what is in flight and what was dropped after exhausting attempts. The endpoint is the single ownership gate — a foreign, soft-deleted, or absent
 /// endpoint reports 404 identically, so a caller cannot reach another tenant's
 /// deliveries.
 pub async fn deliveries(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Query(query): Query<ListQuery>,
+    query: std::result::Result<Query<ListQuery>, QueryRejection>,
 ) -> Response {
     let trace = guard::new_trace_id();
     let base = state.config.problem_type_base.clone();
@@ -386,24 +382,45 @@ pub async fn deliveries(
         Ok(id) => id,
         Err(resp) => return finish(resp, &decision),
     };
-    let limit = i64::from(
-        query
-            .limit
-            .unwrap_or(DEFAULT_DELIVERY_LIMIT)
-            .clamp(1, MAX_DELIVERY_LIMIT),
-    );
+    let query = match guard::valid_query(query) {
+        Ok(query) => query,
+        Err(problem) => return finish(problem.into_response_with(&base, trace), &decision),
+    };
+    let limit = query.limit.unwrap_or(DEFAULT_DELIVERY_LIMIT);
+    let page = match query.cursor.as_deref().map(Uuid::parse_str).transpose() {
+        Ok(after) => Page {
+            limit: i64::from(limit.clamp(1, MAX_DELIVERY_LIMIT)),
+            after,
+        },
+        Err(_) => {
+            let problem = Problem::of(
+                "invalid-cursor",
+                "the pagination cursor could not be decoded",
+            );
+            return finish(problem.into_response_with(&base, trace), &decision);
+        }
+    };
 
     match registration::list_deliveries(
         &state.pool,
         EndpointScope::Account(viewer.account_id),
         id,
-        limit,
+        query.state,
+        page,
     )
     .await
     {
-        Ok(Some(views)) => {
-            let items: Vec<Value> = views.iter().map(delivery_to_json).collect();
-            let body = json!({ "items": items });
+        Ok(Some(deliveries)) => {
+            let items: Vec<Value> = deliveries
+                .rows
+                .iter()
+                .map(webhook_wire::delivery_json)
+                .collect();
+            let body = json!({
+                "items": items,
+                "has_more": deliveries.next.is_some(),
+                "next_cursor": deliveries.next,
+            });
             let response = (
                 StatusCode::OK,
                 [(header::CONTENT_TYPE, "application/json")],
@@ -413,8 +430,9 @@ pub async fn deliveries(
             finish(response, &decision)
         }
         Ok(None) => finish(not_found(&base, trace), &decision),
-        Err(_) => finish(
+        Err(e) => finish(
             Problem::of("service-unavailable", "could not list deliveries")
+                .caused_by(&e)
                 .into_response_with(&base, trace),
             &decision,
         ),
@@ -481,8 +499,9 @@ pub async fn retry_delivery(
             .into_response_with(&base, trace),
             &decision,
         ),
-        Err(_) => finish(
+        Err(e) => finish(
             Problem::of("service-unavailable", "could not redrive the delivery")
+                .caused_by(&e)
                 .into_response_with(&base, trace),
             &decision,
         ),
@@ -530,7 +549,7 @@ pub async fn rotate_secret(
     .await
     {
         Ok(Some(rotated)) => {
-            let body = rotate_response_body(&rotated);
+            let body = webhook_wire::rotated_json(&rotated);
             let response = (
                 StatusCode::OK,
                 [(header::CONTENT_TYPE, "application/json")],
@@ -540,8 +559,9 @@ pub async fn rotate_secret(
             finish(response, &decision)
         }
         Ok(None) => finish(not_found(&base, trace), &decision),
-        Err(_) => finish(
+        Err(e) => finish(
             Problem::of("service-unavailable", "could not rotate the secret")
+                .caused_by(&e)
                 .into_response_with(&base, trace),
             &decision,
         ),
@@ -589,7 +609,7 @@ pub async fn commit_rotation(
             .await
             {
                 Ok(Some(view)) => {
-                    let body = view_to_json(&view);
+                    let body = webhook_wire::view_json(&view);
                     let response = (
                         StatusCode::OK,
                         [(header::CONTENT_TYPE, "application/json")],
@@ -602,8 +622,9 @@ pub async fn commit_rotation(
             }
         }
         Ok(EndpointChange::NotFound) => finish(not_found(&base, trace), &decision),
-        Err(_) => finish(
+        Err(e) => finish(
             Problem::of("service-unavailable", "could not commit the rotation")
+                .caused_by(&e)
                 .into_response_with(&base, trace),
             &decision,
         ),
@@ -611,39 +632,8 @@ pub async fn commit_rotation(
 }
 
 // ---------------------------------------------------------------------------
-// Request bodies.
+// Query parameters.
 // ---------------------------------------------------------------------------
-
-/// The `POST /api/v1/webhooks` request body.
-#[derive(Debug, Deserialize)]
-struct CreateBody {
-    /// The HTTPS delivery target.
-    url: String,
-    /// The wire event names to deliver; omitted/empty = all.
-    #[serde(default)]
-    enabled_events: Vec<String>,
-    /// An optional human label.
-    #[serde(default)]
-    label: Option<String>,
-}
-
-/// The `PATCH /api/v1/webhooks/{id}` request body. Every field is optional; an
-/// absent field is left untouched.
-#[derive(Debug, Deserialize)]
-struct PatchBody {
-    /// New lifecycle status (`active` or `paused` only).
-    #[serde(default)]
-    status: Option<String>,
-    /// Replace the event filter.
-    #[serde(default)]
-    enabled_events: Option<Vec<String>>,
-    /// Replace the delivery URL.
-    #[serde(default)]
-    url: Option<String>,
-    /// Set or clear the label. A JSON `null` clears it; an absent field leaves it.
-    #[serde(default, deserialize_with = "deserialize_optional_field")]
-    label: OptionalField<String>,
-}
 
 /// The default page size for the deliveries list.
 const DEFAULT_DELIVERY_LIMIT: u32 = 50;
@@ -651,248 +641,20 @@ const DEFAULT_DELIVERY_LIMIT: u32 = 50;
 /// The maximum page size a caller may request for the deliveries list.
 const MAX_DELIVERY_LIMIT: u32 = 200;
 
-/// The query parameters of the deliveries list (page size only; the list is
-/// newest-first).
+/// The query parameters of the deliveries list.
 #[derive(Debug, Default, Deserialize)]
 pub struct ListQuery {
     /// The page size, clamped to `[1, MAX_DELIVERY_LIMIT]`.
-    #[serde(default)]
     limit: Option<u32>,
-}
-
-/// A tri-state field for a PATCH: absent (leave untouched), present-null (clear),
-/// or present-value (set).
-#[derive(Debug, Default)]
-enum OptionalField<T> {
-    /// The field was absent from the body.
-    #[default]
-    Absent,
-    /// The field was present and null (clear it).
-    Null,
-    /// The field was present with a value (set it).
-    Value(T),
-}
-
-/// Deserialize a present field as `Null` or `Value`; a missing field stays
-/// `Absent` via `#[serde(default)]` on the struct field, so this is only invoked
-/// when the key is present.
-fn deserialize_optional_field<'de, D, T>(
-    deserializer: D,
-) -> std::result::Result<OptionalField<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    let opt = Option::<T>::deserialize(deserializer)?;
-    Ok(match opt {
-        Some(v) => OptionalField::Value(v),
-        None => OptionalField::Null,
-    })
+    /// The `next_cursor` of the page before.
+    cursor: Option<String>,
+    /// Constrain to the deliveries in one state.
+    state: Option<DeliveryState>,
 }
 
 // ---------------------------------------------------------------------------
-// Validation + projection helpers.
+// Shared outcomes.
 // ---------------------------------------------------------------------------
-
-/// Validate every requested event name against the published wire vocabulary,
-/// returning the (possibly empty) filter on success.
-#[allow(clippy::result_large_err)]
-fn validate_events(
-    requested: &[String],
-    base: &str,
-    trace: Uuid,
-) -> std::result::Result<Vec<String>, Response> {
-    for name in requested {
-        if !is_wire_event_name(name) {
-            return Err(Problem::of(
-                "invalid-event-filter",
-                format!("{name:?} is not a published wire event type"),
-            )
-            .into_response_with(base, trace));
-        }
-    }
-    Ok(requested.to_vec())
-}
-
-/// Validate a delivery URL through the SDK's SSRF guard.
-///
-/// Runs the (blocking) DNS resolution on a blocking task. Maps every unsafe reason
-/// onto the single `invalid-webhook-url` problem so a caller cannot use the
-/// distinct reasons as a network-probe oracle.
-///
-/// The deployment's two knobs reach the guard through the single mapping in
-/// `EgressConfig::assert_options`, shared with the delivery worker, and stay
-/// independent axes there: `allow_insecure_http` permits `http://` targets only
-/// (the loopback/private range-block stays enforced) and `egress_allow_loopback`
-/// opens the range-block only (for a loopback test receiver). Both default off,
-/// so a production registration is HTTPS-only and range-blocked.
-#[allow(clippy::result_large_err)]
-async fn validate_url(
-    url: &str,
-    webhook: &WebhookState,
-    base: &str,
-    trace: Uuid,
-) -> std::result::Result<(), Response> {
-    let url = url.to_string();
-    let egress = webhook.egress_config();
-    let result = tokio::task::spawn_blocking(move || {
-        assert_webhook_url_safe(&url, &egress.assert_options()).map(|_| ())
-    })
-    .await;
-
-    match result {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(unsafe_url)) => Err(url_problem(&unsafe_url, base, trace)),
-        Err(_) => Err(Problem::of("service-unavailable", "URL validation failed")
-            .into_response_with(base, trace)),
-    }
-}
-
-/// Map an SSRF-guard rejection onto the `invalid-webhook-url` problem. The
-/// human detail names the reason; the machine code stays one value so the distinct
-/// reasons are not a probe oracle.
-fn url_problem(err: &WebhookUrlUnsafeError, base: &str, trace: Uuid) -> Response {
-    Problem::of(
-        "invalid-webhook-url",
-        format!("delivery URL rejected: {}", err.reason.as_str()),
-    )
-    .into_response_with(base, trace)
-}
-
-/// Build the registration patch from the request body, validating the status,
-/// event filter, and URL.
-#[allow(clippy::result_large_err)]
-async fn build_patch(
-    parsed: PatchBody,
-    webhook: &WebhookState,
-    base: &str,
-    trace: Uuid,
-) -> std::result::Result<EndpointPatch, Response> {
-    let status = match parsed.status.as_deref() {
-        None => None,
-        Some("active") => Some(EndpointStatus::Active),
-        Some("paused") => Some(EndpointStatus::Paused),
-        // `disabled` is a server-only transition; a subscriber re-enables, it does
-        // not self-disable through this route.
-        Some(other) => {
-            return Err(Problem::of(
-                "validation-failed",
-                format!("status must be \"active\" or \"paused\", got {other:?}"),
-            )
-            .into_response_with(base, trace))
-        }
-    };
-
-    let enabled_events = match parsed.enabled_events {
-        None => None,
-        Some(list) => Some(validate_events(&list, base, trace)?),
-    };
-
-    if let Some(url) = &parsed.url {
-        validate_url(url, webhook, base, trace).await?;
-    }
-
-    let label = match parsed.label {
-        OptionalField::Absent => None,
-        OptionalField::Null => Some(None),
-        OptionalField::Value(v) => Some(Some(v)),
-    };
-
-    Ok(EndpointPatch {
-        status,
-        enabled_events,
-        url: parsed.url,
-        label,
-    })
-}
-
-/// The metadata projection of a subscription a list/read/patch returns. Carries
-/// the secret *fingerprint* (hex), never the secret.
-fn view_to_json(view: &EndpointView) -> Value {
-    let mut obj = serde_json::Map::new();
-    obj.insert("id".into(), json!(view.id.to_string()));
-    obj.insert("url".into(), json!(view.url));
-    obj.insert("enabled_events".into(), json!(view.enabled_events));
-    obj.insert("status".into(), json!(view.status.as_str()));
-    if let Some(reason) = &view.disabled_reason {
-        obj.insert("disabled_reason".into(), json!(reason));
-    }
-    obj.insert("secret_fp".into(), json!(hex::encode(&view.secret_fp)));
-    if let Some(next_fp) = &view.secret_next_fp {
-        obj.insert("secret_next_fp".into(), json!(hex::encode(next_fp)));
-    }
-    obj.insert(
-        "consecutive_failures".into(),
-        json!(view.consecutive_failures),
-    );
-    // The dead-letter population surfaced inline so a subscriber sees a growing
-    // failure count without a separate deliveries-list call.
-    obj.insert("dead_deliveries".into(), json!(view.dead_deliveries));
-    obj.insert(
-        "last_success_at".into(),
-        view.last_success_at
-            .map(|t| json!(t.to_rfc3339()))
-            .unwrap_or(Value::Null),
-    );
-    obj.insert(
-        "label".into(),
-        view.label.clone().map(Value::String).unwrap_or(Value::Null),
-    );
-    obj.insert("created_at".into(), json!(view.created_at.to_rfc3339()));
-    obj.insert("updated_at".into(), json!(view.updated_at.to_rfc3339()));
-    Value::Object(obj)
-}
-
-/// The projection of one delivery row the deliveries list returns. The frozen body
-/// is deliberately omitted (large, and it is what the receiver already received).
-fn delivery_to_json(view: &DeliveryView) -> Value {
-    json!({
-        "id": view.id.to_string(),
-        // The Webhook-Id the receiver dedupes on; the subscriber correlates a
-        // dead-letter back to a logged delivery by it.
-        "webhook_id": view.dedupe_key,
-        "subject_kind": view.subject_kind,
-        "subject_id": view.subject_id,
-        "subject_seq": view.subject_seq,
-        "event_type": view.event_type,
-        "state": view.state,
-        "attempts": view.attempts,
-        "max_attempts": view.max_attempts,
-        "next_attempt_at": view.next_attempt_at.to_rfc3339(),
-        "delivered_at": view.delivered_at.map(|t| t.to_rfc3339()),
-        "last_status": view.last_status,
-        "last_error": view.last_error,
-        "created_at": view.created_at.to_rfc3339(),
-    })
-}
-
-/// The rotate-secret response: the successor secret shown exactly once plus both
-/// active fingerprints (the window is now open).
-fn rotate_response_body(rotated: &RotatedSecret) -> Value {
-    json!({
-        "id": rotated.id.to_string(),
-        "secret_fp": hex::encode(&rotated.secret_fp),
-        "secret_next_fp": hex::encode(&rotated.secret_next_fp),
-        // The successor signing secret, returned exactly once. It is never
-        // retrievable again; only its fingerprint appears in later reads.
-        "secret_next": rotated.secret_next,
-    })
-}
-
-/// The create response body: the row metadata plus the one-time plaintext secret.
-fn create_response_body(created: &CreatedEndpoint) -> Value {
-    json!({
-        "id": created.id.to_string(),
-        "url": created.url,
-        "enabled_events": created.enabled_events,
-        "status": created.status.as_str(),
-        "label": created.label,
-        "created_at": created.created_at.to_rfc3339(),
-        // The signing secret, returned exactly once. It is never retrievable
-        // again; only its fingerprint appears in later reads.
-        "secret": created.secret,
-    })
-}
 
 /// Parse a `{id}` path segment to a UUID, mapping a malformed value to a 404 (the
 /// same outcome as an unknown id, so a malformed probe is indistinguishable from a

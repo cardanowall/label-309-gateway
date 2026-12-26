@@ -11,8 +11,9 @@ use rust_decimal::Decimal;
 use std::sync::Arc;
 
 use crate::api::control::credential::{DEFAULT_ACCOUNT_TOKEN_TTL, DEFAULT_OPERATOR_TOKEN_TTL};
-use crate::api::state::WebhookState;
+use crate::api::state::{WebhookState, DEFAULT_REQUEST_TIMEOUT_SECS};
 use crate::chain::params::KoiosConfig;
+use crate::ledger::quote::FxSnapshot;
 
 /// Operator-configured knobs the control plane needs.
 ///
@@ -26,6 +27,8 @@ pub struct ControlConfig {
     /// The base URL the RFC 7807 `type` member is built from (`<base>#<code>`).
     /// Operator-configured; no vendor default.
     pub problem_type_base: String,
+    /// How long a request may take. A slower one is answered with a 408.
+    pub request_timeout: std::time::Duration,
     /// The human-readable prefix minted secrets carry (a deployment's chosen
     /// label, e.g. an operator-token or api-key prefix). The engine ships no
     /// default brand string, so the operator supplies it.
@@ -63,6 +66,9 @@ pub struct ControlConfig {
     /// so the FX-snapshot console can flag a snapshot as stale on the same threshold
     /// the quote path enforces.
     pub fx_freshness_ceiling_seconds: i64,
+    /// The rates quotes are priced at when the configuration fixes them, off mainnet. The
+    /// console then shows these: the cached oracle snapshot, if there is one, prices nothing.
+    pub fixed_rates: Option<FxSnapshot>,
 }
 
 /// The default spend scope a register call confers on a new wallet.
@@ -142,6 +148,7 @@ impl Default for ControlConfig {
     fn default() -> Self {
         Self {
             problem_type_base: String::new(),
+            request_timeout: std::time::Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS),
             secret_prefix: String::new(),
             operator_token_ttl: DEFAULT_OPERATOR_TOKEN_TTL,
             account_token_ttl: DEFAULT_ACCOUNT_TOKEN_TTL,
@@ -157,6 +164,7 @@ impl Default for ControlConfig {
             operator_default_margin_pct: Decimal::ZERO,
             // One hour, matching the live pricing seam's default freshness ceiling.
             fx_freshness_ceiling_seconds: 3_600,
+            fixed_rates: None,
         }
     }
 }
@@ -175,6 +183,9 @@ impl Default for ControlConfig {
 pub struct ControlWalletKey {
     /// The verified Cardano payment address the keyring holds a signer for.
     pub address: String,
+    /// The network this deployment publishes on. The address alone does not tell the two
+    /// test networks apart.
+    pub network: crate::wallet::config::Network,
     /// The operator-facing label of the keyring entry.
     pub label: String,
 }
@@ -234,11 +245,16 @@ pub struct ControlStorage {
 /// self-hosted instance or a paid key when the operator configures one. The
 /// route picks the per-network base URL from each wallet's own network, so a
 /// single seam serves every wallet the operator holds.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ControlChain {
     /// How the balance route addresses Koios (base-URL override + optional API
     /// key), shared with every other Koios client the engine builds.
     pub koios: KoiosConfig,
+    /// The Koios request budget, shared with them too.
+    pub egress: Arc<crate::chain::egress::ProviderEgress>,
+    /// How long the balances may take to read. What has been read by then is answered, so it
+    /// must be shorter than the time a request may take.
+    pub balance_read_budget: std::time::Duration,
 }
 
 /// The shared state every control-plane handler is given.

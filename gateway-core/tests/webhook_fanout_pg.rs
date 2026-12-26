@@ -283,6 +283,52 @@ async fn claim_then_stamp_marks_each_row_exactly_once() {
     assert_eq!(unfanned, 0, "no un-fanned rows remain after the drain");
 }
 
+/// The events of a subject are claimed in their order, whichever transaction began first, and
+/// a claim waits for the one before it instead of running ahead: a delivery waits only for
+/// the earlier ones that it can see.
+#[tokio::test]
+async fn a_claim_does_not_run_ahead_of_an_earlier_event() {
+    let db = TestDb::fresh().await.expect("test database");
+    let pool = db.pool.clone();
+    let touched = json!({});
+    let seqs = |batch: Vec<ClaimedOutboxRow>| -> Vec<i64> {
+        batch.iter().map(|row| row.subject_seq).collect()
+    };
+
+    // The transaction of the second event is the older one.
+    let mut older = pool.begin().await.expect("begin");
+    sqlx::query("SELECT now()")
+        .execute(&mut *older)
+        .await
+        .expect("start the transaction clock");
+    append_subject_event(&pool, "order", "alpha", "touched", &touched)
+        .await
+        .expect("append the first event");
+    append_subject_event(&mut *older, "order", "alpha", "touched", &touched)
+        .await
+        .expect("append the second event");
+    older.commit().await.expect("commit");
+
+    let mut first = pool.begin().await.expect("begin");
+    let batch = claim_unfanned(&mut first, 1).await.expect("claim");
+    let claimed = batch[0].id;
+    assert_eq!(seqs(batch), [1]);
+
+    let behind = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            let mut tx = pool.begin().await.expect("begin");
+            claim_unfanned(&mut tx, 1).await.expect("claim")
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!behind.is_finished(), "the second event went first");
+
+    stamp_fanned_out(&mut first, claimed).await.expect("stamp");
+    first.commit().await.expect("commit");
+    assert_eq!(seqs(behind.await.expect("the claim behind")), [2]);
+}
+
 /// A crash between claim and commit leaves the row un-fanned and re-claimable: a
 /// claiming transaction that rolls back without stamping does not consume the row,
 /// and a later pass picks it up and stamps it exactly once. This is the no-wedge,
@@ -1101,11 +1147,9 @@ async fn a_fanout_pass_wakes_the_delivery_worker_without_the_cron() {
     assert!(delivery_rows >= 1, "the pass materialised a delivery row");
 
     let wake: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
-        "SELECT run_at FROM cw_core.job \
-         WHERE queue = $1 AND singleton_key = $2 AND state = 'available'",
+        "SELECT run_at FROM cw_core.job WHERE queue = $1 AND state = 'available'",
     )
     .bind(gateway_core::webhook::DELIVERY_QUEUE)
-    .bind(gateway_core::runtime::enqueue::WAKE_SINGLETON_KEY)
     .fetch_optional(&pool)
     .await
     .expect("read the delivery wake job");

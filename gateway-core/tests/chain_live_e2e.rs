@@ -30,8 +30,8 @@
 //!    threshold, refreshing the materialised tip from live Koios.
 //!
 //! It then asserts the determinism contract: the quoted canonical fee equals the
-//! built fee equals the on-chain fee EXACTLY; the index job created exactly one
-//! `chain_records` row with the right columns; and the subject-event stream shows
+//! built fee equals the on-chain fee EXACTLY; the scan read it into
+//! `chain_records` with the right columns; and the subject-event stream shows
 //! `submitted` then `confirmed` in order. Key material is never printed.
 
 #![cfg(feature = "pg-tests")]
@@ -39,13 +39,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use cardanowall::poe_standard::{encode_poe_record, ItemEntry, PoeRecord};
+use cardanowall::poe_standard::{encode_poe_record, EncodeRecordOptions, ItemEntry, PoeRecord};
 use gateway_core::chain::confirm::{upsert_tip, ConfirmConfig, ConfirmHandler};
-use gateway_core::chain::gateway::{ChainGateway, KoiosGateway};
+use gateway_core::chain::egress::ChainEgress;
+use gateway_core::chain::gateway::{ChainGateway, KoiosGateway, ProviderKind};
 use gateway_core::chain::params::{
     KoiosParamsSource, Network as ParamsNetwork, ParamsPopulateHandler,
 };
-use gateway_core::chain::records::{IndexTxHandler, IndexTxJob, MetadataSource, INDEX_TX_QUEUE};
+use gateway_core::chain::scan::{ScanConfig, ScanHandler};
 use gateway_core::chain::submit::{submit_policy, SubmitHandler, SubmitJob, SubmitOutcome};
 use gateway_core::runtime::policy::reconcile;
 use gateway_core::testsupport::TestDb;
@@ -123,7 +124,7 @@ fn minimal_record_bytes(nonce: [u8; 32]) -> Vec<u8> {
         }]),
         ..PoeRecord::default()
     };
-    encode_poe_record(&record).expect("encode minimal record")
+    encode_poe_record(&record, &EncodeRecordOptions::default()).expect("encode minimal record")
 }
 
 /// Seed the operator and the keyring's preprod wallet (its real address) so the
@@ -191,7 +192,6 @@ async fn live_preprod_publish_round_trip() {
     for policy in [
         submit_policy(),
         gateway_core::chain::confirm::confirm_policy(),
-        gateway_core::chain::records::index_tx_policy(),
     ] {
         reconcile(&db.pool, &policy)
             .await
@@ -200,9 +200,10 @@ async fn live_preprod_publish_round_trip() {
     let (operator_id, wallet_id) = seed_operator_and_keyring_wallet(&db.pool, &address).await;
 
     // --- Populate the LIVE protocol parameters from preprod Koios. ---
+    let egress = ChainEgress::unlimited(ParamsNetwork::Preprod).provider(ProviderKind::Koios);
     let params_handler = ParamsPopulateHandler::new(
         db.pool.clone(),
-        KoiosParamsSource::new(Default::default()).expect("build params source"),
+        KoiosParamsSource::new(Default::default(), egress.clone()).expect("build params source"),
         vec![ParamsNetwork::Preprod],
     );
     let outcomes = params_handler.run_once().await;
@@ -213,7 +214,7 @@ async fn live_preprod_publish_round_trip() {
     }
 
     // --- Ingest the wallet's LIVE UTxOs into the durable wallet state. ---
-    let utxo_source = KoiosUtxoSource::new(ParamsNetwork::Preprod.koios_base_url(), None)
+    let utxo_source = KoiosUtxoSource::new(ParamsNetwork::Preprod.koios_base_url(), None, egress)
         .expect("build utxo source");
     let observed = utxo_source
         .address_utxos(&address)
@@ -411,34 +412,17 @@ async fn live_preprod_publish_round_trip() {
         hex::encode(tx_hash)
     );
 
-    // --- The index job: run the single chain_records writer it enqueued. ---
-    let index_payload: serde_json::Value =
-        sqlx::query_scalar("SELECT payload FROM cw_core.job WHERE queue = $1")
-            .bind(INDEX_TX_QUEUE)
-            .fetch_one(&db.pool)
-            .await
-            .expect("the confirm flip enqueued exactly one index job");
-    let index_job: IndexTxJob =
-        serde_json::from_value(index_payload).expect("decode index job payload");
-    assert_eq!(index_job.tx_hash, hex::encode(tx_hash));
-    assert!(
-        matches!(index_job.metadata, MetadataSource::Inline { .. }),
-        "the own-submission index job carries the metadata inline"
-    );
-
-    let index_handler = IndexTxHandler::new(
+    // --- The index: the scan reads the record out of its block. ---
+    let scan = ScanHandler::new(
         db.pool.clone(),
         KoiosGateway::new(ParamsNetwork::Preprod, Default::default()).unwrap(),
         ParamsNetwork::Preprod,
+        ScanConfig {
+            confirmation_threshold: LIVE_CONFIRMATION_THRESHOLD,
+            ..ScanConfig::default()
+        },
     );
-    let inserted = index_handler
-        .index_once(&index_job)
-        .await
-        .expect("index the confirmed transaction");
-    assert!(
-        inserted,
-        "the index job inserts exactly one chain_records row"
-    );
+    while !scan.run_iteration().await.expect("scan").caught_up() {}
 
     let row = sqlx::query(
         "SELECT block_height, item_count, scheme FROM cw_core.chain_records WHERE tx_hash = $1",

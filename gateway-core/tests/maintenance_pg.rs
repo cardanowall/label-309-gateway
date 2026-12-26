@@ -9,14 +9,19 @@
 use std::sync::Arc;
 
 use chrono::{Datelike, Duration, TimeZone, Utc};
+use sqlx::AssertSqlSafe;
 use uuid::Uuid;
 
+use gateway_core::api::control::credential::resolve_access_token;
+use gateway_core::api::middleware::auth::hash_secret;
+use gateway_core::ledger::account::create_account;
+use gateway_core::ledger::journal::load_balance_micros;
 use gateway_core::maintenance::partitions::{
-    drop_old, engine_tables, ensure_ahead, maintain, PartitionWindow, PartitionedTable,
+    drop_old, ensure_ahead, maintain, PartitionReport, PartitionWindow, PartitionedTable,
 };
 use gateway_core::maintenance::{
     archive_terminal_jobs, maintenance_policy, prune_cron_ticks, prune_webhook_firehose,
-    MaintenanceCadence, MaintenanceHandler, MAINTENANCE_DAILY_QUEUE,
+    LapsedRows, MaintenanceCadence, MaintenanceHandler, MAINTENANCE_DAILY_QUEUE,
 };
 use gateway_core::runtime::scheduler::CronSchedule;
 use gateway_core::runtime::Runtime;
@@ -160,7 +165,7 @@ async fn drop_old_removes_only_partitions_past_the_hot_window() {
     );
 }
 
-/// A full `maintain` pass over the registered engine tables creates ahead and
+/// A full `maintain` pass over a table creates ahead and
 /// drops old in one shot, under the advisory lock, and re-runs as a pure no-op.
 #[tokio::test]
 async fn maintain_pass_provisions_and_prunes_then_is_idempotent() {
@@ -202,52 +207,114 @@ async fn maintain_pass_provisions_and_prunes_then_is_idempotent() {
         create_ahead_months: 3,
         retain_months: 2,
     };
-    let reports = maintain(&pool, &engine_tables(), window)
+    let table = PartitionedTable::new("cw_core.job_history", "finished_at");
+    let report = maintain(&pool, &table, window)
         .await
         .expect("first maintain pass");
-    assert_eq!(reports.len(), 2, "both engine tables reported");
+    assert!(report.dropped.contains(&old_name));
+    let ahead: Vec<String> = (0..=3)
+        .map(|offset| month_partition_name("job_history", offset))
+        .collect();
+    let leaves = leaf_partitions(&pool, "cw_core.job_history").await;
+    assert!(!report.created.is_empty() && report.created.iter().all(|new| ahead.contains(new)));
+    assert!(ahead.iter().all(|month| leaves.contains(month)));
+    assert!(!leaves.contains(&old_name));
 
-    let job_history_report = reports
-        .iter()
-        .find(|(t, _)| t == "cw_core.job_history")
-        .map(|(_, r)| r)
-        .expect("job_history report");
-    assert!(
-        job_history_report.dropped.contains(&old_name),
-        "maintain must drop the old job_history partition: {:?}",
-        job_history_report.dropped
-    );
-    assert!(
-        !job_history_report.created.is_empty(),
-        "maintain must create future job_history partitions"
-    );
-
-    // Each registered table now has its full create-ahead set attached.
-    for (parent, bare) in [
-        ("cw_core.job_history", "job_history"),
-        ("cw_core.subject_event", "subject_event"),
-    ] {
-        let leaves = leaf_partitions(&pool, parent).await;
-        for offset in 0..=3 {
-            let want = month_partition_name(bare, offset);
-            assert!(
-                leaves.contains(&want),
-                "{parent} must have provisioned {want}; have {leaves:?}"
-            );
-        }
-        assert!(!leaves.contains(&old_name));
-    }
-
-    // A second pass changes nothing.
-    let second = maintain(&pool, &engine_tables(), window)
+    let second = maintain(&pool, &table, window)
         .await
         .expect("second maintain pass");
-    for (table, report) in &second {
-        assert!(
-            report.created.is_empty() && report.dropped.is_empty(),
-            "maintain re-run must be a no-op for {table}: {report:?}"
-        );
+    assert_eq!(second, PartitionReport::default(), "nothing is left to do");
+}
+
+/// Somebody who reads a table for long, as `pg_dump` does, keeps its partitions from being
+/// changed. The pass soon gives up on them, for the sake of the writers that wait behind it,
+/// and does all its other work. A process that starts meanwhile does start.
+#[tokio::test]
+async fn a_table_that_is_being_read_holds_up_neither_the_writers_nor_the_pass() {
+    let patience = std::time::Duration::from_secs(30);
+    let db = TestDb::fresh().await.expect("test database");
+    let pool = db.pool_with(8).await.expect("sized pool");
+    drop_monthly_partitions(&pool, "cw_core.subject_event").await;
+    insert_cron_tick(&pool, "billing", "old", Utc::now() - Duration::days(40)).await;
+    insert_cron_tick(&pool, "billing", "recent", Utc::now()).await;
+    let mut dump = pool.begin().await.expect("begin");
+    sqlx::query("LOCK TABLE cw_core.subject_event IN ACCESS SHARE MODE")
+        .execute(&mut *dump)
+        .await
+        .expect("read the table");
+
+    let pass = tokio::spawn({
+        let pool = pool.clone();
+        let daily = MaintenanceHandler::new(pool, MaintenanceCadence::Daily);
+        async move { daily.run_once().await }
+    });
+    let locking = "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted \
+                    AND relation = 'cw_core.subject_event'::regclass)";
+    while !sqlx::query_scalar::<_, bool>(locking)
+        .fetch_one(&pool)
+        .await
+        .expect("look at the locks")
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+    let event = sqlx::query(
+        "INSERT INTO cw_core.subject_event \
+           (subject_kind, subject_id, subject_seq, event_type, payload) \
+         VALUES ('poe_record', 'subj', 1, 'test.event', '{}'::jsonb)",
+    );
+    tokio::time::timeout(patience, event.execute(&pool))
+        .await
+        .expect("the writer is let through")
+        .expect("insert");
+    let outcome = tokio::time::timeout(patience, pass).await;
+    let outcome = outcome.expect("the pass ends").expect("join");
+    assert!(outcome.is_err(), "it tells that not everything was done");
+    let ticks: Vec<String> = sqlx::query_scalar("SELECT tick_id FROM cw_core.cron_tick")
+        .fetch_all(&pool)
+        .await
+        .expect("read the ticks");
+    assert_eq!(ticks, ["recent"]);
+    tokio::time::timeout(patience, Runtime::builder(pool.clone()).build())
+        .await
+        .expect("the start does not wait for the reader")
+        .expect("build");
+
+    dump.rollback().await.expect("stop reading");
+    MaintenanceHandler::new(pool.clone(), MaintenanceCadence::Daily)
+        .run_once()
+        .await
+        .expect("the next pass makes up for it");
+    let leaves = leaf_partitions(&pool, "cw_core.subject_event").await;
+    assert!(leaves.contains(&month_partition_name("subject_event", 0)));
+}
+
+/// An hour may end more jobs than one statement moves.
+#[tokio::test]
+async fn an_hourly_pass_archives_all_there_is() {
+    let db = TestDb::fresh().await.expect("test database");
+    sqlx::query(
+        "INSERT INTO cw_core.job \
+           (id, queue, payload, state, run_at, max_attempts, backoff, finished_at) \
+         SELECT gen_random_uuid(), 'billing', 'null', 'completed', at, 1, '{}', at \
+           FROM (SELECT now() - interval '1 hour' AS at) hour, generate_series(1, 12000)",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("insert the jobs");
+
+    let summary = MaintenanceHandler::new(db.pool.clone(), MaintenanceCadence::Hourly)
+        .run_once()
+        .await
+        .expect("the pass runs");
+    assert_eq!(summary.jobs_archived, 12_000);
+    let left: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM cw_core.job WHERE queue = 'billing'), \
+                (SELECT count(*) FROM cw_core.job_history WHERE queue = 'billing')",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("count the jobs");
+    assert_eq!(left, (0, 12_000));
 }
 
 /// The job-history mover relocates aged terminal rows out of the live table into
@@ -306,7 +373,8 @@ async fn archive_terminal_jobs_moves_aged_terminal_rows_only() {
     assert_eq!(again, 0, "nothing left to archive");
 }
 
-/// Cron-tick pruning deletes only rows older than the retention window.
+/// Cron-tick pruning deletes only rows older than the retention window, and never the last of
+/// a queue: a schedule that is rarer than the window would be fired again by every start.
 #[tokio::test]
 async fn prune_cron_ticks_deletes_only_old_rows() {
     let db = TestDb::fresh().await.expect("test database");
@@ -315,11 +383,12 @@ async fn prune_cron_ticks_deletes_only_old_rows() {
     // One old tick (40 days), one recent tick (1 day).
     insert_cron_tick(&pool, "billing", "old", Utc::now() - Duration::days(40)).await;
     insert_cron_tick(&pool, "billing", "recent", Utc::now() - Duration::days(1)).await;
+    insert_cron_tick(&pool, "yearly", "last", Utc::now() - Duration::days(90)).await;
 
     let pruned = prune_cron_ticks(&pool, 30).await.expect("prune");
     assert_eq!(
         pruned, 1,
-        "only the 40-day-old tick is past the 30-day window"
+        "only the 40-day-old tick is past the 30-day window and has a later one"
     );
 
     let remaining: Vec<String> =
@@ -327,7 +396,7 @@ async fn prune_cron_ticks_deletes_only_old_rows() {
             .fetch_all(&pool)
             .await
             .expect("read remaining ticks");
-    assert_eq!(remaining, vec!["recent".to_string()]);
+    assert_eq!(remaining, ["last", "recent"]);
 
     // Idempotent: re-running prunes nothing more.
     let again = prune_cron_ticks(&pool, 30).await.expect("second prune");
@@ -539,6 +608,132 @@ async fn hourly_maintenance_archives_terminal_jobs_through_the_job_system() {
         .expect("runtime run returns Ok");
 }
 
+/// Every request leaves a row behind, and the hourly pass deletes the ones that have lapsed.
+/// What still counts stays: a spent quote, a key that is bound, a budget being used, and a
+/// revoked token with a descendant that is only dead because of it.
+#[tokio::test]
+async fn hourly_maintenance_deletes_the_rows_of_requests_that_have_lapsed() {
+    let db = TestDb::fresh().await.expect("test database");
+    let pool = &db.pool;
+    let operator = seed_operator(pool, "op").await;
+    let account = create_account(pool, operator, None).await.expect("account");
+    let (_, hash) = hash_secret("child");
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "INSERT INTO cw_core.idempotency_keys \
+           (account_id, idempotency_key, request_hash, expires_at) \
+         VALUES ('{account}', 'kept', '', now() + interval '1 minute'), \
+                ('{account}', 'lapsed', '', now()); \
+         INSERT INTO cw_core.rate_limit_bucket (subject, spent, measured_at) \
+         VALUES ('kept', 50, now() - interval '49 minutes'), \
+                ('lapsed', 50, now() - interval '61 minutes'); \
+         INSERT INTO cw_core.publish_quote \
+           (id, account_id, expires_at, status, record_bytes, file_bytes_total, \
+            network_lovelace, network_usd_micros, storage_usd_micros, margin_pct, \
+            margin_source, service_usd_micros, total_usd_micros, fx_snapshot) \
+         SELECT gen_random_uuid(), '{account}', now() - days * interval '1 day', status, \
+                0, 0, 0, 0, 0, 0, status || days, 0, 0, '{{}}' \
+           FROM (VALUES ('pending', 29), ('pending', 31), ('consumed', 31)) q (status, days); \
+         INSERT INTO cw_core.access_token \
+           (id, operator_id, scopes, token_lookup, token_hash, expires_at, revoked_at, minted_by) \
+         VALUES ('{parent}', '{operator}', '{{kept}}', '', 'a', now() - interval '8 days', \
+                 now(), NULL), \
+                (gen_random_uuid(), '{operator}', '{{kept}}', '\\x{lookup}', '\\x{hash}', \
+                 now() + interval '1 hour', NULL, '{parent}'), \
+                (gen_random_uuid(), '{operator}', '{{kept}}', '', 'b', \
+                 now() - interval '6 days', NULL, NULL), \
+                (gen_random_uuid(), '{operator}', '{{lapsed}}', '', 'c', \
+                 now() - interval '8 days', NULL, NULL)",
+        account = account.account_id,
+        parent = Uuid::now_v7(),
+        lookup = hex::encode(&hash[..8]),
+        hash = hex::encode(&hash),
+    )))
+    .execute(pool)
+    .await
+    .expect("seed the rows");
+
+    let pass = MaintenanceHandler::new(pool.clone(), MaintenanceCadence::Hourly);
+    let lapsed = pass.run_once().await.expect("pass").lapsed;
+    let one_each = LapsedRows {
+        idempotency_keys: 1,
+        rate_buckets: 1,
+        quotes: 1,
+        access_tokens: 1,
+    };
+    assert_eq!(lapsed, one_each);
+    let left: Vec<String> = sqlx::query_scalar(
+        "SELECT idempotency_key FROM cw_core.idempotency_keys \
+         UNION ALL SELECT subject FROM cw_core.rate_limit_bucket \
+         UNION ALL SELECT margin_source FROM cw_core.publish_quote \
+         UNION ALL SELECT scopes[1] FROM cw_core.access_token",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("what is left");
+    let mut left = left;
+    left.sort();
+    let kept = [
+        "consumed31",
+        "kept",
+        "kept",
+        "kept",
+        "kept",
+        "kept",
+        "pending29",
+    ];
+    assert_eq!(left, kept);
+    let child = resolve_access_token(pool, "child").await.expect("resolve");
+    assert!(child.is_none(), "its parent is still known to be revoked");
+}
+
+/// Stored bytes are paid for whether or not a record refers to them: the daily pass leaves the
+/// charge of an old upload alone.
+#[tokio::test]
+async fn daily_maintenance_gives_nothing_back_for_stored_bytes() {
+    let db = TestDb::fresh().await.expect("test database");
+    let pool = &db.pool;
+    let operator = seed_operator(pool, "op").await;
+    let account = create_account(pool, operator, None)
+        .await
+        .expect("account")
+        .account_id;
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "INSERT INTO cw_core.storage_funding_source \
+           (id, owner_operator_id, label, backend, arweave_address, key_ref) \
+         VALUES ('{source}', '{operator}', 'primary', 'turbo', 'address', 'key'); \
+         INSERT INTO cw_core.storage_upload_attempt \
+           (id, account_id, operator_id, funding_source_id, backend, sha256, bytes, \
+            chargeable_bytes, charged_usd_micros, settled_charge_usd_micros, estimated_winc, \
+            data_item_id, state) \
+         VALUES ('{attempt}', '{account}', '{operator}', '{source}', 'turbo', sha256('x'), 1024, \
+                 1024, 500, 500, 7, '{item}', 'committed'); \
+         INSERT INTO cw_core.storage_upload \
+           (id, account_id, sha256, bytes, uri, data_item_id, backend, attempt_id, \
+            funding_source_id, charged_operator_id, chargeable_bytes, charged_usd_micros, \
+            created_at) \
+         VALUES (gen_random_uuid(), '{account}', sha256('x'), 1024, 'ar://{item}', '{item}', 'turbo', \
+                 '{attempt}', '{source}', '{operator}', 1024, 500, now() - interval '30 days'); \
+         INSERT INTO cw_core.balance (account_id, balance_micros) VALUES ('{account}', 1000) \
+           ON CONFLICT (account_id) DO UPDATE SET balance_micros = 1000; \
+         INSERT INTO cw_core.balance_ledger (account_id, kind, amount_micros, ref) \
+         VALUES ('{account}', 'storage_upload', -500, '{attempt}')",
+        source = Uuid::now_v7(),
+        attempt = Uuid::now_v7(),
+        item = "A".repeat(43),
+    )))
+    .execute(pool)
+    .await
+    .expect("seed a charged upload");
+
+    let before = load_balance_micros(pool, account).await.expect("balance");
+    MaintenanceHandler::new(pool.clone(), MaintenanceCadence::Daily)
+        .run_once()
+        .await
+        .expect("pass");
+    let after = load_balance_micros(pool, account).await.expect("balance");
+    assert_eq!(after, before);
+}
+
 /// The webhook firehose sweep deletes terminal deliveries past the retention
 /// window and keeps everything that must survive: pending deliveries (still
 /// mid-retry), terminal deliveries still inside the window (redrivable
@@ -629,6 +824,35 @@ async fn prune_webhook_firehose_deletes_only_aged_terminal_rows_and_dereferenced
         .expect("second sweep");
     assert_eq!(again.deliveries_deleted, 0);
     assert_eq!(again.outbox_deleted, 0);
+}
+
+/// One table that cannot be cleaned does not keep the others from it.
+#[tokio::test]
+async fn a_webhook_table_is_cleaned_whatever_becomes_of_the_others() {
+    let db = TestDb::fresh().await.expect("test database");
+    let pool = &db.pool;
+    let operator = seed_operator(pool, "op").await;
+    let endpoint = seed_operator_endpoint(pool, operator, "active").await;
+    let old = Utc::now() - Duration::days(40);
+    let delivered = insert_outbox(pool, "delivered", true, old).await;
+    insert_delivery(pool, endpoint, delivered, "delivered", old).await;
+    insert_outbox(pool, "for-nobody", true, old).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ \
+           BEGIN RAISE EXCEPTION 'refused'; END $$; \
+         CREATE TRIGGER refuse BEFORE DELETE ON cw_core.webhook_delivery \
+           FOR EACH ROW EXECUTE FUNCTION refuse()",
+    )
+    .execute(pool)
+    .await
+    .expect("refuse to delete deliveries");
+
+    assert!(prune_webhook_firehose(pool, 30, 1_000).await.is_err());
+    let left: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM cw_core.delivery_outbox")
+        .fetch_all(pool)
+        .await
+        .expect("the outbox");
+    assert_eq!(left, [delivered]);
 }
 
 /// A large terminal backlog is drained in bounded passes within a single sweep:
@@ -797,18 +1021,16 @@ async fn soft_delete_fails_pending_deliveries_so_the_sweep_reclaims_them() {
     assert_eq!(change, EndpointChange::Changed);
 
     // Both pending rows flipped to the terminal dead-letter state, with the
-    // reason recorded and any POST lease cleared.
-    let rows: Vec<(Uuid, String, Option<String>, Option<Uuid>)> = sqlx::query_as(
-        "SELECT id, state, last_error, claim_token FROM cw_core.webhook_delivery ORDER BY id",
-    )
-    .fetch_all(&pool)
-    .await
-    .expect("read deliveries");
+    // reason recorded.
+    let rows: Vec<(Uuid, String, Option<String>)> =
+        sqlx::query_as("SELECT id, state, last_error FROM cw_core.webhook_delivery ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .expect("read deliveries");
     assert_eq!(rows.len(), 2);
-    for (id, state, last_error, claim_token) in &rows {
+    for (id, state, last_error) in &rows {
         assert_eq!(state, "failed", "delivery {id} must be failed");
         assert_eq!(last_error.as_deref(), Some("endpoint deleted"));
-        assert!(claim_token.is_none(), "the POST lease is released");
     }
 
     // The sweep reclaims the aged row via the terminal stage (no stranded
@@ -832,6 +1054,18 @@ async fn soft_delete_fails_pending_deliveries_so_the_sweep_reclaims_them() {
         .await
         .expect("read remaining outbox");
     assert_eq!(outbox, vec![ob_new]);
+
+    // The endpoint goes with its last delivery.
+    assert_eq!(sweep.endpoints_deleted, 0);
+    sqlx::query("UPDATE cw_core.webhook_delivery SET created_at = $1")
+        .bind(old)
+        .execute(&pool)
+        .await
+        .expect("age the last delivery");
+    let sweep = prune_webhook_firehose(&pool, 30, 1_000)
+        .await
+        .expect("last sweep");
+    assert_eq!(sweep.endpoints_deleted, 1);
 }
 
 /// Drop every monthly partition of a parent, leaving only the DEFAULT

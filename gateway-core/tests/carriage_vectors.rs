@@ -85,6 +85,19 @@ fn every_positive_vector_reassembles_to_its_body_under_both_provider_shapes() {
 }
 
 #[test]
+fn an_indefinite_length_a_provider_wrote_does_not_hide_the_record() {
+    // [_ h'aa'] alone and under label 309.
+    for metadatum in ["9f41aaff", "a11901359f41aaff"] {
+        let bytes = hex::decode(metadatum).expect("hex");
+        assert_eq!(
+            unwrap_label309_chunked_metadatum(&bytes).expect("not provider corruption"),
+            Some(vec![0xaa]),
+            "{metadatum}"
+        );
+    }
+}
+
+#[test]
 fn non_conformant_value_shapes_are_rejected_or_fail_body_validation() {
     // The indefinite-length vectors are enforced at the verifier layer, not by
     // the provider adapter (see the module docs); everything else must be
@@ -93,12 +106,19 @@ fn non_conformant_value_shapes_are_rejected_or_fail_body_validation() {
     // An empty reassembly is tolerated by the transport; the rejection then
     // comes from the canonical decode of the empty body.
     let empty_reassembly = ["empty-array-empty-body", "zero-only-chunks-empty-body"];
-    // An over-cap chunk cannot exist on chain at all, so at the provider-API
-    // adapter it is a verdict on the PROVIDER — a typed, failover-worthy
+    // An over-cap chunk, or bytes that are not one CBOR item, cannot exist on chain at
+    // all, so at the provider-API adapter it is a verdict on the PROVIDER — a typed, failover-worthy
     // corruption error — never the "not a label-309 carriage" skip the other
     // negative shapes resolve to (a skip would let the scan cursor advance past
     // a real on-chain record).
-    let provider_corrupt = ["chunk-65-bytes"];
+    let provider_corrupt = [
+        "chunk-65-bytes",
+        "integer-then-oversized-chunk",
+        "oversized-chunk-then-integer",
+        "declared-count-past-the-end",
+        "oversized-chunk-then-truncated",
+        "trailing-byte",
+    ];
 
     for vector in load_vectors("chunk-array-negative.json") {
         let name = vector["name"].as_str().expect("name");

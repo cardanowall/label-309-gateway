@@ -15,10 +15,11 @@
 
 use std::sync::Arc;
 
-use gateway_core::chain::gateway::ChainGateway;
+use gateway_core::chain::gateway::{is_deterministic_node_reject, ChainGateway};
 use gateway_core::runtime::{JobContext, JobError, JobHandler, JobOutcome};
 use gateway_core::wallet::submitter::{SubmitOutcome, Submitter};
 use gateway_core::wallet::utxo::reap_expired_leases;
+use gateway_core::Error;
 
 /// Adapts a [`ChainGateway`] into a [`Submitter`].
 ///
@@ -27,12 +28,12 @@ use gateway_core::wallet::utxo::reap_expired_leases;
 /// provider, so rather than maintain two submission clients this wraps the
 /// gateway and forwards [`Submitter::submit`] to [`ChainGateway::submit_tx`].
 ///
-/// The two seams differ only in how they report a transport failure. The gateway
+/// The two seams differ only in how they report a failure. The gateway
 /// returns a flat error; the [`Submitter`] contract distinguishes a definitive
-/// rejection (the input was *not* consumed, the lease may be released) from an
-/// ambiguous outcome (the input *may* have been consumed, the holder must
-/// re-query before releasing). A bare transport error cannot prove the
-/// transaction never reached the mempool, so it is mapped to the conservative
+/// rejection (a node refused the bytes, and nobody else was given them) from an
+/// ambiguous outcome (somebody may have them), and from bytes that nobody took because every
+/// provider was over its rate. A transport error cannot prove that the
+/// transaction never reached a mempool, so it is mapped to the conservative
 /// [`SubmitOutcome::Ambiguous`]: never release a lease on a maybe.
 pub struct GatewaySubmitter<G> {
     gateway: Arc<G>,
@@ -67,6 +68,12 @@ impl<G: ChainGateway> Submitter for GatewaySubmitter<G> {
                     })
                 }
             }
+            Err(err) if is_deterministic_node_reject(&err) => Ok(SubmitOutcome::Rejected {
+                reason: err.to_string(),
+            }),
+            Err(err @ Error::ChainRateLimitStorm { .. }) => Ok(SubmitOutcome::NotTaken {
+                detail: err.to_string(),
+            }),
             // A transport/provider error cannot prove the input was not consumed,
             // so the lease holder must re-query rather than release blindly.
             Err(err) => Ok(SubmitOutcome::Ambiguous {
@@ -132,21 +139,26 @@ pub fn lease_reaper_schedule() -> gateway_core::runtime::scheduler::CronSchedule
 #[cfg(test)]
 mod tests {
     use gateway_core::chain::gateway::{
-        chain_error, BlockInfo, ChainErrorClass, ChainTip, Label309RecordsResult, TxCborMap,
+        chain_error, BlockInfo, ChainErrorClass, ChainTip, Label309Page, TxCborMap,
         TxConfirmationMap,
     };
 
     use super::*;
 
-    /// A gateway whose submit always fails with the given error; the read
-    /// methods are never reached by [`GatewaySubmitter`].
+    /// A gateway whose submit always fails with the given error, or finds every provider
+    /// over its rate; the read methods are never reached by [`GatewaySubmitter`].
     struct RejectingGateway {
-        error_class: ChainErrorClass,
+        error_class: Option<ChainErrorClass>,
     }
 
     impl ChainGateway for RejectingGateway {
         async fn submit_tx(&self, _signed_tx: &[u8]) -> gateway_core::Result<[u8; 32]> {
-            Err(chain_error(self.error_class, "node rejected the body"))
+            Err(match self.error_class {
+                Some(class) => chain_error(class, "node rejected the body"),
+                None => Error::ChainRateLimitStorm {
+                    cooldown_until: chrono::Utc::now(),
+                },
+            })
         }
         async fn get_tx_confirmations(
             &self,
@@ -154,8 +166,8 @@ mod tests {
         ) -> gateway_core::Result<TxConfirmationMap> {
             Ok(TxConfirmationMap::new())
         }
-        async fn get_block_info(&self, _b: u64) -> gateway_core::Result<Option<BlockInfo>> {
-            Ok(None)
+        async fn get_block_info(&self, _b: u64) -> gateway_core::Result<BlockInfo> {
+            unreachable!("nothing here reads a block")
         }
         async fn get_tip(&self) -> gateway_core::Result<ChainTip> {
             Ok(ChainTip {
@@ -169,50 +181,42 @@ mod tests {
         ) -> gateway_core::Result<TxCborMap> {
             Ok(TxCborMap::new())
         }
-        async fn fetch_label309_records_since(
+        async fn fetch_label309_page(
             &self,
-            _a: u64,
-            _x: &[[u8; 32]],
-            _t: u64,
-            _m: u32,
-        ) -> gateway_core::Result<Label309RecordsResult> {
-            Ok(Label309RecordsResult::default())
-        }
-        async fn fetch_label309_records_since_alternate(
-            &self,
-            _a: u64,
-            _x: &[[u8; 32]],
-            _t: u64,
-            _m: u32,
-        ) -> gateway_core::Result<Label309RecordsResult> {
-            Ok(Label309RecordsResult::default())
+            _after: u64,
+            _up_to: u64,
+            _max_records: usize,
+        ) -> gateway_core::Result<Label309Page> {
+            unreachable!("nothing here scans the chain")
         }
     }
 
-    /// The replenisher's split FIRST broadcast releases its source only on
-    /// [`SubmitOutcome::Rejected`]. This adapter must never produce it from a
-    /// gateway error — even a deterministic ledger reject maps to `Ambiguous` —
-    /// because the adapter cannot know whether the failover pair had an earlier
-    /// ambiguous wire contact with the same bytes. The recorded split then stays
-    /// in flight and the recovery sweep's resume path terminalises it under the
-    /// absence-corroboration gate, never on the reject alone.
+    /// A node's refusal proves the split dead only when nobody else may have the bytes.
     #[tokio::test]
-    async fn a_gateway_submit_error_maps_to_ambiguous_never_rejected() {
-        for error_class in [
-            ChainErrorClass::NodeReject { status: 400 },
-            ChainErrorClass::NodeRejectAfterAmbiguousBroadcast { status: 400 },
-            ChainErrorClass::Http { status: 503 },
-            ChainErrorClass::Transport,
+    async fn only_a_refusal_of_the_single_contact_is_a_rejection() {
+        let after_another = ChainErrorClass::NodeRejectAfterAmbiguousBroadcast { status: 400 };
+        for (error_class, expected) in [
+            (
+                Some(ChainErrorClass::NodeReject { status: 400 }),
+                "Rejected",
+            ),
+            (Some(after_another), "Ambiguous"),
+            (Some(ChainErrorClass::Http { status: 503 }), "Ambiguous"),
+            (Some(ChainErrorClass::Transport), "Ambiguous"),
+            (None, "NotTaken"),
         ] {
             let submitter = GatewaySubmitter::new(Arc::new(RejectingGateway { error_class }));
             let outcome = submitter
                 .submit(&[0x84, 0xa0], [0x11; 32])
                 .await
                 .expect("the adapter reports an outcome, not an error");
-            assert!(
-                matches!(outcome, SubmitOutcome::Ambiguous { .. }),
-                "a gateway submit error ({error_class:?}) must map to Ambiguous, got {outcome:?}"
-            );
+            let came_out_as = match outcome {
+                SubmitOutcome::Accepted { .. } => "Accepted",
+                SubmitOutcome::Rejected { .. } => "Rejected",
+                SubmitOutcome::NotTaken { .. } => "NotTaken",
+                SubmitOutcome::Ambiguous { .. } => "Ambiguous",
+            };
+            assert_eq!(came_out_as, expected, "{error_class:?}");
         }
     }
 }

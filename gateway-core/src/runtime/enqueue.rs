@@ -127,57 +127,28 @@ where
     }
 }
 
-/// The singleton key an event-driven wake enqueue carries.
+/// Have `queue`'s handler see to whatever there is, as soon as this transaction commits.
 ///
-/// A wake is "run this queue's handler as soon as possible": producers fire one
-/// when they commit work for a queue (an outbox row for the fan-out drain, a
-/// fresh delivery row for the delivery worker) so the handler runs at NOTIFY
-/// latency instead of waiting for its fallback cron tick. One shared key keeps
-/// the in-flight wake population at one per queue, and it is distinct from the
-/// scheduler's cron key so a parked cron-seeded job never absorbs a wake.
-pub const WAKE_SINGLETON_KEY: &str = "wake";
-
-/// Ensure `queue`'s handler runs as soon as possible.
+/// Whoever leaves work for a queue in its tables (an outbox row for the fan-out, a delivery
+/// row for the delivery worker) calls this in the same transaction, and need not wait for
+/// the schedule of the queue.
 ///
-/// Enqueues a [`WAKE_SINGLETON_KEY`]-keyed job due now; when an in-flight wake
-/// job already exists the insert dedupes, and an `available` wake parked at a
-/// FUTURE instant (a self-pacing handler deferred it to its next retry horizon)
-/// is pulled forward to now — fresh work must not wait behind a defer computed
-/// before that work existed. A wake that is currently `running` is left alone:
-/// a running handler drains everything due before it returns.
-///
-/// Takes a bare connection so a producer can fire the wake on its open
-/// transaction's connection (`&mut *txn`), making the wake and the work visible
-/// together at commit (the transactional-outbox pattern; the job table's NOTIFY
-/// trigger then wakes the worker immediately). A concrete connection — not a
-/// generic `Acquire` — because the producers are themselves generic async
-/// writers, and nesting a generic `Acquire` call inside them trips the
-/// compiler's higher-ranked lifetime resolution.
-pub async fn enqueue_wake(conn: &mut sqlx::PgConnection, queue: &str) -> Result<()> {
-    let inserted = enqueue_dedupe(
-        &mut *conn,
+/// Every call leaves a job of its own. Transactions that leave work at the same time do not
+/// wait for each other, and work that comes when a run has done its last look gets another
+/// run. A burst still takes one: the job that is claimed answers all the wakes there are
+/// (see [`super::claim::claim_batch`]).
+pub async fn wake<'e, E>(executor: E, queue: &str) -> Result<()>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let whatever_there_is = serde_json::Value::Null;
+    enqueue(
+        executor,
         queue,
-        &serde_json::Value::Null,
-        EnqueueOptions {
-            singleton_key: Some(WAKE_SINGLETON_KEY.to_string()),
-            ..EnqueueOptions::default()
-        },
+        &whatever_there_is,
+        EnqueueOptions::default(),
     )
     .await?;
-    if inserted.is_none() {
-        // A wake already exists. Pull an available-but-future one forward so
-        // this producer's work is picked up now rather than at the earlier
-        // wake's deferred instant.
-        sqlx::query(
-            "UPDATE cw_core.job SET run_at = now() \
-             WHERE queue = $1 AND singleton_key = $2 \
-               AND state = 'available' AND run_at > now()",
-        )
-        .bind(queue)
-        .bind(WAKE_SINGLETON_KEY)
-        .execute(&mut *conn)
-        .await?;
-    }
     Ok(())
 }
 

@@ -162,7 +162,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// A minimal open Label 309 record (the subject the SSE stream rides).
 fn open_record(seed: u8) -> Vec<u8> {
-    use cardanowall::poe_standard::{encode_poe_record, ItemEntry, PoeRecord};
+    use cardanowall::poe_standard::{encode_poe_record, EncodeRecordOptions, ItemEntry, PoeRecord};
     let record = PoeRecord {
         v: 1,
         items: Some(vec![ItemEntry {
@@ -172,7 +172,7 @@ fn open_record(seed: u8) -> Vec<u8> {
         }]),
         ..PoeRecord::default()
     };
-    encode_poe_record(&record).expect("encode record")
+    encode_poe_record(&record, &EncodeRecordOptions::default()).expect("encode record")
 }
 
 /// Disconnect mid-stream, reconnect with `Last-Event-ID`, and prove exactly the
@@ -249,12 +249,13 @@ async fn sse_resumes_exactly_the_missed_events() {
         &[("Authorization", &bearer), ("Last-Event-ID", "4")],
     )
     .await;
-    // The reconnect still sends an initial state (its id is the new high-water, 6).
+    // The reconnect still sends an initial state. Its id is where the client left off, so that
+    // one cut off right here does not skip 5 and 6 the next time.
     let state = c.next_named("state").await;
     assert_eq!(
         state.id.as_deref(),
-        Some("6"),
-        "the resumed state id is the new high-water sequence"
+        Some("4"),
+        "the resumed state id does not move the client forward"
     );
 
     // The next non-ping events are exactly the missed ones, in order, once each:

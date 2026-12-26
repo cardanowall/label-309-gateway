@@ -34,14 +34,17 @@ use std::time::Duration;
 use age::secrecy::SecretString;
 use ans104::{Ans104Signer, ArweaveJwkSigner, SignedEnvelope};
 use base64::Engine;
+use cardanowall::client::types::QuoteInput;
+use cardanowall::client::{Label309Client, Label309ClientConfig};
 use conformance::BootedGateway;
 use gateway_core::api::state::{ApiConfig, StorageState, UploadSigning};
 use gateway_core::storage::{
-    sweep_abandoned_sessions, AuthorizedFunding, StorageBackend, StorageBackendExt, StorageError,
-    StorageReceipt, UploadSessionLimits,
+    sweep_abandoned_sessions, AuthorizedFunding, CreditCost, StorageBackend, StorageBackendExt,
+    StorageError, StorageReceipt, UploadSessionLimits,
 };
 use gateway_core::wallet::config::Network;
 use gateway_core::wallet::keyring::{arweave_address, unlock, UnlockedKeyring};
+use rust_decimal::Decimal;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -58,6 +61,10 @@ const TEST_SCRYPT_LOG_N: u8 = 4;
 /// fixture, never a funded key.
 const TEST_JWK_JSON: &str = include_str!("../../ans104/tests/vectors/test-jwk.json");
 
+/// What the 50-byte file most of the scenarios store is charged: one micro-USD per byte and
+/// the harness's 25% margin on it, 12.5 rounded up.
+const CHARGE_FOR_50_BYTES: i64 = 63;
+
 // ---------------------------------------------------------------------------
 // The stub storage backend: records each upload and returns a receipt derived from
 // the once-signed item id, exactly as a real provider would echo it.
@@ -65,22 +72,20 @@ const TEST_JWK_JSON: &str = include_str!("../../ans104/tests/vectors/test-jwk.js
 
 struct StubBackend {
     uploads: AtomicUsize,
-    /// When set, `affords` reports `InsufficientCredit`, exactly as a real backend
+    /// When set, `credit_cost` reports `InsufficientCredit`, exactly as a real backend
     /// does when the operator's winc credit is below the floor for the requested
     /// bytes. Drives the create-time affordability rejection scenario.
     refuse_affordability: bool,
-    /// When this flag is on, `affords` reports a transient `Unavailable` (a backend
+    /// When this flag is on, `credit_cost` reports a transient `Unavailable` (a backend
     /// check fault), exactly as a real backend does on a 503/429/transport blip. The
     /// test toggles it to inject a TRANSIENT, PRE-RESERVE store failure during
     /// `/complete` and then clear it for the retry, so a session's recovery from a
     /// transient store error can be exercised without re-uploading a chunk.
-    affords_unavailable: Arc<std::sync::atomic::AtomicBool>,
+    credit_unavailable: Arc<std::sync::atomic::AtomicBool>,
     /// When this flag is on, `upload` reports a transient `Unavailable` AFTER the
     /// attempt has been reserved (the POST step). This injects a POST-RESERVE store
-    /// failure during `/complete`: the attempt is left `reserved` (it owns the
-    /// promoted, renamed `.stage` file) and the route returns a retryable error, so a
-    /// retried `/complete` must BRIDGE to the live attempt rather than revert the
-    /// session to a vanished-file `open` and re-run the store.
+    /// failure during `/complete`: the attempt stays `reserved` with the content, so the
+    /// session is answered with that attempt and the store is not run again.
     upload_unavailable: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -89,7 +94,7 @@ impl StubBackend {
         Self {
             uploads: AtomicUsize::new(0),
             refuse_affordability: false,
-            affords_unavailable: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            credit_unavailable: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             upload_unavailable: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
@@ -100,20 +105,20 @@ impl StubBackend {
         Self {
             uploads: AtomicUsize::new(0),
             refuse_affordability: true,
-            affords_unavailable: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            credit_unavailable: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             upload_unavailable: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
-    /// A stub whose `affords` check is gated on a shared toggle: while the returned
-    /// flag is on, `affords` reports a transient `Unavailable`. The test flips it to
+    /// A stub whose `credit_cost` check is gated on a shared toggle: while the returned
+    /// flag is on, `credit_cost` reports a transient `Unavailable`. The test flips it to
     /// inject and then clear a transient pre-reserve store failure.
-    fn with_affords_toggle() -> (Self, Arc<std::sync::atomic::AtomicBool>) {
+    fn with_credit_toggle() -> (Self, Arc<std::sync::atomic::AtomicBool>) {
         let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stub = Self {
             uploads: AtomicUsize::new(0),
             refuse_affordability: false,
-            affords_unavailable: Arc::clone(&flag),
+            credit_unavailable: Arc::clone(&flag),
             upload_unavailable: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         (stub, flag)
@@ -128,7 +133,7 @@ impl StubBackend {
         let stub = Self {
             uploads: AtomicUsize::new(0),
             refuse_affordability: false,
-            affords_unavailable: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            credit_unavailable: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             upload_unavailable: Arc::clone(&flag),
         };
         (stub, flag)
@@ -144,9 +149,13 @@ impl StorageBackendExt for StubBackend {
         BACKEND
     }
 
-    async fn affords(&self, _funding: &AuthorizedFunding, _bytes: u64) -> Result<(), StorageError> {
+    async fn credit_cost(
+        &self,
+        _funding: &AuthorizedFunding,
+        sizes: &[u64],
+    ) -> Result<CreditCost, StorageError> {
         if self
-            .affords_unavailable
+            .credit_unavailable
             .load(std::sync::atomic::Ordering::SeqCst)
         {
             return Err(StorageError::Unavailable(
@@ -156,7 +165,10 @@ impl StorageBackendExt for StubBackend {
         if self.refuse_affordability {
             Err(StorageError::InsufficientCredit)
         } else {
-            Ok(())
+            Ok(CreditCost {
+                winc: Decimal::from(sizes.iter().sum::<u64>()),
+                floor: None,
+            })
         }
     }
 
@@ -167,9 +179,8 @@ impl StorageBackendExt for StubBackend {
         _owner: &[u8],
         _staged_path: &Path,
     ) -> Result<StorageReceipt, StorageError> {
-        // A POST-RESERVE transient fault: the attempt is already reserved (it owns the
-        // renamed `.stage` file) when this fires, so the route leaves it reserved and
-        // returns a retryable error. No upload is counted on the failed POST.
+        // A POST-RESERVE transient fault: the attempt is already reserved when this fires,
+        // so the route leaves it reserved. No upload is counted on the failed POST.
         if self
             .upload_unavailable
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -185,6 +196,7 @@ impl StorageBackendExt for StubBackend {
             data_item_id,
             raw_receipt: serde_json::json!({ "backend": "stub" }),
             root_tx_id: None,
+            winc: None,
         })
     }
 }
@@ -233,8 +245,7 @@ fn upload_keyring() -> Arc<UnlockedKeyring> {
 fn storage_state(backend: Arc<StubBackend>, durable: &Path) -> StorageState {
     let signing = UploadSigning::new(
         upload_keyring(),
-        durable.to_path_buf(),
-        Duration::from_secs(30),
+        gateway_core::testsupport::staging_area(durable),
         Duration::from_secs(60),
     );
     StorageState::new(backend as Arc<dyn StorageBackend>).with_signing(signing)
@@ -338,19 +349,23 @@ async fn issue_upload_key_with_id(pool: &sqlx::PgPool, account_id: Uuid) -> (Str
     (secret, key_id)
 }
 
-/// The total rate-limit tokens reserved for a subject (the api-key id) across all
-/// windows. `guard::authorize` reserves one token per admitted request via
-/// `check_and_reserve`, which sums into `rate_limit_bucket.count`; summing the
-/// subject's buckets is the authoritative count of tokens consumed by that key.
-async fn rate_tokens_reserved(pool: &sqlx::PgPool, key_id: Uuid) -> i64 {
-    sqlx::query_scalar(
-        "SELECT coalesce(sum(count), 0)::bigint FROM cw_core.rate_limit_bucket \
-         WHERE subject = $1",
-    )
-    .bind(key_id.to_string())
-    .fetch_one(pool)
-    .await
-    .expect("sum rate tokens")
+/// Forget what a key has spent, so that the next requests are counted from zero.
+async fn reset_rate_tokens(pool: &sqlx::PgPool, key_id: Uuid) {
+    sqlx::query("DELETE FROM cw_core.rate_limit_bucket WHERE subject = $1")
+        .bind(key_id.to_string())
+        .execute(pool)
+        .await
+        .expect("reset rate tokens");
+}
+
+/// The rate-limit tokens a key has reserved and not made good. A single request leaves
+/// exactly its own cost.
+async fn rate_tokens_reserved(pool: &sqlx::PgPool, key_id: Uuid) -> f64 {
+    sqlx::query_scalar("SELECT spent FROM cw_core.rate_limit_bucket WHERE subject = $1")
+        .bind(key_id.to_string())
+        .fetch_one(pool)
+        .await
+        .expect("read rate tokens")
 }
 
 // ---------------------------------------------------------------------------
@@ -709,6 +724,53 @@ async fn count_all_ledger_for_account(pool: &sqlx::PgPool, operator_id: Uuid) ->
     .expect("count ledger rows")
 }
 
+/// The published SDK sends the size of every file, and each has the free window to itself, as
+/// it has when it is uploaded.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_published_client_is_quoted_a_price_per_file() {
+    let durable = tempfile::tempdir().expect("durable dir");
+    let gw = BootedGateway::start_with_storage_config(
+        storage_state(Arc::new(StubBackend::new()), durable.path()),
+        ApiConfig {
+            free_storage_bytes: 100,
+            ..ApiConfig::default()
+        },
+        ONE_MICRO_PER_BYTE_FEMTO,
+    )
+    .await
+    .expect("boot");
+    let tenant = gw
+        .seed_tenant("cfm_", &["poe:create"], 10_000_000)
+        .await
+        .expect("tenant");
+    seed_funded_source(&gw.pool, tenant.operator_id).await;
+
+    let (base_url, api_key) = (gw.data_plane_base_url(), tenant.api_key.clone());
+    let amounts = tokio::task::spawn_blocking(move || {
+        let client = Label309Client::new(Label309ClientConfig {
+            base_url: Some(base_url),
+            api_key: Some(api_key),
+            ..Label309ClientConfig::default()
+        })
+        .expect("client");
+        [vec![], vec![100, 100], vec![200], vec![140, 100, 160]].map(|file_sizes| {
+            let quote = client.poe().quote(&QuoteInput {
+                record_bytes: 200,
+                recipient_count: 0,
+                file_sizes,
+            });
+            quote.expect("quote").amount.parse::<i64>().expect("amount")
+        })
+    })
+    .await
+    .expect("join");
+    // One micro for a byte beyond the window, and the margin of 25% on it.
+    let [none, small, large, mixed] = amounts;
+    assert_eq!([small, large, mixed].map(|a| a - none), [0, 125, 125]);
+
+    gw.shutdown().await;
+}
+
 // ---------------------------------------------------------------------------
 // R1 — single-shot still works unchanged. A regression guard: chunking is purely
 // additive, so a single-shot multipart upload under the chunked-scenario boot
@@ -734,16 +796,16 @@ async fn r1_single_shot_still_works_unchanged() {
     seed_funded_source(&gw.pool, tenant.operator_id).await;
     let key = issue_upload_key(&gw.pool, tenant.account_id).await;
 
-    // A 50-byte file: with a zero free window and the one-micro-per-byte price, the
-    // single-shot path charges exactly 50 micros, signs once, and POSTs once.
+    // A 50-byte file: with a zero free window, the one-micro-per-byte price and the 25%
+    // margin, the single-shot path charges it once, signs once, and POSTs once.
     let content = vec![0xABu8; 50];
     let (status, json) = post_upload(&gw.base_url, &key, "file_0", &content).await;
     assert_eq!(status, 200, "the single-shot upload returns 200: {json}");
     let result = &json["uploads"][0];
     assert_eq!(result["ok"], true, "the file committed: {json}");
     assert_eq!(
-        result["charged_usd_micros"], 50,
-        "50 chargeable bytes charge 50 micros"
+        result["charged_usd_micros"], CHARGE_FOR_50_BYTES,
+        "50 chargeable bytes are charged with the margin on them"
     );
     assert!(
         result["uri"].as_str().expect("uri").starts_with("ar://"),
@@ -850,10 +912,9 @@ async fn r2_chunked_upload_assembles_and_charges_once() {
         sha256_hex(&content),
         "the whole-file sha256"
     );
-    // 50 bytes at one-micro-per-byte = 50 micros, IDENTICAL to the single-shot R1
-    // charge for the same byte count.
+    // IDENTICAL to the single-shot R1 charge for the same byte count.
     assert_eq!(
-        comp_json["charged_usd_micros"], 50,
+        comp_json["charged_usd_micros"], CHARGE_FOR_50_BYTES,
         "the chunked charge equals the single-shot charge for the same bytes"
     );
 
@@ -1078,7 +1139,7 @@ async fn r4_dedup_at_create_short_circuits() {
 // R5 — affordability rejected at create: an account whose funding cannot fund the
 // chargeable bytes gets 402 BEFORE any chunk. Assert no session row.
 //
-// The stub's `affords` is configured to refuse, exactly as a real backend reports
+// The stub's `credit_cost` is configured to refuse, exactly as a real backend reports
 // `InsufficientCredit` when the operator's winc credit is below the floor for the
 // requested bytes — the create-time affordability check the billed path also runs.
 // ---------------------------------------------------------------------------
@@ -1285,7 +1346,7 @@ async fn r7_abandoned_session_janitor_reclaims_the_file() {
         .expect("age the session");
 
     // Run the session janitor sweep over the durable assembling directory.
-    let summary = sweep_abandoned_sessions(&gw.pool, durable.path())
+    let summary = sweep_abandoned_sessions(&gw.pool, durable.path(), 3_600)
         .await
         .expect("janitor sweep");
     assert!(
@@ -1624,7 +1685,7 @@ async fn r9_crash_safety_metadata_ahead_of_bytes_never_accepts_corruption() {
 
 #[tokio::test]
 async fn r10_transient_store_failure_reverts_to_open_and_retry_charges_once() {
-    let (stub, affords_toggle) = StubBackend::with_affords_toggle();
+    let (stub, credit_toggle) = StubBackend::with_credit_toggle();
     let backend = Arc::new(stub);
     let durable = tempfile::tempdir().expect("durable dir");
     let gw = BootedGateway::start_with_storage_config(
@@ -1645,7 +1706,7 @@ async fn r10_transient_store_failure_reverts_to_open_and_retry_charges_once() {
     let content: Vec<u8> = (0..50u8).collect(); // 4 chunks at 16 bytes
     let sha = Sha256::digest(&content).to_vec();
 
-    // Create + fill the session (affords is healthy at create, so the create-time
+    // Create + fill the session (the credit check is healthy at create, so the create-time
     // affordability check passes).
     let (cs, created) = create_session(
         &gw.base_url,
@@ -1664,8 +1725,8 @@ async fn r10_transient_store_failure_reverts_to_open_and_retry_charges_once() {
 
     // Inject a TRANSIENT store failure: turn the backend's affordability check
     // Unavailable, then `/complete`. The complete wins begin_assembling, reaches the
-    // pre-reserve affords check, and gets `service-unavailable`.
-    affords_toggle.store(true, std::sync::atomic::Ordering::SeqCst);
+    // pre-reserve credit check, and gets `service-unavailable`.
+    credit_toggle.store(true, std::sync::atomic::Ordering::SeqCst);
     let (fs, fj) = complete_session(&gw.base_url, &key, &session_id_str).await;
     assert_eq!(
         fs, 503,
@@ -1695,13 +1756,13 @@ async fn r10_transient_store_failure_reverts_to_open_and_retry_charges_once() {
 
     // Clear the transient fault and retry `/complete` WITHOUT re-uploading a chunk:
     // it succeeds and charges exactly once for the same bytes.
-    affords_toggle.store(false, std::sync::atomic::Ordering::SeqCst);
+    credit_toggle.store(false, std::sync::atomic::Ordering::SeqCst);
     let (rs, rj) = complete_session(&gw.base_url, &key, &session_id_str).await;
     assert_eq!(rs, 200, "the retried complete succeeds: {rj}");
     assert_eq!(rj["ok"], true, "the retry committed the assembled file");
     assert_eq!(
-        rj["charged_usd_micros"], 50,
-        "the retry charges exactly the byte count, once"
+        rj["charged_usd_micros"], CHARGE_FOR_50_BYTES,
+        "the retry charges the file, once"
     );
     assert_eq!(
         session_state_in_db(&gw.pool, session_id).await,
@@ -1853,7 +1914,7 @@ async fn r12_session_janitor_skips_a_bridged_assembling_session() {
     let session_id = Uuid::parse_str(created["session_id"].as_str().unwrap()).unwrap();
 
     // Model a post-reserve in-flight `/complete`: the session is `assembling` and has
-    // bridged to a reserved attempt that now owns the (renamed) file. Insert a minimal
+    // bridged to a reserved attempt that now owns the file. Insert a minimal
     // reserved attempt and stamp it on the session, then age the session past its TTL.
     let attempt_id = Uuid::now_v7();
     sqlx::query(
@@ -1878,6 +1939,8 @@ async fn r12_session_janitor_skips_a_bridged_assembling_session() {
     sqlx::query(
         "UPDATE cw_core.storage_upload_session \
             SET state = 'assembling', attempt_id = $2, \
+                completion_token = gen_random_uuid(), \
+                completion_lapses_at = now() + interval '1 minute', \
                 expires_at = now() - interval '1 hour' \
           WHERE id = $1",
     )
@@ -1889,7 +1952,7 @@ async fn r12_session_janitor_skips_a_bridged_assembling_session() {
 
     // Run the janitor: the bridged session past its TTL must NOT be expired, because
     // the attempt lifecycle owns its file now.
-    let summary = sweep_abandoned_sessions(&gw.pool, durable.path())
+    let summary = sweep_abandoned_sessions(&gw.pool, durable.path(), 3_600)
         .await
         .expect("janitor sweep");
     assert_eq!(
@@ -1906,14 +1969,13 @@ async fn r12_session_janitor_skips_a_bridged_assembling_session() {
 }
 
 // ---------------------------------------------------------------------------
-// R13 — `/complete` honours `Idempotency-Key`: a second `/complete` of the same
-// session under the same key replays the recorded terminal body (the request-replay
-// layer, consistent with single-shot POST /uploads), and a key reused for a
-// DIFFERENT session is a conflict.
+// R13 — `/complete` can be repeated at will: the session itself says what a repeated
+// request gets. An `Idempotency-Key` plays no part in it, so a client that derives its
+// key from the content can complete a second session for the same content.
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn r13_complete_honours_idempotency_key() {
+async fn r13_complete_is_repeatable_by_session_not_by_key() {
     let backend = Arc::new(StubBackend::new());
     let durable = tempfile::tempdir().expect("durable dir");
     let gw = BootedGateway::start_with_storage_config(
@@ -1931,202 +1993,55 @@ async fn r13_complete_honours_idempotency_key() {
     seed_funded_source(&gw.pool, tenant.operator_id).await;
     let key = issue_upload_key(&gw.pool, tenant.account_id).await;
 
+    // Two sessions for the same content, opened before either is stored.
     let content: Vec<u8> = (0..50u8).collect();
-    let (cs, created) = create_session(
-        &gw.base_url,
-        &key,
-        json!({ "sha256": sha256_hex(&content), "total_bytes": content.len() }),
-    )
-    .await;
-    assert_eq!(cs, 201, "session created: {created}");
-    let session_id = created["session_id"].as_str().unwrap().to_string();
-    for idx in 0..4u32 {
-        let slice = chunk_slice(&content, idx, TEST_CHUNK_BYTES);
-        let (ps, _) = put_chunk(&gw.base_url, &key, &session_id, idx, slice, None).await;
-        assert_eq!(ps, 200);
+    let mut sessions = Vec::new();
+    for _ in 0..2 {
+        let (cs, created) = create_session(
+            &gw.base_url,
+            &key,
+            json!({ "sha256": sha256_hex(&content), "total_bytes": content.len() }),
+        )
+        .await;
+        assert_eq!(cs, 201, "session created: {created}");
+        let session_id = created["session_id"].as_str().unwrap().to_string();
+        for idx in 0..4u32 {
+            let slice = chunk_slice(&content, idx, TEST_CHUNK_BYTES);
+            let (ps, _) = put_chunk(&gw.base_url, &key, &session_id, idx, slice, None).await;
+            assert_eq!(ps, 200);
+        }
+        sessions.push(session_id);
     }
 
-    let idem_key = format!("idem-{}", Uuid::now_v7().simple());
-
-    // First complete under the key: commits and records the terminal body.
-    let (s1, j1, replayed1) =
-        complete_with_idempotency(&gw.base_url, &key, &session_id, &idem_key).await;
-    assert_eq!(s1, 200, "first complete commits: {j1}");
-    assert_eq!(j1["ok"], true);
-    assert!(
-        !replayed1,
-        "the first complete is fresh, not a replay: {j1}"
-    );
-    let uri1 = j1["uri"].as_str().expect("uri").to_string();
-
-    // Second complete under the SAME key: replays the recorded terminal body verbatim
-    // (stamped Idempotent-Replayed), with no second provider POST.
-    let (s2, j2, replayed2) =
-        complete_with_idempotency(&gw.base_url, &key, &session_id, &idem_key).await;
-    assert_eq!(s2, 200, "the same-key complete replays: {j2}");
-    assert!(replayed2, "the replay is flagged Idempotent-Replayed: {j2}");
-    assert_eq!(j2["uri"].as_str().unwrap(), uri1, "the replay is verbatim");
-    assert_eq!(
-        backend.upload_count(),
-        1,
-        "no second provider POST on replay"
-    );
-
-    // The SAME key reused for a DIFFERENT session is a conflict (the request hash
-    // binds the concrete session path).
-    let other_content: Vec<u8> = (100..150u8).collect();
-    let (ocs, ocreated) = create_session(
-        &gw.base_url,
-        &key,
-        json!({ "sha256": sha256_hex(&other_content), "total_bytes": other_content.len() }),
-    )
-    .await;
-    assert_eq!(ocs, 201, "other session created: {ocreated}");
-    let other_session = ocreated["session_id"].as_str().unwrap().to_string();
-    for idx in 0..4u32 {
-        let slice = chunk_slice(&other_content, idx, TEST_CHUNK_BYTES);
-        let (ps, _) = put_chunk(&gw.base_url, &key, &other_session, idx, slice, None).await;
-        assert_eq!(ps, 200);
+    let mut answers = Vec::new();
+    for session_id in [&sessions[0], &sessions[0], &sessions[1]] {
+        let answer = reqwest::Client::new()
+            .post(format!(
+                "{}/api/v1/poe/uploads/sessions/{session_id}/complete",
+                gw.base_url
+            ))
+            .bearer_auth(&key)
+            .header("idempotency-key", sha256_hex(&content))
+            .send()
+            .await
+            .expect("send complete");
+        assert_eq!(answer.status(), 200);
+        answers.push(answer.json::<Value>().await.expect("json"));
     }
-    let (cs_conflict, jc, _) =
-        complete_with_idempotency(&gw.base_url, &key, &other_session, &idem_key).await;
-    assert_eq!(
-        cs_conflict, 409,
-        "the same key on a different session conflicts: {jc}"
-    );
-    assert_eq!(jc["code"], "idempotency-key-conflict");
-
-    gw.shutdown().await;
-}
-
-/// POST a session complete with an `Idempotency-Key`, returning (status, json,
-/// was-replayed).
-async fn complete_with_idempotency(
-    base: &str,
-    bearer: &str,
-    session_id: &str,
-    idempotency_key: &str,
-) -> (u16, Value, bool) {
-    let resp = reqwest::Client::new()
-        .post(format!(
-            "{base}/api/v1/poe/uploads/sessions/{session_id}/complete"
-        ))
-        .bearer_auth(bearer)
-        .header("idempotency-key", idempotency_key)
-        .send()
-        .await
-        .expect("send complete");
-    let status = resp.status().as_u16();
-    let replayed = resp
-        .headers()
-        .get("idempotent-replayed")
-        .is_some_and(|v| v == "true");
-    let text = resp.text().await.unwrap_or_default();
-    (
-        status,
-        serde_json::from_str(&text).unwrap_or(Value::Null),
-        replayed,
-    )
-}
-
-// ---------------------------------------------------------------------------
-// R14 — a non-final `/complete` outcome must NOT poison the idempotency key. A
-// client that calls `/complete` early (before every chunk is uploaded) with a key
-// gets `409 incomplete-upload`; that 409 is NOT stored under the key, so after the
-// client uploads the remaining chunks and retries `/complete` with the SAME key it
-// succeeds (`200`, charged once), rather than replaying the stale 409 forever.
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn r14_incomplete_complete_does_not_poison_the_idempotency_key() {
-    let backend = Arc::new(StubBackend::new());
-    let durable = tempfile::tempdir().expect("durable dir");
-    let gw = BootedGateway::start_with_storage_config(
-        storage_state(Arc::clone(&backend), durable.path()),
-        chunked_config(),
-        ONE_MICRO_PER_BYTE_FEMTO,
-    )
-    .await
-    .expect("boot");
-
-    let tenant = gw
-        .seed_tenant("cfm_", &["poe:create"], 10_000_000)
-        .await
-        .expect("tenant");
-    seed_funded_source(&gw.pool, tenant.operator_id).await;
-    let key = issue_upload_key(&gw.pool, tenant.account_id).await;
-
-    let content: Vec<u8> = (0..50u8).collect(); // 4 chunks at 16 bytes
-    let sha = Sha256::digest(&content).to_vec();
-    let (cs, created) = create_session(
-        &gw.base_url,
-        &key,
-        json!({ "sha256": sha256_hex(&content), "total_bytes": content.len() }),
-    )
-    .await;
-    assert_eq!(cs, 201, "session created: {created}");
-    let session_id = created["session_id"].as_str().unwrap().to_string();
-
-    // Upload only the first three of four chunks, then call `/complete` EARLY under a
-    // key. The precondition fails: 409 incomplete-upload, listing the missing index.
-    for idx in 0..3u32 {
-        let slice = chunk_slice(&content, idx, TEST_CHUNK_BYTES);
-        let (ps, _) = put_chunk(&gw.base_url, &key, &session_id, idx, slice, None).await;
-        assert_eq!(ps, 200);
-    }
-    let idem_key = format!("idem-{}", Uuid::now_v7().simple());
-    let (early_status, early_json, _) =
-        complete_with_idempotency(&gw.base_url, &key, &session_id, &idem_key).await;
-    assert_eq!(
-        early_status, 409,
-        "an early complete is incomplete-upload: {early_json}"
-    );
-    assert_eq!(early_json["code"], "incomplete-upload");
-
-    // Upload the remaining chunk and retry `/complete` with the SAME key. The 409 must
-    // NOT have been stored under the key, so this runs FRESH and commits — never a
-    // replayed 409.
-    let slice = chunk_slice(&content, 3, TEST_CHUNK_BYTES);
-    let (ps, _) = put_chunk(&gw.base_url, &key, &session_id, 3, slice, None).await;
-    assert_eq!(ps, 200);
-
-    let (retry_status, retry_json, replayed) =
-        complete_with_idempotency(&gw.base_url, &key, &session_id, &idem_key).await;
-    assert_eq!(
-        retry_status, 200,
-        "the same-key retry after uploading the rest commits, not a replayed 409: {retry_json}"
-    );
-    assert_eq!(retry_json["ok"], true);
-    assert!(
-        !replayed,
-        "the retry ran fresh (the 409 never poisoned the key): {retry_json}"
-    );
-    assert_eq!(
-        retry_json["charged_usd_micros"], 50,
-        "the logical file is charged exactly its byte count, once"
-    );
-
-    // Exactly one provider POST, one attempt, one committed receipt, one winc charge.
-    assert_eq!(backend.upload_count(), 1, "exactly one provider POST");
-    assert_eq!(count_attempts(&gw.pool, tenant.account_id, &sha).await, 1);
-    assert_eq!(
-        count_committed_uploads(&gw.pool, tenant.account_id, &sha).await,
-        1
-    );
-    assert_eq!(
-        count_winc_charges(&gw.pool, tenant.account_id, &sha).await,
-        1
-    );
+    assert_eq!(answers[0]["ok"], true, "body = {}", answers[0]);
+    assert_eq!(answers[0]["charged_usd_micros"], CHARGE_FOR_50_BYTES);
+    assert_eq!(answers[1], answers[0], "asking again repeats the outcome");
+    // The second session finds the content stored, and is charged nothing.
+    assert_eq!(answers[2]["uri"], answers[0]["uri"]);
+    assert_eq!(answers[2]["charged_usd_micros"], 0);
+    assert_eq!(backend.upload_count(), 1);
 
     gw.shutdown().await;
 }
 
 // ---------------------------------------------------------------------------
 // R15 — a fresh `/complete` reserves EXACTLY ONE rate token, not two. The
-// idempotency wrapper authorizes once and threads the resolved viewer + rate
-// decision into the inner body, so the full principal-resolve + account-status +
-// scope + rate-reserve chain runs once per request (matching the one token a
-// replayed `/complete` costs).
+// principal-resolve + account-status + scope + rate-reserve chain runs once per request.
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -2164,36 +2079,26 @@ async fn r15_fresh_complete_reserves_exactly_one_rate_token() {
         assert_eq!(ps, 200);
     }
 
-    // Measure tokens reserved by the create + 4 chunk PUTs, then by exactly one fresh
-    // `/complete`. A single `/complete` must move the meter by exactly 1: the prior
-    // double-authorize spent 2 per complete.
-    let before = rate_tokens_reserved(&gw.pool, key_id).await;
+    // A single `/complete` must cost exactly 1: the prior double-authorize spent 2.
+    reset_rate_tokens(&gw.pool, key_id).await;
     let (comp_status, comp_json) = complete_session(&gw.base_url, &key, &session_id).await;
     assert_eq!(comp_status, 200, "complete committed: {comp_json}");
-    let after = rate_tokens_reserved(&gw.pool, key_id).await;
-
-    assert_eq!(
-        after - before,
-        1,
-        "a fresh /complete reserves exactly one rate token (not two)"
-    );
+    // What a second request spends is added to what is left of the first.
+    let reserved = rate_tokens_reserved(&gw.pool, key_id).await;
+    assert_eq!(reserved, 1.0, "a fresh /complete costs one token");
 
     gw.shutdown().await;
 }
 
 // ---------------------------------------------------------------------------
-// R16 — a POST-RESERVE store failure during `/complete` must NOT revert the session
-// to a vanished-file `open` (the attempt already renamed the assembling file to its
-// `.stage` path). Instead the `/complete` BRIDGES to the live reserved attempt
-// (`accepted` + attempt_id) so the client polls the attempt for the terminal outcome,
-// the logical file is charged exactly once, and a re-`complete` replays the same
-// accepted bridge. (Pre-fix, the `load_live_attempt`-errored / no-bridge path could
-// revert the session to an `open` state pointing at the renamed-away file, so a retry
-// 500'd until TTL.)
+// R16 — a store failure during `/complete`, once the attempt is reserved, leaves the upload
+// with that attempt: the response is `accepted` with the attempt to poll, the content stays on
+// disk for it to send, the logical file is charged exactly once, and a repeated `/complete`
+// says the same.
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn r16_post_reserve_failure_bridges_not_reverts_to_vanished_file() {
+async fn r16_a_failure_after_the_reserve_leaves_the_upload_to_its_attempt() {
     let (stub, upload_toggle) = StubBackend::with_upload_toggle();
     let backend = Arc::new(stub);
     let durable = tempfile::tempdir().expect("durable dir");
@@ -2229,18 +2134,7 @@ async fn r16_post_reserve_failure_bridges_not_reverts_to_vanished_file() {
         assert_eq!(ps, 200);
     }
 
-    // The assembling file exists before the failing complete.
-    let assembling = durable
-        .path()
-        .join(format!("{}.assembling", session_id.simple()));
-    assert!(
-        assembling.exists(),
-        "the assembling file exists pre-complete"
-    );
-
-    // Inject a POST-RESERVE transient fault: the attempt reserves (renaming the file to
-    // its `.stage` path), then the POST fails Unavailable. The route must NOT revert the
-    // session to a vanished-file `open`; it BRIDGES to the live reserved attempt.
+    // The attempt is reserved, then the POST fails Unavailable.
     upload_toggle.store(true, std::sync::atomic::Ordering::SeqCst);
     let (fs, fj) = complete_session(&gw.base_url, &key, &session_id_str).await;
     assert_eq!(fs, 200, "the failing-POST complete bridges, not 500s: {fj}");
@@ -2250,29 +2144,22 @@ async fn r16_post_reserve_failure_bridges_not_reverts_to_vanished_file() {
     );
     let bridged_attempt = fj["attempt_id"].as_str().expect("attempt_id").to_string();
 
-    // The attempt was reserved and owns the renamed file; the assembling-path file is
-    // gone (renamed to `.stage`). The session is `completed` (bridged), NEVER reverted
-    // to a vanished-file `open`.
     assert_eq!(
         count_attempts(&gw.pool, tenant.account_id, &sha).await,
         1,
         "the attempt was reserved by the failing complete"
     );
-    assert!(
-        !assembling.exists(),
-        "the assembling file was renamed to the attempt's .stage path"
-    );
     assert_eq!(
         session_state_in_db(&gw.pool, session_id).await,
         "completed",
-        "the session bridged (completed), NOT reverted to a vanished-file open"
+        "the session bridged (completed), NOT given back to its client"
     );
 
     // The reserve already appended exactly one believed-winc charge keyed on that
     // attempt id; the failed POST and the bridge did not double-charge or open a second
     // attempt.
-    let attempt_in_db: Uuid = sqlx::query_scalar(
-        "SELECT id FROM cw_core.storage_upload_attempt \
+    let (attempt_in_db, content_path): (Uuid, String) = sqlx::query_as(
+        "SELECT id, staged_path FROM cw_core.storage_upload_attempt \
          WHERE account_id = $1 AND backend = $2 AND sha256 = $3",
     )
     .bind(tenant.account_id)
@@ -2285,6 +2172,10 @@ async fn r16_post_reserve_failure_bridges_not_reverts_to_vanished_file() {
         attempt_in_db.to_string(),
         bridged_attempt,
         "the session bridged to the one reserved attempt"
+    );
+    assert_eq!(
+        std::fs::read(&content_path).expect("the content is there for the attempt"),
+        content,
     );
     assert_eq!(
         count_winc_charges(&gw.pool, tenant.account_id, &sha).await,
@@ -2324,7 +2215,7 @@ async fn r16_post_reserve_failure_bridges_not_reverts_to_vanished_file() {
 // R17 — a second `/complete` arriving on an `assembling` session whose attempt is
 // already reserved BRIDGES to that attempt (`accepted`), rather than returning a
 // permanent `409 incomplete-upload`. This is the in-flight-finalisation case: the
-// first `/complete` is mid-store (attempt reserved, file renamed) and a retry/poll
+// first `/complete` is mid-store (attempt reserved) and a retry/poll
 // must pick up the live attempt.
 // ---------------------------------------------------------------------------
 
@@ -2360,8 +2251,6 @@ async fn r17_second_complete_on_assembling_session_bridges_to_the_attempt() {
 
     // Model an in-flight `/complete` mid-store: the session is `assembling` and a
     // reserved attempt for its content already exists (the file is the attempt's now).
-    // The attempt_id is left UNSET on the session, forcing the route through the
-    // load_live_attempt bridge lookup (the strictest path).
     let attempt_id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO cw_core.storage_upload_attempt \
@@ -2384,10 +2273,13 @@ async fn r17_second_complete_on_assembling_session_bridges_to_the_attempt() {
     .expect("insert reserved attempt");
     sqlx::query(
         "UPDATE cw_core.storage_upload_session \
-            SET state = 'assembling', attempt_id = NULL \
+            SET state = 'assembling', attempt_id = $2, \
+                completion_token = gen_random_uuid(), \
+                completion_lapses_at = now() + interval '1 minute' \
           WHERE id = $1",
     )
     .bind(session_id)
+    .bind(attempt_id)
     .execute(&gw.pool)
     .await
     .expect("set the session assembling");

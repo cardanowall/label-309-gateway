@@ -11,6 +11,8 @@
 //!
 //! It needs no database: it exercises only the source's fetch path.
 
+use gateway_core::chain::egress::ChainEgress;
+use gateway_core::chain::gateway::ProviderKind;
 use gateway_core::chain::params::{KoiosParamsSource, Network, ProtocolParamsSource};
 
 /// A keyless preprod fetch returns a plausible current epoch and non-trivial fee
@@ -22,7 +24,8 @@ async fn keyless_preprod_round_trip() {
         return;
     }
 
-    let source = KoiosParamsSource::new(Default::default()).expect("build Koios source");
+    let egress = ChainEgress::unlimited(Network::Preprod).provider(ProviderKind::Koios);
+    let source = KoiosParamsSource::new(Default::default(), egress).expect("build Koios source");
 
     let epoch = source
         .current_epoch(Network::Preprod)

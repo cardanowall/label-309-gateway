@@ -466,6 +466,26 @@ fn replacement_request(utxos: Vec<Utxo>, must_spend: Vec<Utxo>) -> BuildRequest 
     }
 }
 
+/// A record longer than the whole transaction may be is refused from its length:
+/// the reported size is the record's own, not that of a transaction assembled
+/// around it.
+#[test]
+fn a_record_longer_than_a_transaction_is_refused_before_it_is_encoded() {
+    let mut request = replacement_request(vec![utxo(0x11, 0, 6_000_000)], Vec::new());
+    request.record_bytes = materialise_record(1_000_000);
+    let err = build_poe_tx(&request).expect_err("the record cannot fit");
+    assert!(
+        matches!(
+            err,
+            BuildError::TxTooLarge {
+                size: 1_000_000,
+                max: 16_384
+            }
+        ),
+        "{err:?}"
+    );
+}
+
 /// Value conservation must hold for any selection: the inputs the build spent
 /// sum to the fee plus any change. Looks each selected input up in the union of
 /// the candidate and forced sets.

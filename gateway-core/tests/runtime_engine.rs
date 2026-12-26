@@ -886,6 +886,70 @@ async fn concurrent_claimers_never_double_run() {
     );
 }
 
+/// Runs until told to stop when the payload says so, and otherwise ends at once.
+struct WaitingHandler {
+    stop: Arc<tokio::sync::Notify>,
+}
+
+impl JobHandler for WaitingHandler {
+    async fn handle(&self, ctx: JobContext) -> JobOutcome {
+        if ctx.payload["waits"] == true {
+            self.stop.notified().await;
+        }
+        JobOutcome::Complete
+    }
+}
+
+/// A job that takes long occupies its own slot, and the rest of the queue goes through the
+/// others.
+#[tokio::test]
+async fn a_long_job_does_not_hold_up_its_queue() {
+    let pool = pool().await;
+    let queue = unique_queue("long-job");
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let rt = Arc::new(
+        Runtime::builder(pool.clone())
+            .worker_id("worker")
+            .queue_policy(QueuePolicy::standard(
+                queue.clone(),
+                1,
+                Backoff::Fixed { base_secs: 1 },
+                30,
+                2,
+            ))
+            .poll_interval(Duration::from_millis(50))
+            .handler(queue.clone(), WaitingHandler { stop: stop.clone() })
+            .build()
+            .await
+            .expect("build runtime"),
+    );
+    for payload in [json!({ "waits": true }), json!({}), json!({}), json!({})] {
+        enqueue(&pool, &queue, &payload, EnqueueOptions::default())
+            .await
+            .unwrap();
+    }
+
+    let running = tokio::spawn({
+        let rt = rt.clone();
+        async move { rt.run().await }
+    });
+    wait_until(
+        &pool,
+        &queue,
+        JobState::Completed,
+        3,
+        Duration::from_secs(20),
+    )
+    .await;
+    assert_eq!(count_in_state(&pool, &queue, JobState::Running).await, 1);
+
+    // A shutdown still waits for the job that is running.
+    rt.shutdown();
+    stop.notify_one();
+    running.await.expect("join").expect("clean shutdown");
+    assert_eq!(count_in_state(&pool, &queue, JobState::Completed).await, 4);
+}
+
 // ---------------------------------------------------------------------------
 // Stale-worker fencing: reclaim + exactly-once.
 // ---------------------------------------------------------------------------
@@ -908,10 +972,10 @@ async fn stale_worker_is_fenced_after_reclaim() {
     assert_eq!(job1.id, id.0);
 
     // Let the lease (1s) expire, then sweep: the job is re-availed, attempts
-    // unchanged (the claim already counted it).
+    // unchanged (the claim already counted it). A sweep covers every queue, so the
+    // runtime of a neighbouring test may have reclaimed this job a moment earlier.
     tokio::time::sleep(Duration::from_millis(1300)).await;
-    let report = sweep_once(&pool).await.unwrap();
-    assert_eq!(report.reclaimed, 1, "expired-lease job was reclaimed");
+    sweep_once(&pool).await.unwrap();
     let reclaimed = claim::get_job(&pool, id.0).await.unwrap().unwrap();
     assert_eq!(reclaimed.state, JobState::Available, "reclaim re-avails");
     assert_eq!(

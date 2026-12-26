@@ -19,9 +19,10 @@
 //!     a same-key retry replays the journalled conversion (never a second
 //!     signed transfer), and reusing the key with different parameters is
 //!     refused.
-//!   - A registration failure leaves a retryable `submitted` row; the register
-//!     route retries FORWARD (no second broadcast of an already-submitted
-//!     transfer, never a re-sign).
+//!   - A registration failure leaves a `submitted` row, which the credit reconcile
+//!     loop and the register route take FORWARD (no second broadcast of a transfer
+//!     the network knows, never a re-sign) until the credit has landed or the
+//!     transfer can no longer be mined.
 //!   - An unaffordable amount is refused BEFORE signing: no journal row, no
 //!     broadcast.
 //!   - Operator B cannot top up, list, or retry operator A's conversions (404,
@@ -39,7 +40,7 @@ use std::sync::{Arc, Mutex};
 use age::secrecy::SecretString;
 use ans104::{Ans104Signer, ArweaveJwkSigner};
 use axum::body::{to_bytes, Body};
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{Request, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -47,6 +48,7 @@ use chrono::Duration;
 use gateway_core::api::control::credential::mint_root_credential;
 use gateway_core::api::control::{ControlConfig, ControlFundingKey, ControlState, ControlStorage};
 use gateway_core::api::{control_router, DefaultStorageScope, DefaultWalletScope};
+use gateway_core::storage::{settle_topups, ArweaveNodeClient, TurboPaymentClient};
 use gateway_core::testsupport::TestDb;
 use gateway_core::wallet::config::Network;
 use gateway_core::wallet::keyring::{arweave_address, unlock, UnlockedKeyring};
@@ -111,11 +113,25 @@ fn unlocked_keyring() -> Arc<UnlockedKeyring> {
 // ---------------------------------------------------------------------------
 
 /// The scripted fake Arweave node: a settable wallet balance and a journal of
-/// every transaction POSTed to it.
+/// every transaction POSTed to it. It refuses one it has already, as a node does once
+/// the transaction is in a block.
 #[derive(Clone)]
 struct FakeNode {
     balance: Arc<Mutex<String>>,
     posted: Arc<Mutex<Vec<Value>>>,
+    post: OnPost,
+}
+
+/// What happens to a transaction the fake node is sent.
+#[derive(Clone)]
+enum OnPost {
+    Taken,
+    /// It is taken, and the answer is lost.
+    TakenWithoutAnAnswer,
+    /// It never arrives.
+    Lost,
+    /// It is taken, and somebody else sees the top-up through in the meantime.
+    CreditedMeanwhile(sqlx::PgPool),
 }
 
 impl FakeNode {
@@ -123,7 +139,12 @@ impl FakeNode {
         Self {
             balance: Arc::new(Mutex::new(balance.to_string())),
             posted: Arc::new(Mutex::new(Vec::new())),
+            post: OnPost::Taken,
         }
+    }
+
+    fn knows(&self, id: &str) -> bool {
+        self.posted_txs().iter().any(|tx| tx["id"] == id)
     }
 
     fn posted_txs(&self) -> Vec<Value> {
@@ -146,8 +167,35 @@ fn fake_node_router(node: FakeNode) -> Router {
             "/tx",
             post(
                 |State(n): State<FakeNode>, Json(v): Json<Value>| async move {
-                    n.posted.lock().unwrap().push(v);
-                    StatusCode::OK
+                    if n.knows(v["id"].as_str().unwrap()) {
+                        return StatusCode::BAD_REQUEST;
+                    }
+                    if !matches!(n.post, OnPost::Lost) {
+                        n.posted.lock().unwrap().push(v);
+                    }
+                    match n.post {
+                        OnPost::Taken => StatusCode::OK,
+                        OnPost::TakenWithoutAnAnswer | OnPost::Lost => StatusCode::GATEWAY_TIMEOUT,
+                        OnPost::CreditedMeanwhile(pool) => {
+                            sqlx::query("UPDATE cw_core.storage_topup SET status = 'credited'")
+                                .execute(&pool)
+                                .await
+                                .expect("see the top-up through");
+                            StatusCode::OK
+                        }
+                    }
+                },
+            ),
+        )
+        .route(
+            "/tx/{id}/status",
+            get(
+                |State(n): State<FakeNode>, Path(id): Path<String>| async move {
+                    if n.knows(&id) {
+                        StatusCode::ACCEPTED
+                    } else {
+                        StatusCode::NOT_FOUND
+                    }
                 },
             ),
         )
@@ -164,8 +212,10 @@ enum FundReply {
     /// 200 with a creditedTransaction verdict: the credit landed, and the row
     /// settles to terminal `credited` with its winc journalled.
     Credited,
-    /// A 503 (the service cannot see the transfer yet).
+    /// A 503: the service has nothing to say of the transfer.
     Unavailable,
+    /// A 404: the service does not find the transfer.
+    Unknown,
 }
 
 /// The scripted fake Turbo payment service: the deposit-address info document,
@@ -197,8 +247,12 @@ fn fake_payment_router(payment: FakePayment) -> Router {
             get(|| async { Json(json!({ "addresses": { "arweave": deposit_address() } })) }),
         )
         .route(
+            "/v1/price/bytes/{bytes}",
+            get(|| async { Json(json!({ "winc": "1073741824000" })) }),
+        )
+        .route(
             "/v1/account/balance/arweave",
-            get(|| async { Json(json!({ "winc": "777000", "fundable_bytes": 4096 })) }).post(
+            get(|| async { Json(json!({ "winc": "777000" })) }).post(
                 |State(p): State<FakePayment>, Json(v): Json<Value>| async move {
                     p.registrations.lock().unwrap().push(v.clone());
                     let reply = p
@@ -228,7 +282,11 @@ fn fake_payment_router(payment: FakePayment) -> Router {
                         ),
                         FundReply::Unavailable => (
                             StatusCode::SERVICE_UNAVAILABLE,
-                            Json(json!({ "error": "tx not found yet" })),
+                            Json(json!({ "error": "try again later" })),
+                        ),
+                        FundReply::Unknown => (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({ "error": "transaction not found" })),
                         ),
                     }
                 },
@@ -422,7 +480,7 @@ async fn the_operator_balance_reports_live_ar_and_winc() {
     assert_eq!(w["ar_balance_error"], Value::Null);
     assert_eq!(w["turbo"]["available"], true);
     assert_eq!(w["turbo"]["winc"], "777000");
-    assert_eq!(w["turbo"]["fundable_bytes"], 4096);
+    assert_eq!(w["turbo"]["fundable_bytes"], 777);
     assert_eq!(w["source"]["source_id"], source_id.to_string());
     assert_eq!(w["source"]["status"], "active");
 
@@ -575,6 +633,310 @@ async fn a_registration_failure_stays_submitted_and_retries_forward() {
         registrations[0]["tx_id"], registrations[1]["tx_id"],
         "the retry registers the SAME transaction, never a re-sign"
     );
+}
+
+/// The console of an operator whose source is funded through `node` and `payment`.
+struct Console {
+    db: TestDb,
+    router: Router,
+    tenant: Tenant,
+    source: Uuid,
+    node: ArweaveNodeClient,
+    payment: TurboPaymentClient,
+}
+
+impl Console {
+    async fn open(node: &FakeNode, payment: &FakePayment) -> Self {
+        Self::open_on(TestDb::fresh().await.expect("fresh db"), node, payment).await
+    }
+
+    async fn open_on(db: TestDb, node: &FakeNode, payment: &FakePayment) -> Self {
+        let node = serve(fake_node_router(node.clone())).await;
+        let payment = serve(fake_payment_router(payment.clone())).await;
+        let router = control_router(turbo_state(db.pool.clone(), &node, &payment));
+        let tenant = provision_tenant(&router, &db.pool, "a").await;
+        let source = register_held_source(&router, &tenant.root_secret, "turbo").await;
+        Self {
+            db,
+            router,
+            tenant,
+            source,
+            node: ArweaveNodeClient::new(node).expect("node client"),
+            payment: TurboPaymentClient::new(payment).expect("payment client"),
+        }
+    }
+
+    /// Convert some AR, and return the state the top-up is left in.
+    async fn top_up(&self) -> Value {
+        let (status, body) = call(
+            &self.router,
+            "POST",
+            "/control/v1/storage/top-up",
+            Some(&self.tenant.operator_token),
+            Some(json!({ "ar_amount_winston": "1000000000", "idempotency_key": "one" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "body = {body}");
+        body["status"].clone()
+    }
+
+    /// Take the top-up forward by hand, and return the state it is left in.
+    async fn register(&self) -> Value {
+        let id: Uuid = sqlx::query_scalar("SELECT id FROM cw_core.storage_topup")
+            .fetch_one(&self.db.pool)
+            .await
+            .expect("the top-up");
+        let path = format!("/control/v1/storage/top-ups/{id}/register");
+        let token = Some(self.tenant.operator_token.as_str());
+        let (status, body) = call(&self.router, "POST", &path, token, None).await;
+        assert_eq!(status, StatusCode::OK, "body = {body}");
+        body["status"].clone()
+    }
+
+    /// What the reconcile loop does with each pass. Returns the state it leaves.
+    async fn settle(&self) -> String {
+        settle_topups(&self.db.pool, &self.node, &self.payment, self.source)
+            .await
+            .expect("settle the top-ups");
+        self.state().await
+    }
+
+    async fn state(&self) -> String {
+        sqlx::query_scalar("SELECT status FROM cw_core.storage_topup")
+            .fetch_one(&self.db.pool)
+            .await
+            .expect("state")
+    }
+
+    async fn is_a_day_older(&self) {
+        sqlx::query(
+            "UPDATE cw_core.storage_topup SET created_at = created_at - interval '25 hours'",
+        )
+        .execute(&self.db.pool)
+        .await
+        .expect("age the top-up");
+    }
+}
+
+/// The transfer is irreversible, so it is written down before it is sent. One that cannot be
+/// is not sent, neither at first nor with a retry.
+#[tokio::test]
+async fn a_transfer_that_cannot_be_audited_is_not_sent() {
+    let node = FakeNode {
+        post: OnPost::Lost,
+        ..FakeNode::new("9000000000000")
+    };
+    let payment = FakePayment::new(vec![FundReply::Unavailable]);
+    let mut console = Console::open(&node, &payment).await;
+    let request = json!({ "ar_amount_winston": "1000000000", "idempotency_key": "one" });
+    let refuse = "ALTER TABLE cw_core.admin_audit ADD CONSTRAINT refuse CHECK (false) NOT VALID";
+    let accept = "ALTER TABLE cw_core.admin_audit DROP CONSTRAINT refuse";
+    let token = console.tenant.operator_token.clone();
+    let ask = async |router: &Router, path: &str| {
+        let (status, _) = call(router, "POST", path, Some(&token), Some(request.clone())).await;
+        status
+    };
+
+    let top_up = "/control/v1/storage/top-up";
+    sqlx::query(refuse).execute(&console.db.pool).await.unwrap();
+    let status = ask(&console.router, top_up).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    let recorded: i64 = sqlx::query_scalar("SELECT count(*) FROM cw_core.storage_topup")
+        .fetch_one(&console.db.pool)
+        .await
+        .expect("count the top-ups");
+    assert_eq!(recorded, 0);
+
+    // The node never got the first transfer. From here on one arrives.
+    sqlx::query(accept).execute(&console.db.pool).await.unwrap();
+    assert_eq!(console.top_up().await, "submit_failed");
+    let node = FakeNode::new("9000000000000");
+    let node_url = serve(fake_node_router(node.clone())).await;
+    let payment_url = serve(fake_payment_router(payment.clone())).await;
+    console.router = control_router(turbo_state(
+        console.db.pool.clone(),
+        &node_url,
+        &payment_url,
+    ));
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM cw_core.storage_topup")
+        .fetch_one(&console.db.pool)
+        .await
+        .expect("the top-up");
+    let register = format!("/control/v1/storage/top-ups/{id}/register");
+    sqlx::query(refuse).execute(&console.db.pool).await.unwrap();
+    for path in [top_up, &register] {
+        let status = ask(&console.router, path).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{path}");
+        assert!(node.posted_txs().is_empty(), "{path}");
+    }
+    sqlx::query(accept).execute(&console.db.pool).await.unwrap();
+    assert_eq!(ask(&console.router, &register).await, StatusCode::OK);
+    assert_eq!(node.posted_txs().len(), 1);
+}
+
+/// A top-up is seen through to the credit by the reconcile loop alone, whatever was
+/// unreachable when it was made. A transfer the network has is not sent to it again: a node
+/// refuses that, and the credit would never be asked for.
+#[tokio::test]
+async fn an_unfinished_top_up_is_seen_through_in_the_background() {
+    let node = FakeNode {
+        post: OnPost::TakenWithoutAnAnswer,
+        ..FakeNode::new("9000000000000")
+    };
+    let payment = FakePayment::new(vec![
+        FundReply::Unavailable,
+        FundReply::Pending,
+        FundReply::Credited,
+    ]);
+    let console = Console::open(&node, &payment).await;
+    assert_eq!(console.top_up().await, "submit_failed");
+
+    assert_eq!(console.settle().await, "submitted");
+    assert_eq!(console.settle().await, "registered");
+    assert_eq!(console.settle().await, "credited");
+    assert_eq!(node.posted_txs().len(), 1);
+}
+
+/// A transfer names a recent block and cannot be mined long after it. One the network still
+/// does not know by then is over, and the operator is told so instead of waiting for it.
+#[tokio::test]
+async fn a_transfer_that_never_reached_the_network_expires() {
+    let node = FakeNode {
+        post: OnPost::Lost,
+        ..FakeNode::new("9000000000000")
+    };
+    let payment = FakePayment::new(vec![FundReply::Unavailable, FundReply::Unknown]);
+    let console = Console::open(&node, &payment).await;
+    assert_eq!(console.top_up().await, "submit_failed");
+    assert_eq!(console.settle().await, "submit_failed");
+    console.is_a_day_older().await;
+    // The payment service follows the chain on its own, so it is heard first.
+    assert_eq!(console.settle().await, "submit_failed");
+    assert_eq!(console.settle().await, "expired");
+}
+
+/// A node that cannot find the transfer is no proof that it was not mined. An operator who is
+/// told so makes another, and the funds move twice.
+#[tokio::test]
+async fn a_transfer_only_the_payment_service_knows_does_not_expire() {
+    let node = FakeNode {
+        post: OnPost::Lost,
+        ..FakeNode::new("9000000000000")
+    };
+    let payment = FakePayment::new(vec![FundReply::Credited]);
+    let console = Console::open(&node, &payment).await;
+    assert_eq!(console.top_up().await, "submit_failed");
+    console.is_a_day_older().await;
+    assert_eq!(console.settle().await, "credited");
+}
+
+/// One the network knows is waited for, however old it is.
+#[tokio::test]
+async fn a_transfer_the_network_knows_does_not_expire() {
+    let node = FakeNode::new("9000000000000");
+    let payment = FakePayment::new(vec![FundReply::Unavailable, FundReply::Unavailable]);
+    let console = Console::open(&node, &payment).await;
+    assert_eq!(console.top_up().await, "submitted");
+    console.is_a_day_older().await;
+    assert_eq!(console.settle().await, "submitted");
+    assert_eq!(console.settle().await, "registered");
+}
+
+/// A transfer the payment service had accepted, and no longer finds, is asked for on the
+/// network again. It would otherwise stay `registered` for good.
+#[tokio::test]
+async fn a_transfer_the_payment_service_loses_is_followed_up() {
+    let node = FakeNode::new("9000000000000");
+    let payment = FakePayment::new(vec![
+        FundReply::Pending,
+        FundReply::Unknown,
+        FundReply::Pending,
+        FundReply::Unknown,
+        FundReply::Unknown,
+    ]);
+    let console = Console::open(&node, &payment).await;
+    assert_eq!(console.top_up().await, "registered");
+    assert_eq!(console.settle().await, "submitted");
+    assert_eq!(console.settle().await, "registered");
+    assert_eq!(node.posted_txs().len(), 1);
+
+    node.posted.lock().unwrap().clear();
+    console.is_a_day_older().await;
+    assert_eq!(console.settle().await, "submitted");
+    assert_eq!(console.settle().await, "expired");
+}
+
+/// A transfer that was given up on turns out to be credited. The balance may have been
+/// corrected by it already, so it is not added a second time.
+#[tokio::test]
+async fn the_credit_of_an_expired_top_up_is_left_to_the_reconciliation() {
+    for network_knows_it in [false, true] {
+        let node = FakeNode::new("9000000000000");
+        let payment = FakePayment::new(vec![
+            FundReply::Unknown,
+            FundReply::Unknown,
+            FundReply::Unavailable,
+            FundReply::Pending,
+            FundReply::Credited,
+        ]);
+        let console = Console::open(&node, &payment).await;
+        assert_eq!(console.top_up().await, "submitted");
+        let sent = std::mem::take(&mut *node.posted.lock().unwrap());
+        console.is_a_day_older().await;
+        assert_eq!(console.settle().await, "expired");
+
+        if network_knows_it {
+            *node.posted.lock().unwrap() = sent;
+        }
+        assert_eq!(console.register().await, "expired");
+        assert_eq!(console.register().await, "registered");
+        assert_eq!(console.register().await, "credited");
+        let journalled: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM cw_core.storage_credit_ledger WHERE kind = 'topup'",
+        )
+        .fetch_one(&console.db.pool)
+        .await
+        .expect("the journal");
+        assert_eq!(journalled, 0);
+    }
+}
+
+/// The transfer goes to the provider that this gateway stores with. It buys nothing for a
+/// source of another one.
+#[tokio::test]
+async fn a_source_of_another_provider_is_not_topped_up() {
+    let node = FakeNode::new("9000000000000");
+    let console = Console::open(&node, &FakePayment::new(vec![])).await;
+    let other = register_held_source(&console.router, &console.tenant.root_secret, "arlocal").await;
+    let (status, body) = call(
+        &console.router,
+        "POST",
+        "/control/v1/storage/top-up",
+        Some(&console.tenant.operator_token),
+        Some(json!({
+            "ar_amount_winston": "1000000000",
+            "idempotency_key": "one",
+            "funding_source_id": other,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body = {body}");
+    assert!(node.posted_txs().is_empty());
+}
+
+/// Two may work on a top-up at once. The one that is late does not take it back to where it
+/// has found it, which would journal the credit a second time.
+#[tokio::test]
+async fn a_late_step_does_not_take_a_top_up_back() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let node = FakeNode {
+        post: OnPost::CreditedMeanwhile(db.pool.clone()),
+        ..FakeNode::new("9000000000000")
+    };
+    let payment = FakePayment::new(vec![]);
+    let console = Console::open_on(db, &node, &payment).await;
+    assert_eq!(console.top_up().await, "credited");
+    assert!(payment.registered().is_empty());
 }
 
 /// A register poll whose verdict is `creditedTransaction` settles the

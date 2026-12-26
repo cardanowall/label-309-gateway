@@ -17,10 +17,13 @@ use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use chrono::Duration;
 use gateway_core::api::control::credential::{
-    mint_root_credential, resolve_access_token, resolve_root_credential,
+    mint_operator_token, mint_root_credential, resolve_access_token, resolve_root_credential,
+    revoke_access_token,
 };
+use gateway_core::api::control::keys::{create_key, revoke_key};
 use gateway_core::api::control::{ControlConfig, ControlState};
 use gateway_core::api::{control_router, ApiConfig, AppState};
+use gateway_core::ledger::account::ScopedChange;
 use gateway_core::testsupport::TestDb;
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -306,6 +309,55 @@ async fn a_targeted_token_revoke_kills_one_token_without_affecting_siblings() {
     );
 }
 
+/// Of two revocations at the same time one changes something, and only that one is told, and
+/// audited, as a change.
+#[tokio::test]
+async fn a_second_revocation_that_waited_for_the_first_changes_nothing() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let pool = &db.pool;
+    let op = seed_operator(pool).await;
+    let account = seed_account(pool, op).await;
+    let root = mint_root_credential(pool, op, PREFIX, None)
+        .await
+        .expect("mint root");
+    let token = mint_operator_token(pool, op, PREFIX, Duration::hours(1), root.id)
+        .await
+        .expect("mint token")
+        .minted
+        .id;
+    let scopes = ["poe:read".to_string()];
+    let key = create_key(pool, op, account, PREFIX, &scopes, None, None, root.id)
+        .await
+        .expect("create key")
+        .key_id;
+
+    let mut first = pool.begin().await.expect("begin");
+    let changed = [
+        revoke_key(&mut *first, op, account, key).await,
+        revoke_access_token(&mut *first, op, token).await,
+    ];
+    let second = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            let changes = tokio::join!(
+                revoke_key(&pool, op, account, key),
+                revoke_access_token(&pool, op, token),
+            );
+            [changes.0, changes.1]
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!second.is_finished(), "the second waits for the first");
+    first.commit().await.expect("commit");
+
+    for change in changed {
+        assert_eq!(change.expect("revoke"), ScopedChange::Changed);
+    }
+    for change in second.await.expect("the second revocation") {
+        assert_eq!(change.expect("revoke"), ScopedChange::Unchanged);
+    }
+}
+
 #[tokio::test]
 async fn revoking_an_operator_token_cascades_to_the_account_tokens_it_minted() {
     let db = TestDb::fresh().await.expect("fresh db");
@@ -452,113 +504,131 @@ async fn revoking_a_root_credential_cascades_to_its_whole_chain() {
     assert!(revoked_row["revoked_at"].is_string());
 }
 
+/// Open a rotation by presenting `root`, and return the answer.
+async fn rotate_root(router: &axum::Router, root: &str) -> (StatusCode, Value) {
+    let path = "/control/v1/operator/root/rotate";
+    call(router, "POST", path, Some(root), Some(json!({}))).await
+}
+
+/// Commit a rotation by presenting `root`, and return the answer.
+async fn commit_rotation(router: &axum::Router, root: &str) -> (StatusCode, Value) {
+    let path = "/control/v1/operator/root/rotate/commit";
+    call(router, "POST", path, Some(root), None).await
+}
+
+/// The successor's secret is shown once, so the root it replaces works until the successor
+/// itself says that it has arrived. A rotation whose answer was lost is simply made again.
 #[tokio::test]
-async fn rotate_root_mints_a_working_successor_and_kills_the_old_chain() {
+async fn a_root_is_replaced_once_its_successor_has_arrived() {
     let db = TestDb::fresh().await.expect("fresh db");
     let op = seed_operator(&db.pool).await;
     let account = seed_account(&db.pool, op).await;
-    let old_root = mint_root_credential(&db.pool, op, PREFIX, Some("v1"))
+    let old_root = mint_root_credential(&db.pool, op, PREFIX, Some("vault"))
         .await
         .expect("mint root");
     let router = control_router(control_state(db.pool.clone()));
+    let is_live = async |secret: &str| {
+        let root = resolve_root_credential(&db.pool, secret).await.unwrap();
+        let token = resolve_access_token(&db.pool, secret).await.unwrap();
+        root.is_some() || token.is_some()
+    };
+    let (_, op_token) = mint_operator_token_via_route(&router, &old_root.secret).await;
+    let (_, account_token) =
+        mint_account_token_via_route(&router, &op_token, account, &["account:read"]).await;
 
-    let (_, op_tok_secret) = mint_operator_token_via_route(&router, &old_root.secret).await;
-    let (_, acct_tok_secret) =
-        mint_account_token_via_route(&router, &op_tok_secret, account, &["account:read"]).await;
+    // The first answer is lost. What it carried is withdrawn when the root rotates again.
+    let (status, lost) = rotate_root(&router, &old_root.secret).await;
+    assert_eq!(status, StatusCode::CREATED, "rotate: {lost}");
+    assert!(is_live(&old_root.secret).await && is_live(&account_token).await);
+    let (status, answer) = rotate_root(&router, &old_root.secret).await;
+    assert_eq!(status, StatusCode::CREATED, "rotate: {answer}");
+    assert_eq!(answer["takes_over_from"], json!(old_root.id));
+    assert_eq!(answer["withdrawn_credential_id"], lost["credential_id"]);
+    assert!(!is_live(lost["secret"].as_str().unwrap()).await);
 
-    // Rotate: the presented (only) root is replaced atomically — the
-    // last-live-root guard does not apply because the successor is minted in
-    // the same transaction.
-    let (status, body) = call(
-        &router,
-        "POST",
-        "/control/v1/operator/root/rotate",
-        Some(&old_root.secret),
-        Some(json!({ "label": "v2" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "rotate: {body}");
-    assert_eq!(body["revoked_credential_id"], json!(old_root.id));
-    assert_eq!(body["operator_id"], json!(op));
-    let new_secret = body["secret"].as_str().expect("successor secret");
-    let new_id = body["credential_id"]
-        .as_str()
-        .and_then(|s| Uuid::parse_str(s).ok())
-        .expect("successor id");
-    assert_ne!(new_id, old_root.id);
+    // The successor works beside the old root, which only the successor can retire. It has no
+    // successor of its own before that.
+    let new_root = answer["secret"].as_str().unwrap();
+    let (_, new_op_token) = mint_operator_token_via_route(&router, new_root).await;
+    let (status, refused) = rotate_root(&router, new_root).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(refused["code"], json!("rotation-not-committed"));
+    let (status, answer) = commit_rotation(&router, &old_root.secret).await;
+    assert_eq!(
+        (status, &answer["committed"]),
+        (StatusCode::OK, &json!(false))
+    );
+    assert!(is_live(&old_root.secret).await && is_live(&op_token).await);
 
-    // The successor authenticates and mints; the old root and everything under
-    // it are dead, including on the data plane.
-    let resolved = resolve_root_credential(&db.pool, new_secret)
-        .await
-        .expect("resolve successor")
-        .expect("successor is live");
-    assert_eq!(resolved.operator_id, op);
-    let (_, fresh_op_tok) = mint_operator_token_via_route(&router, new_secret).await;
-    let (status, _) = call(
-        &router,
-        "GET",
-        "/control/v1/accounts",
-        Some(&fresh_op_tok),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-
-    assert!(resolve_root_credential(&db.pool, &old_root.secret)
-        .await
-        .expect("resolve old root")
-        .is_none());
-    assert!(resolve_access_token(&db.pool, &op_tok_secret)
-        .await
-        .expect("resolve old op token")
-        .is_none());
+    for committed in [true, false] {
+        let (status, answer) = commit_rotation(&router, new_root).await;
+        assert_eq!(
+            (status, &answer["committed"]),
+            (StatusCode::OK, &json!(committed)),
+            "a repeated commit changes nothing"
+        );
+        assert!(is_live(new_root).await && is_live(&new_op_token).await);
+        for dead in [&old_root.secret, &op_token, &account_token] {
+            assert!(
+                !is_live(dead).await,
+                "the whole lineage of the old root dies"
+            );
+        }
+    }
     let data = data_router(db.pool.clone());
     assert_eq!(
-        data_get_status(&data, "/api/v1/account/balance", &acct_tok_secret).await,
+        data_get_status(&data, "/api/v1/account/balance", &account_token).await,
         StatusCode::UNAUTHORIZED,
-        "the account token under the rotated-away root must die"
     );
 
-    // The old root cannot rotate again: it is no longer a live credential at
-    // all, so the guard rejects it as unknown.
-    let (status, _) = call(
-        &router,
-        "POST",
-        "/control/v1/operator/root/rotate",
-        Some(&old_root.secret),
-        None,
+    // Each step is journalled once, and never with a secret.
+    let journal: Vec<(String, String)> = sqlx::query_as(
+        "SELECT action, coalesce(prev_state::text, '') || new_state::text \
+           FROM cw_core.admin_audit WHERE action LIKE 'root\\_%' ORDER BY id",
     )
-    .await;
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    let actions: Vec<&str> = journal.iter().map(|(action, _)| action.as_str()).collect();
+    let rotate = "root_credential.rotate";
+    assert_eq!(actions, [rotate, rotate, "root_credential.rotate_commit"]);
+    assert!(journal.iter().all(|(_, state)| !state.contains(PREFIX)));
+
+    // The label came along, and the next rotation goes the same way.
+    let label: String =
+        sqlx::query_scalar("SELECT label FROM cw_core.control_credential WHERE revoked_at IS NULL")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(label, "vault");
+    assert_eq!(rotate_root(&router, new_root).await.0, StatusCode::CREATED);
+}
+
+/// A successor that has yet to take over may never have been received, so it is no reason to
+/// let the last root go, and it goes along with the root that minted it.
+#[tokio::test]
+async fn a_successor_in_waiting_does_not_count_as_a_root() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let op = seed_operator(&db.pool).await;
+    let root = mint_root_credential(&db.pool, op, PREFIX, None)
+        .await
+        .unwrap();
+    let router = control_router(control_state(db.pool.clone()));
+    let (_, answer) = rotate_root(&router, &root.secret).await;
+    let successor = answer["secret"].as_str().unwrap();
+    let revoke = format!("/control/v1/credentials/{}/revoke", root.id);
+
+    let (status, refused) = call(&router, "POST", &revoke, Some(&root.secret), None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(refused["code"], json!("last-live-root"));
+
+    let other = mint_root_credential(&db.pool, op, PREFIX, None)
+        .await
+        .unwrap();
+    let (status, _) = call(&router, "POST", &revoke, Some(&other.secret), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = commit_rotation(&router, successor).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-
-    // The rotation is journalled against the successor, naming the revoked
-    // predecessor.
-    assert_eq!(
-        audit_rows(&db.pool, "root_credential.rotate", &new_id.to_string()).await,
-        1
-    );
-    let prev: Value = sqlx::query_scalar(
-        "SELECT prev_state FROM cw_core.admin_audit \
-         WHERE action = 'root_credential.rotate' AND target_id = $1",
-    )
-    .bind(new_id.to_string())
-    .fetch_one(&db.pool)
-    .await
-    .expect("rotation audit prev_state");
-    assert_eq!(prev["revoked_credential_id"], json!(old_root.id));
-
-    // The audit body never carries the successor's secret.
-    let leaked: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM cw_core.admin_audit \
-         WHERE prev_state::text LIKE '%' || $1 || '%' \
-            OR new_state::text LIKE '%' || $1 || '%'",
-    )
-    .bind(new_secret)
-    .fetch_one(&db.pool)
-    .await
-    .expect("scan audit for the secret");
-    assert_eq!(leaked, 0, "a minted secret must never reach the audit log");
 }
 
 #[tokio::test]
@@ -611,8 +681,13 @@ async fn revoking_a_mid_chain_token_kills_its_self_service_descendants() {
     // token -> account token A -> account token B (self-service: A mints B for
     // its own account, with scopes it already holds).
     let (_, op_tok_secret) = mint_operator_token_via_route(&router, &root.secret).await;
-    let (parent_id, parent_secret) =
-        mint_account_token_via_route(&router, &op_tok_secret, account, &["account:read"]).await;
+    let (parent_id, parent_secret) = mint_account_token_via_route(
+        &router,
+        &op_tok_secret,
+        account,
+        &["account:read", "keys:manage"],
+    )
+    .await;
     let (_, child_secret) =
         mint_account_token_via_route(&router, &parent_secret, account, &["account:read"]).await;
     assert!(resolve_access_token(&db.pool, &child_secret)

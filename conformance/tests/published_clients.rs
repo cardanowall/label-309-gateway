@@ -2,9 +2,10 @@
 //!
 //! Gated behind the `live` feature. The suite BOOTS the in-repo gateway over a
 //! fresh database ([`BootedGateway::start`]) and drives it with the exact
-//! PUBLISHED `cardanowall` client (a registry dependency pinned to `=0.8.0`), so
-//! any drift in the gateway's wire shape surfaces as a deserialize failure in the
-//! real client a third party would install.
+//! PUBLISHED `cardanowall` client (a registry dependency pinned to the exact
+//! release named in this crate's `Cargo.toml`), so any drift in the gateway's
+//! wire shape surfaces as a deserialize failure in the real client a third party
+//! would install.
 //!
 //! The deep flow proves the wire guarantees the published Rust SDK can observe:
 //!
@@ -24,7 +25,7 @@
 
 use cardanowall::client::types::{PublishInput, QuoteInput, RecordsListInput};
 use cardanowall::client::{Label309Client, Label309ClientConfig};
-use cardanowall::poe_standard::{encode_poe_record, ItemEntry, PoeRecord};
+use cardanowall::poe_standard::{encode_poe_record, EncodeRecordOptions, ItemEntry, PoeRecord};
 use conformance::BootedGateway;
 
 /// Build a published client pointed at the gateway under test with a seeded key.
@@ -36,6 +37,7 @@ fn client(base_url: String, api_key: String) -> Label309Client {
     Label309Client::new(Label309ClientConfig {
         base_url: Some(base_url),
         api_key: Some(api_key),
+        ..Label309ClientConfig::default()
     })
     .expect("published client constructs with a base_url")
 }
@@ -52,7 +54,7 @@ fn open_record(seed: u8) -> Vec<u8> {
         }]),
         ..PoeRecord::default()
     };
-    encode_poe_record(&record).expect("encode record")
+    encode_poe_record(&record, &EncodeRecordOptions::default()).expect("encode record")
 }
 
 /// Run one published-client call on a blocking thread (the transport is not
@@ -141,7 +143,7 @@ async fn published_client_quote_publish_records_balance_flow() {
             c.poe().quote(&QuoteInput {
                 record_bytes: record_len,
                 recipient_count: 0,
-                file_bytes_total: 0,
+                file_sizes: Vec::new(),
             })
         }
     })
@@ -164,7 +166,6 @@ async fn published_client_quote_publish_records_balance_flow() {
             c.poe().publish(&PublishInput {
                 record,
                 quote_id,
-                signatures: None,
                 idempotency_key: None,
             })
         }
@@ -198,7 +199,7 @@ async fn published_client_quote_publish_records_balance_flow() {
             c.poe().quote(&QuoteInput {
                 record_bytes: record_len,
                 recipient_count: 0,
-                file_bytes_total: 0,
+                file_sizes: Vec::new(),
             })
         }
     })
@@ -211,7 +212,6 @@ async fn published_client_quote_publish_records_balance_flow() {
             c.poe().publish(&PublishInput {
                 record,
                 quote_id,
-                signatures: None,
                 idempotency_key: None,
             })
         }
@@ -246,7 +246,9 @@ async fn published_client_quote_publish_records_balance_flow() {
     .expect("list after confirm");
     assert_eq!(page.object, "list");
     assert!(
-        page.data.iter().any(|r| r.tx_hash == tx_hex),
+        page.data
+            .iter()
+            .any(|r| r.tx_hash.as_ref() == Some(&tx_hex)),
         "the confirmed record appears in the owner's list"
     );
 
@@ -257,7 +259,7 @@ async fn published_client_quote_publish_records_balance_flow() {
     })
     .await
     .expect("get after confirm");
-    assert_eq!(resource.tx_hash, tx_hex);
+    assert_eq!(resource.tx_hash, Some(tx_hex));
     assert_eq!(resource.item_count, 1);
     assert!(
         resource.block_height.is_some(),
@@ -305,7 +307,7 @@ async fn anonymous_reader_sees_no_owner_account() {
     let resource = tokio::task::spawn_blocking(move || {
         let anon = Label309Client::new(Label309ClientConfig {
             base_url: Some(base),
-            api_key: None,
+            ..Label309ClientConfig::default()
         })
         .expect("anon client");
         anon.records().get(&tx)
@@ -313,7 +315,7 @@ async fn anonymous_reader_sees_no_owner_account() {
     .await
     .expect("join")
     .expect("anon get");
-    assert_eq!(resource.tx_hash, tx_hex);
+    assert_eq!(resource.tx_hash, Some(tx_hex));
     assert!(
         resource.account_id.is_none(),
         "an anonymous reader never sees the owner account id"

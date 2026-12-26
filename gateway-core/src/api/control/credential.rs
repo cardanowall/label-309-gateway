@@ -31,9 +31,11 @@
 //! naturally says nothing about its authority having been compromised, so a
 //! still-live child outliving an expired parent keeps working.
 //!
-//! Root replacement is [`rotate_root_credential`]: one transaction revokes the
-//! presented root and mints its successor, so the operator is never left
-//! rootless and a revoked root can never mint its own replacement.
+//! A root is replaced in two steps. [`rotate_root_credential`] mints a successor and leaves
+//! the presented root live; [`commit_root_rotation`], which the successor authenticates,
+//! revokes the root it replaces. An answer that is lost on the way therefore costs nothing:
+//! the old root still works and rotates again. [`reset_root_credentials`] is the way back in
+//! for an operator who holds no root at all, and is reached from the database's side only.
 
 use chrono::{DateTime, Duration, Utc};
 use sha2::{Digest, Sha256};
@@ -121,10 +123,8 @@ fn fill_random(buf: &mut [u8]) {
 /// return the plaintext exactly once.
 ///
 /// The single bearer that may mint operator tokens. The bootstrap subcommand
-/// calls this once for a fresh operator; replacing a live root afterwards is
-/// [`rotate_root_credential`], which mints the successor and revokes the
-/// presented root in one transaction. The plaintext is returned only here and
-/// never stored. The executor is generic so bootstrap can mint the root inside
+/// calls this once for a fresh operator; a live root is replaced through
+/// [`rotate_root_credential`]. The plaintext is returned only here and never stored. The executor is generic so bootstrap can mint the root inside
 /// the same transaction that creates the operator — a failure between the two
 /// then rolls both back instead of stranding a rootless operator.
 pub async fn mint_root_credential<'a, A>(
@@ -139,13 +139,12 @@ where
     let secret = generate_secret(prefix);
     let (lookup, full_hash) = hash_secret(&secret);
     let id = Uuid::now_v7();
-    insert_root_credential(executor, id, operator_id, &lookup, &full_hash, label).await?;
+    insert_root_credential(executor, id, operator_id, &lookup, &full_hash, label, None).await?;
     Ok(MintedSecret { id, secret })
 }
 
-/// The single INSERT both root-mint paths share (fresh mint and rotation), so
-/// the rotation transaction stores its successor through exactly the code the
-/// bootstrap mint uses.
+/// The single INSERT every root mint goes through. `takes_over_from` names the root that a
+/// successor is to replace.
 async fn insert_root_credential<'a, A>(
     executor: A,
     id: Uuid,
@@ -153,20 +152,22 @@ async fn insert_root_credential<'a, A>(
     lookup: &[u8],
     full_hash: &[u8],
     label: Option<&str>,
+    takes_over_from: Option<Uuid>,
 ) -> Result<()>
 where
     A: sqlx::Executor<'a, Database = sqlx::Postgres>,
 {
     sqlx::query(
         "INSERT INTO cw_core.control_credential \
-           (id, operator_id, kind, secret_lookup, secret_hash, label) \
-         VALUES ($1, $2, 'operator_root', $3, $4, $5)",
+           (id, operator_id, kind, secret_lookup, secret_hash, label, takes_over_from) \
+         VALUES ($1, $2, 'operator_root', $3, $4, $5, $6)",
     )
     .bind(id)
     .bind(operator_id)
     .bind(lookup)
     .bind(full_hash)
     .bind(label)
+    .bind(takes_over_from)
     .execute(executor)
     .await?;
     Ok(())
@@ -203,11 +204,9 @@ pub enum CredentialRevocation {
     Revoked,
     /// The credential was already revoked; its original timestamp is preserved.
     AlreadyRevoked,
-    /// Refused: the target is the operator's only live root credential. Revoking
-    /// it would leave the operator unable to mint tokens or rotate — a state
-    /// recoverable only by database surgery, which this API exists to eliminate.
-    /// Rotation covers the "kill my last root NOW" incident: it revokes the old
-    /// root just as immediately while minting the successor atomically.
+    /// Refused: the operator has no other live root. A successor that has yet to take over
+    /// does not count, since nobody may have received it. Revoking the last root would leave
+    /// the operator unable to mint tokens or rotate; a rotation replaces it instead.
     LastLiveRoot,
 }
 
@@ -218,7 +217,8 @@ pub enum CredentialRevocation {
 /// live root ([`CredentialRevocation::LastLiveRoot`]); the check and the stamp
 /// run under the per-operator lock so concurrent revocations cannot together
 /// take the last root. Idempotent: an already-revoked credential keeps its
-/// original timestamp and reports [`CredentialRevocation::AlreadyRevoked`].
+/// original timestamp and reports [`CredentialRevocation::AlreadyRevoked`]. A successor
+/// that the credential minted and that has yet to take over is revoked along with it.
 ///
 /// The executor is generic over [`sqlx::Acquire`] so the revocation can ride the
 /// route's transaction (committing atomically with its audit row — the internal
@@ -255,7 +255,8 @@ where
         let other_live_roots: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM cw_core.control_credential \
              WHERE operator_id = $1 AND id <> $2 \
-               AND kind = 'operator_root' AND revoked_at IS NULL",
+               AND kind = 'operator_root' AND revoked_at IS NULL \
+               AND takes_over_from IS NULL",
         )
         .bind(operator_id)
         .bind(credential_id)
@@ -266,49 +267,47 @@ where
         }
     }
 
-    sqlx::query("UPDATE cw_core.control_credential SET revoked_at = now() WHERE id = $1")
-        .bind(credential_id)
-        .execute(&mut *txn)
-        .await?;
+    sqlx::query(
+        "UPDATE cw_core.control_credential SET revoked_at = now() \
+         WHERE (id = $1 OR takes_over_from = $1) AND revoked_at IS NULL",
+    )
+    .bind(credential_id)
+    .execute(&mut *txn)
+    .await?;
     txn.commit().await?;
     Ok(CredentialRevocation::Revoked)
 }
 
-/// A completed root rotation: the successor's shown-once secret and the id of
-/// the root it replaced.
+/// A root that has been minted to replace another one.
 #[derive(Debug, Clone)]
-pub struct RotatedRoot {
+pub struct SuccessorRoot {
     /// The successor root credential (id + plaintext, shown once).
     pub minted: MintedSecret,
-    /// The old root this rotation revoked.
-    pub revoked_credential_id: Uuid,
+    /// The successor of an earlier rotation that was never committed, now revoked.
+    pub withdrawn_credential_id: Option<Uuid>,
 }
 
-/// The outcome of rotating an operator's root credential.
+/// The outcome of opening a root rotation.
 #[derive(Debug, Clone)]
 pub enum RootRotation {
-    /// The presented root was revoked and its successor minted, atomically.
-    Rotated(RotatedRoot),
+    /// The successor was minted. The presented root stays live until the successor commits
+    /// the rotation.
+    Opened(SuccessorRoot),
     /// The presented root lost its liveness between authentication and the
     /// rotation transaction (a concurrent revocation or rotation). Nothing was
     /// minted: a root that is no longer live may never mint its successor.
     PresentedRootRevoked,
+    /// The presented root is itself a successor that has yet to take over.
+    PresentedRootNotCommitted,
 }
 
-/// Rotate the operator's root credential: revoke the PRESENTED root and mint its
-/// successor in one transaction.
+/// Open a rotation of the operator's root credential: mint the successor of the PRESENTED
+/// root, which stays live.
 ///
-/// The incident-response flow for a leaked root. Revocation cascades through the
-/// mint lineage at resolve time, so the moment this commits, every operator
-/// token minted from the old root — and every account token minted beneath those
-/// — stops authenticating. The operator's data-plane api keys are untouched:
-/// they are account-owned resources, not derivations of control-plane authority.
-///
-/// Revoke-then-mint inside the transaction gives two guarantees at once: the
-/// operator is never observable with zero live roots (the swap is atomic), and a
-/// root revoked concurrently cannot mint a replacement (the conditional revoke
-/// affecting no row aborts the rotation). `label` names the successor; omitted,
-/// the old root's label carries over.
+/// Both work until the successor calls [`commit_root_rotation`], so a deployment changes over
+/// without a pause and a lost answer leaves the operator with the root they had. Rotating
+/// again withdraws the successor that was not committed. `label` names the successor;
+/// omitted, the old root's label carries over.
 ///
 /// The executor is generic over [`sqlx::Acquire`] so the rotation can ride the
 /// route's transaction (committing atomically with its audit row — the internal
@@ -323,54 +322,114 @@ pub async fn rotate_root_credential<'a, A>(
 where
     A: sqlx::Acquire<'a, Database = sqlx::Postgres>,
 {
-    let secret = generate_secret(prefix);
-    let (lookup, full_hash) = hash_secret(&secret);
-    let new_id = Uuid::now_v7();
-
     let mut txn = executor.begin().await?;
     lock_operator_row(&mut txn, operator_id).await?;
 
-    let revoked = sqlx::query(
-        "UPDATE cw_core.control_credential SET revoked_at = now() \
+    let presented: Option<(Option<String>, Option<Uuid>)> = sqlx::query_as(
+        "SELECT label, takes_over_from FROM cw_core.control_credential \
          WHERE id = $1 AND operator_id = $2 AND kind = 'operator_root' \
            AND revoked_at IS NULL",
     )
     .bind(presented_credential_id)
     .bind(operator_id)
-    .execute(&mut *txn)
-    .await?
-    .rows_affected();
-    if revoked != 1 {
-        // The guard resolved this root as live moments ago, so the only way the
-        // conditional update misses is a concurrent revocation. Abort without
-        // minting; the transaction rolls back the nothing it changed.
-        return Ok(RootRotation::PresentedRootRevoked);
-    }
-
-    let carried_label: Option<String> = match label {
-        Some(l) => Some(l.to_string()),
-        None => {
-            sqlx::query_scalar("SELECT label FROM cw_core.control_credential WHERE id = $1")
-                .bind(presented_credential_id)
-                .fetch_one(&mut *txn)
-                .await?
-        }
+    .fetch_optional(&mut *txn)
+    .await?;
+    let old_label = match presented {
+        // It was live when the guard resolved it, so it has been revoked since.
+        None => return Ok(RootRotation::PresentedRootRevoked),
+        Some((_, Some(_))) => return Ok(RootRotation::PresentedRootNotCommitted),
+        Some((label, None)) => label,
     };
+
+    let withdrawn_credential_id = sqlx::query_scalar(
+        "UPDATE cw_core.control_credential SET revoked_at = now() \
+         WHERE takes_over_from = $1 AND revoked_at IS NULL RETURNING id",
+    )
+    .bind(presented_credential_id)
+    .fetch_optional(&mut *txn)
+    .await?;
+
+    let secret = generate_secret(prefix);
+    let (lookup, full_hash) = hash_secret(&secret);
+    let id = Uuid::now_v7();
     insert_root_credential(
         &mut *txn,
-        new_id,
+        id,
         operator_id,
         &lookup,
         &full_hash,
-        carried_label.as_deref(),
+        label.or(old_label.as_deref()),
+        Some(presented_credential_id),
     )
     .await?;
     txn.commit().await?;
 
-    Ok(RootRotation::Rotated(RotatedRoot {
-        minted: MintedSecret { id: new_id, secret },
-        revoked_credential_id: presented_credential_id,
+    Ok(RootRotation::Opened(SuccessorRoot {
+        minted: MintedSecret { id, secret },
+        withdrawn_credential_id,
     }))
+}
+
+/// Commit a rotation on behalf of the PRESENTED successor: revoke the root that it replaces,
+/// whose id is returned. `None` when the presented root is not waiting to take over.
+///
+/// Revocation cascades through the mint lineage at resolve time, so the moment this commits,
+/// every operator token minted from the old root, and every account token minted beneath
+/// those, stops authenticating. The operator's data-plane api keys are untouched: they are
+/// account-owned resources, not derivations of control-plane authority.
+pub async fn commit_root_rotation<'a, A>(
+    executor: A,
+    operator_id: Uuid,
+    presented_credential_id: Uuid,
+) -> Result<Option<Uuid>>
+where
+    A: sqlx::Acquire<'a, Database = sqlx::Postgres>,
+{
+    let mut txn = executor.begin().await?;
+    lock_operator_row(&mut txn, operator_id).await?;
+    let replaced: Option<Uuid> = sqlx::query_scalar(
+        "UPDATE cw_core.control_credential successor SET takes_over_from = NULL \
+         FROM cw_core.control_credential replaced \
+         WHERE successor.id = $1 AND successor.operator_id = $2 \
+           AND successor.revoked_at IS NULL \
+           AND replaced.id = successor.takes_over_from \
+         RETURNING replaced.id",
+    )
+    .bind(presented_credential_id)
+    .bind(operator_id)
+    .fetch_optional(&mut *txn)
+    .await?;
+    if let Some(replaced) = replaced {
+        sqlx::query("UPDATE cw_core.control_credential SET revoked_at = now() WHERE id = $1")
+            .bind(replaced)
+            .execute(&mut *txn)
+            .await?;
+    }
+    txn.commit().await?;
+    Ok(replaced)
+}
+
+/// Revoke every live root of an operator and mint a new one, for whoever holds none.
+///
+/// No root authenticates this, so no route may reach it: the right to write to the engine's
+/// database is what it takes. Returns the new root and the ids of those it revoked.
+pub async fn reset_root_credentials(
+    txn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    operator_id: Uuid,
+    prefix: &str,
+    label: Option<&str>,
+) -> Result<(MintedSecret, Vec<Uuid>)> {
+    lock_operator_row(txn, operator_id).await?;
+    let revoked = sqlx::query_scalar(
+        "UPDATE cw_core.control_credential SET revoked_at = now() \
+         WHERE operator_id = $1 AND kind = 'operator_root' AND revoked_at IS NULL \
+         RETURNING id",
+    )
+    .bind(operator_id)
+    .fetch_all(&mut **txn)
+    .await?;
+    let minted = mint_root_credential(&mut **txn, operator_id, prefix, label).await?;
+    Ok((minted, revoked))
 }
 
 /// Revoke an access token of `operator_id` by stamping `revoked_at` — the
@@ -394,13 +453,13 @@ where
 {
     let row: Option<(bool,)> = sqlx::query_as(
         "WITH owned AS ( \
-             SELECT id, revoked_at FROM cw_core.access_token \
+             SELECT id FROM cw_core.access_token \
              WHERE id = $1 AND operator_id = $2 \
          ), \
          updated AS ( \
              UPDATE cw_core.access_token t SET revoked_at = now() \
              FROM owned \
-             WHERE t.id = owned.id AND owned.revoked_at IS NULL \
+             WHERE t.id = owned.id AND t.revoked_at IS NULL \
              RETURNING t.id \
          ) \
          SELECT EXISTS (SELECT 1 FROM updated) AS changed FROM owned",
@@ -744,6 +803,22 @@ pub async fn resolve_access_token(
         }
     }
     Ok(None)
+}
+
+/// Delete the access tokens that expired more than `days` ago.
+///
+/// One that minted a token which is still there stays: `mint_lineage_is_live` reads its
+/// revocation, and without the row the descendants of a revoked token would come back to life.
+pub async fn prune_expired_tokens(pool: &sqlx::PgPool, days: i32) -> Result<u64> {
+    let pruned = sqlx::query(
+        "DELETE FROM cw_core.access_token t \
+          WHERE t.expires_at < now() - make_interval(days => $1) \
+            AND NOT EXISTS (SELECT 1 FROM cw_core.access_token c WHERE c.minted_by = t.id)",
+    )
+    .bind(days)
+    .execute(pool)
+    .await?;
+    Ok(pruned.rows_affected())
 }
 
 /// The maximum mint-chain depth the lineage walk follows.

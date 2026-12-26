@@ -169,7 +169,8 @@ pub enum BuildError {
     /// The serialised transaction exceeds [`ProtocolParams::max_tx_size`].
     #[error("transaction size {size} exceeds the protocol maximum {max}")]
     TxTooLarge {
-        /// Serialised size of the built transaction.
+        /// Serialised size of the built transaction, or the record's own length
+        /// when that alone is over the maximum and nothing was built.
         size: u64,
         /// Protocol-defined maximum.
         max: u64,

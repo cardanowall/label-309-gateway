@@ -24,22 +24,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use age::secrecy::SecretString;
-use cardanowall::poe_standard::{encode_poe_record, ItemEntry, PoeRecord};
+use cardanowall::poe_standard::{encode_poe_record, EncodeRecordOptions, ItemEntry, PoeRecord};
 use gateway_core::chain::confirm::{
     confirm_policy, upsert_tip, ConfirmConfig, ConfirmHandler, CONFIRM_QUEUE,
 };
 use gateway_core::chain::gateway::{
-    BlockInfo, ChainGateway, ChainTip, Label309RecordsResult, TxCborMap, TxConfirmation,
+    BlockInfo, ChainGateway, ChainTip, Label309Page, Label309Tx, TxCborMap, TxConfirmation,
     TxConfirmationMap,
 };
-use gateway_core::chain::records::{index_tx_policy, IndexTxHandler, IndexTxJob, INDEX_TX_QUEUE};
+use gateway_core::chain::scan::{ScanConfig, ScanHandler};
 use gateway_core::chain::submit::{submit_policy, SubmitHandler, SubmitJob, SubmitOutcome};
 use gateway_core::ledger::account::create_account;
 use gateway_core::ledger::journal::{
     insert_ledger_entry, load_balance_micros, register_kind, LedgerEntry,
 };
 use gateway_core::ledger::quote::{
-    consume_quote, create_quote, ConsumeOutcome, FixedMarginHook, FxSnapshot, QuoteRequest,
+    consume_quote, create_quote, ConsumeOutcome, FxSnapshot, MarginResolution, QuoteRequest,
 };
 use gateway_core::testsupport::TestDb;
 use gateway_core::wallet::config::{LovelaceBand, Network, WalletConfig};
@@ -62,19 +62,32 @@ const PREPROD_EPOCH: i32 = 100;
 const VENDOR_TOPUP_KIND: &str = "topup_stripe";
 
 // ---------------------------------------------------------------------------
-// A test chain gateway that accepts a submit (echoing the builder's tx id) and
-// reports nothing on chain for confirmation reads, so Pass A drives confirmation
-// purely from the materialised tip and the record's stamped block height.
+// A test chain gateway that accepts a submit (echoing the builder's tx id). Its chain is
+// empty, or holds one transaction in block 100, eleven confirmations deep.
 // ---------------------------------------------------------------------------
 
 struct AcceptGateway {
     submits: AtomicU32,
+    landed: Option<Label309Tx>,
 }
 
 impl AcceptGateway {
     fn new() -> Self {
         Self {
             submits: AtomicU32::new(0),
+            landed: None,
+        }
+    }
+
+    fn landed(tx_hash: [u8; 32], metadata_cbor: Vec<u8>) -> Self {
+        Self {
+            landed: Some(Label309Tx {
+                tx_hash,
+                block_height: 100,
+                block_time: chrono::Utc::now(),
+                metadata_cbor: Some(metadata_cbor),
+            }),
+            ..Self::new()
         }
     }
 }
@@ -89,19 +102,26 @@ impl ChainGateway for AcceptGateway {
         &self,
         tx_hashes: &[[u8; 32]],
     ) -> gateway_core::Result<TxConfirmationMap> {
-        Ok(tx_hashes
-            .iter()
-            .map(|h| (*h, TxConfirmation::not_on_chain()))
-            .collect())
+        let answer = |tx_hash: &[u8; 32]| match &self.landed {
+            Some(tx) if tx.tx_hash == *tx_hash => {
+                TxConfirmation::on_chain(11, tx.block_height, tx.block_time)
+            }
+            _ => TxConfirmation::NotOnChain,
+        };
+        Ok(tx_hashes.iter().map(|h| (*h, answer(h))).collect())
     }
 
-    async fn get_block_info(&self, _block_height: u64) -> gateway_core::Result<Option<BlockInfo>> {
-        Ok(None)
+    async fn get_block_info(&self, block_height: u64) -> gateway_core::Result<BlockInfo> {
+        Ok(BlockInfo {
+            block_height,
+            block_hash: [0xb0; 32],
+            block_time: chrono::Utc::now(),
+        })
     }
 
     async fn get_tip(&self) -> gateway_core::Result<ChainTip> {
         Ok(ChainTip {
-            block_height: 0,
+            block_height: self.landed.as_ref().map_or(0, |tx| tx.block_height + 10),
             epoch: None,
         })
     }
@@ -113,24 +133,16 @@ impl ChainGateway for AcceptGateway {
         Ok(TxCborMap::new())
     }
 
-    async fn fetch_label309_records_since(
+    async fn fetch_label309_page(
         &self,
-        _after_block_height: u64,
-        _exclude_tx_hashes: &[[u8; 32]],
-        _tip_block_height: u64,
-        _max_records: u32,
-    ) -> gateway_core::Result<Label309RecordsResult> {
-        Ok(Label309RecordsResult::default())
-    }
-
-    async fn fetch_label309_records_since_alternate(
-        &self,
-        _after_block_height: u64,
-        _exclude_tx_hashes: &[[u8; 32]],
-        _tip_block_height: u64,
-        _max_records: u32,
-    ) -> gateway_core::Result<Label309RecordsResult> {
-        Ok(Label309RecordsResult::default())
+        _after: u64,
+        up_to: u64,
+        _max_records: usize,
+    ) -> gateway_core::Result<Label309Page> {
+        Ok(Label309Page {
+            txs: self.landed.iter().cloned().collect(),
+            through: self.get_block_info(up_to).await?,
+        })
     }
 }
 
@@ -288,7 +300,7 @@ async fn seed_record(
 
 /// Register the queue policies the submit nudge and confirm enqueue resolve.
 async fn register_queue_policies(pool: &sqlx::PgPool) {
-    for policy in [submit_policy(), confirm_policy(), index_tx_policy()] {
+    for policy in [submit_policy(), confirm_policy()] {
         gateway_core::runtime::policy::reconcile(pool, &policy)
             .await
             .expect("reconcile policy");
@@ -309,7 +321,7 @@ fn open_record_bytes() -> Vec<u8> {
         }]),
         ..PoeRecord::default()
     };
-    encode_poe_record(&record).expect("encode record")
+    encode_poe_record(&record, &EncodeRecordOptions::default()).expect("encode record")
 }
 
 /// An FX snapshot pricing 1 ADA at $0.50 and zero storage, so the COGS is the
@@ -358,9 +370,10 @@ async fn full_billed_publish_lifecycle() {
     seed_canonical_utxo(&db.pool, wallet_id, 0x77).await;
 
     // 1. Provision a tenant account under the operator (anchor + satellite).
-    let account_id = create_account(&db.pool, operator_id)
+    let account_id = create_account(&db.pool, operator_id, None)
         .await
-        .expect("create account");
+        .expect("create account")
+        .account_id;
 
     // 2. A vendor registers its own credit kind (the engine seeds only
     //    publish/refund). It is non-overdrawing: a top-up only ever credits.
@@ -397,23 +410,26 @@ async fn full_billed_publish_lifecycle() {
     let record_bytes = open_record_bytes();
     let record_len = u32::try_from(record_bytes.len()).expect("record length fits u32");
 
-    // 5. Price the publish: a quote through the pricing hook. 2 ADA fee at
+    // 5. Price the publish. 2 ADA fee at
     //    $0.50/ADA = 1_000_000 micro-USD COGS; a flat 25% margin = 250_000
     //    service; total 1_250_000. The price tracks the network fee and storage
     //    bytes, not record_bytes, so quoting the record's exact length leaves the
     //    asserted totals unchanged.
     let quote = create_quote(
         &db.pool,
-        &FixedMarginHook::new(Decimal::new(25, 2)),
         &QuoteRequest {
             account_id,
             record_bytes: record_len,
             recipient_count: 0,
-            file_bytes_total: 0,
+            file_sizes: Vec::new(),
             free_storage_bytes: gateway_core::ledger::quote::DEFAULT_FREE_STORAGE_BYTES,
             network_lovelace: 2_000_000,
             fx: fx(),
             fx_age_seconds: 0,
+            margin: MarginResolution {
+                margin_pct: Decimal::new(25, 2),
+                margin_source: "test".to_string(),
+            },
             request_id: Some(Uuid::now_v7()),
         },
     )
@@ -485,28 +501,15 @@ async fn full_billed_publish_lifecycle() {
     assert_eq!(status, "submitted");
     assert!(has_tx, "a submitted record carries its tx hash");
 
-    // 9. The chain includes the transaction: stamp the block coordinates the
-    //    confirm loop's threshold pass reads onto the ATTEMPT (the chain-effect
-    //    ledger is the authority; in production Pass B discovers and stamps these,
-    //    the e2e records them deterministically). Then drive the real confirmation
-    //    loop. With the attempt at height 100 and the tip at 110, confirmations =
-    //    11 >= the threshold of 5, so Pass A settles it.
-    sqlx::query(
-        "UPDATE cw_core.chain_attempt \
-         SET block_height = 100, block_time = now(), first_seen_on_chain_at = now() \
-         WHERE tx_hash = $1",
-    )
-    .bind(tx_hash.to_vec())
-    .execute(&db.pool)
-    .await
-    .expect("stamp the attempt's on-chain coordinates");
+    // 9. The chain includes the transaction, eleven confirmations deep, past the threshold
+    //    of 5: the confirmation loop settles it.
     upsert_tip(&db.pool, NETWORK, 110, None)
         .await
         .expect("materialise the tip");
 
     let confirm_handler = ConfirmHandler::new(
         db.pool.clone(),
-        AcceptGateway::new(),
+        AcceptGateway::landed(tx_hash, record_bytes.clone()),
         NETWORK,
         confirm_config(),
         wallet_config(),
@@ -525,31 +528,18 @@ async fn full_billed_publish_lifecycle() {
             .expect("read confirmed status");
     assert_eq!(confirmed_status, "confirmed");
 
-    // 10. The confirm flip enqueued exactly one index job; drive the single
-    //    chain-records writer so the record's on-chain anchor is materialised, and
-    //    assert the thin `cw_api.records` anchor and its rich `chain_records` row
-    //    both exist for the transaction.
-    let index_job: serde_json::Value =
-        sqlx::query_scalar("SELECT payload FROM cw_core.job WHERE queue = $1")
-            .bind(INDEX_TX_QUEUE)
-            .fetch_one(&db.pool)
-            .await
-            .expect("the confirm flip enqueued an index job");
-    let job: IndexTxJob = serde_json::from_value(index_job).expect("decode index job");
-    assert_eq!(
-        job.tx_hash,
-        hex::encode(tx_hash),
-        "the index job names the confirmed transaction"
-    );
-    let indexed = IndexTxHandler::new(
+    // 10. The scan reads the record out of its block into the index, the thin
+    //    `cw_api.records` anchor and the rich `chain_records` row both.
+    let scan = ScanHandler::new(
         db.pool.clone(),
-        AcceptGateway::new(),
+        AcceptGateway::landed(tx_hash, record_bytes),
         gateway_core::chain::params::Network::Preprod,
-    )
-    .index_once(&job)
-    .await
-    .expect("index the confirmed transaction");
-    assert!(indexed, "the single writer inserted the record");
+        ScanConfig {
+            confirmation_threshold: confirm_config().confirmation_threshold,
+            ..ScanConfig::default()
+        },
+    );
+    assert_eq!(scan.run_iteration().await.expect("scan").records, 1);
     let (anchor, rich): (bool, bool) = sqlx::query_as(
         "SELECT \
            EXISTS (SELECT 1 FROM cw_api.records WHERE tx_hash = $1), \

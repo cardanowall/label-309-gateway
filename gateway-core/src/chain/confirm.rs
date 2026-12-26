@@ -1,37 +1,31 @@
 //! The confirmation and reorg-reconciliation loop.
 //!
 //! A singleton loop ([`CONFIRM_QUEUE`]) drives every live record toward a
-//! terminal state. It never writes `chain_records` itself: on a threshold-flip it
-//! enqueues an [`crate::chain::records::INDEX_TX_QUEUE`] job in the same
-//! transaction that flips the record to `confirmed`, so the single writer owns
-//! the index and the flip-plus-enqueue is atomic (the in-transaction enqueue is
-//! what closes the stranded-row gap, where a crash between the state change and
-//! the enqueue would leave a confirmed record that never got indexed).
+//! terminal state. The on-chain index is none of its business: the forward scan reads a
+//! confirmed record out of its block like any other.
 //!
-//! # Passes
+//! # One pass
 //!
-//! Each iteration runs, in order:
+//! Each iteration takes the attempts still to be watched and asks the provider about all of
+//! them in one batched [`crate::chain::gateway::ChainGateway::get_tx_confirmations`] call:
 //!
-//! - **Pass A (tip-derived, zero HTTP).** For every `submitted` record with a
-//!   block height, derive `num_confirmations = max(0, tip - block_height + 1)`
-//!   from the materialised [`crate::chain::records`] tip. At or above the
-//!   threshold the record flips to `confirmed` and an index job is enqueued in
-//!   the same transaction. Below the threshold but still inside the rollback
-//!   window it is live progress; past the rollback window it becomes a reorg
-//!   suspect for Pass C.
-//! - **Pass A-reverify (settlement window).** `confirmed` records still within
-//!   the settlement window ride the same batched gateway call as Pass B/C with
-//!   their prior block height, so a post-confirmation reorg is caught.
-//! - **Pass B (mempool discovery).** `submitted` records with no block height yet
-//!   are looked up in one batched [`crate::chain::gateway::ChainGateway::get_tx_confirmations`]
-//!   call. A record still absent past the mempool alert horizon is marked stuck and
-//!   surfaced for operator reconciliation; it is never refunded on age or absence
-//!   alone, because a transaction with no validity interval can still land later.
-//! - **Pass C (reorg re-verification).** A reorg is confirmed only under a
-//!   TWO-SOURCE gate: the materialised tip has advanced past the rollback window
-//!   (the arithmetic source) AND a fresh gateway lookup reports the transaction
-//!   gone from chain (the observation source). Only when both agree does the
-//!   rollback decision tree run.
+//! - those that have not landed yet;
+//! - those that landed and are not settled;
+//! - the `confirmed` ones still within the settlement window, so that a reorg after the
+//!   confirmation is caught.
+//!
+//! What happens to an attempt follows from that answer alone. The height stored with it is
+//! where it was seen last: if the block has been replaced since, counting confirmations from
+//! it would settle a transaction that is no longer on chain. So a transaction is settled
+//! only when the provider has it on chain now, at the threshold or deeper; below it, the
+//! coordinates are brought up to date.
+//!
+//! A transaction gone from chain is rolled back only under a TWO-SOURCE gate: the
+//! materialised tip has advanced past the rollback window since it was seen (the arithmetic
+//! source) AND the fresh answer has it gone (the observation source).
+//!
+//! One that never lands is surfaced for the operator. It is never refunded on age or
+//! absence alone, because a transaction with no validity interval can still land later.
 //!
 //! # Rollback
 //!
@@ -57,9 +51,12 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::chain::attempt::{self, AttemptInput};
+use crate::chain::gateway::{observed, TxConfirmation};
+use crate::chain::replace::{hand_over_in_tx, Timing};
 use crate::ledger::journal::{insert_ledger_entry, LedgerEntry};
+use crate::runtime::locks::AdvisoryLock;
 use crate::runtime::{Backoff, JobContext, JobHandler, JobOutcome};
-use crate::wallet::utxo::UtxoRef;
+use crate::wallet::utxo::{self, UtxoRef};
 use crate::Result;
 
 /// The ledger kind the publish route debited the account's balance under: the
@@ -78,11 +75,14 @@ const PUBLISH_REFUND_KIND: &str = "refund_rollback";
 /// The queue the confirmation loop runs on.
 pub const CONFIRM_QUEUE: &str = "cardano_confirm";
 
+/// The advisory lock a confirm pass holds from its chain lookup to its last change.
+pub const CONFIRM_ADVISORY_LOCK: &str = "cw_core_chain_confirm";
+
 /// Steady-state loop cadence, matched to Cardano's block time so the loop sees
 /// roughly one new block per iteration.
 pub const CONFIRM_REENQUEUE_SECS: u32 = 20;
 
-/// The maximum number of live records reconciled per iteration.
+/// The maximum number of attempts each pass of an iteration takes up.
 pub const CONFIRM_BATCH_LIMIT: i64 = 500;
 
 /// The number of confirmations a record must accrue to be settled. (A deployment
@@ -129,24 +129,6 @@ pub const DEFAULT_FAIR_LOCK_DEADLINE: Duration = Duration::from_secs(5);
 /// so the next pass retries it after the wait rather than busy-spinning.
 pub const LOCK_YIELD_BACKOFF: Duration = Duration::from_secs(2);
 
-/// The base of the rollback-retry backoff: the nth retry is delayed
-/// `20 * 2^n` seconds, capped at [`ROLLBACK_RETRY_BACKOFF_CAP_SECS`].
-pub const ROLLBACK_RETRY_BACKOFF_BASE_SECS: u32 = 20;
-
-/// The ceiling on the rollback-retry backoff.
-pub const ROLLBACK_RETRY_BACKOFF_CAP_SECS: u32 = 300;
-
-/// The exponential rollback-retry backoff for the `n`th retry (0-based),
-/// `20 * 2^n` seconds capped at [`ROLLBACK_RETRY_BACKOFF_CAP_SECS`]. Saturates so
-/// a large retry count can never overflow.
-#[must_use]
-pub fn rollback_retry_backoff_secs(retry_count: u32) -> u32 {
-    let shift = retry_count.min(31);
-    ROLLBACK_RETRY_BACKOFF_BASE_SECS
-        .saturating_mul(1u32.checked_shl(shift).unwrap_or(u32::MAX))
-        .min(ROLLBACK_RETRY_BACKOFF_CAP_SECS)
-}
-
 /// The confirmation loop's tuning, read from config so a deployment can override
 /// the thresholds without a code change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,6 +164,16 @@ impl ConfirmConfig {
     #[must_use]
     pub fn settlement_depth(&self) -> u64 {
         self.confirmation_threshold
+    }
+
+    /// How many blocks behind the tip a landed attempt is still re-verified: the
+    /// configured window, but never less than the confirmation threshold. A reorg can
+    /// move a `confirmed` attempt to a newer block, where it is below the threshold
+    /// again, and only this lookup watches it until it is as deep as a settled one.
+    #[must_use]
+    pub fn reverify_window(&self) -> u64 {
+        self.settlement_reverify_blocks
+            .max(self.confirmation_threshold)
     }
 }
 
@@ -232,7 +224,7 @@ pub fn confirm_schedule() -> crate::runtime::scheduler::CronSchedule {
 /// The materialised-tip upsert: monotonic per network via GREATEST.
 ///
 /// The indexer is the single owner of the `/tip` HTTP read and writes this row;
-/// the confirm loop reads it for Pass A and the protocol-parameter populate loop
+/// the confirm loop measures its windows from it and the protocol-parameter populate loop
 /// reads its epoch. GREATEST guarantees a behind-the-times observation can never
 /// regress a higher tip already known.
 ///
@@ -382,9 +374,8 @@ pub const CHAIN_ATTEMPT_SUBJECT_KIND: &str = "chain_attempt";
 /// The operator-facing alert raised when a broadcast attempt has sat in the
 /// mempool past the alert threshold. It is a queryable reconcile state, NOT a
 /// refund: the attempt's inputs stay reserved and it can still land. The operator
-/// resolution is to issue a cancelling replacement (see
-/// [`ConfirmHandler::issue_cancelling_replacement`]); only the settlement-deep
-/// confirmation of that replacement moves money or restores inputs.
+/// resolution is to replace the transaction ([`crate::chain::replace`]); only the
+/// settlement-deep confirmation of the replacement restores inputs.
 pub const MEMPOOL_STUCK_EVENT: &str = "chain.attempt.stuck";
 
 /// The operator-facing alert escalation raised when a stuck attempt is past the
@@ -394,6 +385,10 @@ pub const MEMPOOL_STUCK_EVENT: &str = "chain.attempt.stuck";
 /// abandons, restores inputs, or refunds.
 pub const MEMPOOL_PRESUMED_DEAD_EVENT: &str = "chain.attempt.presumed-dead";
 
+/// The operator-facing alert raised when the cancelling replacement of an attempt
+/// could not be made. The attempt stays live and its record rides it again.
+pub const REPLACEMENT_FAILED_EVENT: &str = "chain.attempt.replacement-failed";
+
 /// Flip a record to `permanent_failure`, insert its single refund intent, and
 /// emit the refund-intent outbox event, all in one transaction.
 ///
@@ -402,8 +397,10 @@ pub const MEMPOOL_PRESUMED_DEAD_EVENT: &str = "chain.attempt.presumed-dead";
 /// gateway/byte-budget, the rollback cap, the mempool give-up) converge on a
 /// record, at most one intent and one billing event ever exist. The flip is
 /// guarded on the record still being in a non-terminal state so a path that lost
-/// a race does not re-emit. Returns `true` when this call performed the flip
-/// (it owned the refund), `false` when another path had already terminated it.
+/// a race does not re-emit, and on no transaction of it being able to land.
+/// Returns `true` when this call performed the flip (it owned the refund), `false`
+/// when another path had already terminated the record or one of its transactions
+/// is not dead.
 pub async fn record_permanent_failure(
     pool: &sqlx::PgPool,
     record_id: Uuid,
@@ -452,23 +449,40 @@ pub async fn record_permanent_failure(
 /// publish that was never debited) is credited nothing: the lookup finds no row and
 /// the refund is skipped cleanly.
 ///
+/// # Never while a transaction can land
+///
+/// A record is refunded only when every attempt of it is `abandoned`, whatever the
+/// caller knew when it decided to give up. An attempt in any other state, a
+/// superseded one included, may still anchor the record, and the account would then
+/// have the publish and the money.
+///
 /// Returns `true` when this call performed the flip (it owned the refund), `false`
-/// when the record was already terminal (a converging arm writes nothing twice).
+/// when the record was already terminal (a converging arm writes nothing twice) or
+/// has an attempt that is not dead.
 pub async fn record_permanent_failure_in_tx(
     tx: &mut sqlx::PgConnection,
     record_id: Uuid,
     reason: RefundReason,
     detail: &serde_json::Value,
 ) -> Result<bool> {
+    // Lock the record first, so that the check below sees every attempt committed
+    // before the flip: recording one claims the record under this same lock.
+    sqlx::query("SELECT 1 FROM cw_core.poe_record WHERE id = $1 FOR UPDATE")
+        .bind(record_id)
+        .execute(&mut *tx)
+        .await?;
+
     // Flip the record to permanent_failure, guarded on it still being in a
-    // non-terminal state. A path that lost the race to another terminal arm
+    // non-terminal state with no attempt that may land. A path that lost the race to another terminal arm
     // (a rollback cap, a concurrent submit failure) updates zero rows and returns
     // false WITHOUT writing the refund intent or the events a second time, so a
     // converging arm never double-emits.
     let flipped = sqlx::query(
         "UPDATE cw_core.poe_record \
-         SET status = 'permanent_failure' \
-         WHERE id = $1 AND status IN ('submitting', 'submitted', 'confirmed')",
+         SET status = 'permanent_failure', block_height = NULL, block_time = NULL \
+         WHERE id = $1 AND status IN ('submitting', 'submitted', 'confirmed') \
+           AND NOT EXISTS (SELECT 1 FROM cw_core.chain_attempt \
+                           WHERE record_id = $1 AND status <> 'abandoned')",
     )
     .bind(record_id)
     .execute(&mut *tx)
@@ -615,16 +629,11 @@ fn with_refund_amount(detail: &serde_json::Value, refund_usd_micros: i64) -> ser
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReconcileOutcome {
     /// Crossed the threshold; the attempt is `confirmed` and (for a publish/
-    /// replacement) its record is flipped and an index job enqueued.
+    /// replacement) its record is flipped.
     Confirmed,
     /// On chain below threshold and inside the window; live progress (coordinates
     /// re-pinned, no terminal transition).
     Progress,
-    /// On chain at zero confirmations because the tip is briefly behind; skipped.
-    TipBehind,
-    /// Past the rollback window but still on chain to a fresh lookup; re-pinned, not
-    /// rolled back.
-    ReorgSuspectCleared,
     /// A reorged-out attempt with budget remaining; superseded by a cancelling
     /// replacement (the original stays reconcilable until provably dead).
     RollbackRetry,
@@ -638,9 +647,15 @@ pub enum ReconcileOutcome {
     /// restored, outputs tombstoned, refund written only on a never-confirmed
     /// record.
     AbandonedByConflict,
-    /// Still in the mempool (no block height yet); left in place for the
-    /// operator-reconcile pass. Never abandoned on age or absence.
+    /// Not landed yet; left in place. Never abandoned on age or absence.
     Mempool,
+    /// Not landed for longer than the alert threshold: marked `stuck`, and the operator
+    /// told. Never refunded, restored, or abandoned for it.
+    Stuck,
+    /// Stuck past the long horizon and not found: the operator told so. Nothing else.
+    PresumedDead,
+    /// The provider gave no clear answer about it; left unchanged and asked again.
+    Unanswered,
     /// A wallet-mutating arm yielded on wallet-lock contention; re-queued with a
     /// bounded backoff and retried on a later pass.
     Yielded,
@@ -654,10 +669,6 @@ pub struct IterationSummary {
     pub confirmed: u64,
     /// Live-progress re-pins.
     pub progress: u64,
-    /// Attempts skipped because the tip was briefly behind.
-    pub tip_behind: u64,
-    /// Reorg suspects that cleared on a fresh lookup.
-    pub reorg_suspect_cleared: u64,
     /// Reorged-out attempts superseded by a cancelling replacement.
     pub rollback_retry: u64,
     /// Reorged-out attempts left in the reconcile state at the rollback budget.
@@ -666,14 +677,14 @@ pub struct IterationSummary {
     pub rollback_pending_window: u64,
     /// Losers abandoned by a settlement-deep conflicting spend.
     pub abandoned_by_conflict: u64,
-    /// Attempts still in the mempool (no block height yet).
+    /// Attempts that have not landed yet, and are not worth an alert this time.
     pub mempool: u64,
-    /// Mempool attempts transitioned to `stuck` and alerted this iteration (past
-    /// the alert threshold). Alert only: never refunded, restored, or abandoned.
-    pub mempool_stuck: u64,
-    /// Stuck attempts whose alert was escalated this iteration (past the long
-    /// horizon with a fresh not-found lookup). Still alert only.
-    pub mempool_stuck_escalated: u64,
+    /// Attempts the provider gave no clear answer about.
+    pub unanswered: u64,
+    /// Attempts marked `stuck` this iteration, each alerted once.
+    pub stuck: u64,
+    /// Stuck attempts the operator was told are not to be found, each once.
+    pub presumed_dead: u64,
     /// Wallet-mutating arms that yielded on wallet-lock contention and were
     /// re-queued.
     pub yielded: u64,
@@ -686,9 +697,9 @@ pub struct IterationSummary {
 /// The confirmation-loop job handler.
 ///
 /// Register it on the runtime against [`CONFIRM_QUEUE`] with [`confirm_policy`]
-/// and [`confirm_schedule`]. It owns its pool, the chain gateway it queries in
-/// Passes B/C and A-reverify, the network it reconciles, the tuning config, and
-/// the wallet config a `confirmed` flip promotes the record's spends against.
+/// and [`confirm_schedule`]. It owns its pool, the chain gateway it asks, the network it
+/// reconciles, the tuning config, and the wallet config a `confirmed` flip promotes the
+/// record's spends against.
 pub struct ConfirmHandler<G: crate::chain::gateway::ChainGateway> {
     pool: sqlx::PgPool,
     gateway: G,
@@ -720,275 +731,79 @@ impl<G: crate::chain::gateway::ChainGateway> ConfirmHandler<G> {
         }
     }
 
-    /// Run one full confirmation iteration (Pass A, A-reverify, B, C) and return
-    /// the aggregate summary. Used by the handler and by integration tests that
-    /// drive the loop directly.
+    /// Run one confirmation iteration and return what it did. Used by the handler and by
+    /// integration tests that drive the loop directly.
     ///
-    /// The control flow is the locked decomposition: read the materialised tip,
-    /// run the zero-HTTP Pass A to flip threshold-crossers and collect reorg
-    /// suspects, run the single batched gateway pass (Pass B mempool discovery,
-    /// Pass C reorg re-verification, and the settlement-window A-reverify), then run
-    /// the alert-only mempool reconcile pass and fold its summary in.
+    /// An attempt that fails to reconcile does not keep the others waiting: the first such
+    /// error is returned once all have had their turn. A rate-limit storm changes nothing
+    /// and is reported for the handler to defer on.
     pub async fn run_iteration(&self) -> Result<IterationSummary> {
         let tip = read_tip(&self.pool, &self.network).await?.ok_or_else(|| {
             crate::Error::Config(format!("no materialised tip for {}", self.network))
         })?;
-
-        let (mut summary, suspects) = self.pass_a(tip).await?;
-        let gateway_pass = self.pass_bc(&suspects).await?;
-        fold_summary(&mut summary, &gateway_pass.summary);
-        summary.rate_limited_until = gateway_pass.rate_limited_until;
-
-        // The alert-only mempool reconcile pass: a stuck transaction becomes an
-        // operator-visible reconcile state, never an automatic refund. It moves no
-        // money and no inputs; input restore and refund happen only on a
-        // settlement-deep conflicting spend (the confirmation of an operator-issued
-        // cancelling replacement), reconciled by the confirm/abandon passes above.
-        let stuck = self.reconcile_stuck_mempool_attempts().await?;
-        summary.mempool_stuck += stuck.stuck;
-        summary.mempool_stuck_escalated += stuck.escalated;
-
-        Ok(summary)
-    }
-
-    /// Pass A: tip-derived reconciliation over the on-chain attempt ledger with
-    /// zero gateway traffic.
-    ///
-    /// Loads every on-chain attempt (one with a block height), derives
-    /// confirmations from `tip`, and classifies each per the locked branches: a
-    /// threshold-crosser is confirmed (and its linked siblings abandoned by
-    /// settlement-deep conflict), a below-threshold attempt past the rollback window
-    /// is a reorg suspect for the batched pass, and a tip briefly behind is skipped.
-    /// Returns the partial summary and the suspects to carry into the gateway pass.
-    async fn pass_a(&self, tip: u64) -> Result<(IterationSummary, Vec<ReorgSuspect>)> {
-        let attempts = attempt::load_onchain_attempts(&self.pool, CONFIRM_BATCH_LIMIT).await?;
-        let attempts = self.hydrate_attempts(attempts).await?;
-
-        let mut summary = IterationSummary::default();
-        let mut suspects = Vec::new();
-
-        for live in &attempts {
-            let Some(block_height) = live.block_height else {
-                continue;
-            };
-            // Derive confirmations from the materialised tip alone: zero gateway
-            // traffic. A tip briefly behind the attempt's height yields zero.
-            let num_confirmations = tip.saturating_sub(block_height) + 1;
-            let tip_advance = tip.saturating_sub(block_height);
-
-            if tip < block_height {
-                // The tip is behind the attempt's own height (clock skew, or a
-                // concurrent write advanced it past the last tip read). The next
-                // iteration's tip read catches up; nothing changes now.
-                summary.tip_behind += 1;
-            } else if num_confirmations >= self.config.confirmation_threshold {
-                // Crossed the threshold: confirm the attempt, promote its wallet
-                // state, flip its record, and abandon any settlement-deep-conflicting
-                // siblings, all in one transaction under the wallet lock.
-                let outcome = self
-                    .confirm_attempt(live, block_height, live.block_time, tip)
-                    .await?;
-                tally(&mut summary, outcome);
-            } else if tip_advance >= self.config.rollback_window_blocks {
-                // On chain below threshold, yet the tip has advanced past the
-                // rollback window: the arithmetic half of the two-source gate is met.
-                // Carry it into the batched pass for a fresh gateway lookup before any
-                // rollback can be decided.
-                suspects.push(ReorgSuspect {
-                    attempt_id: live.attempt_id,
-                    tx_hash: live.tx_hash,
-                    prior_block_height: block_height,
-                });
-            } else {
-                // On chain, below threshold, inside the window: ordinary live
-                // progress. No write; progress is implicit in the derived count.
-                summary.progress += 1;
-            }
-        }
-
-        Ok((summary, suspects))
-    }
-
-    /// Pass B + C + A-reverify: one batched gateway call reconciles mempool
-    /// discovery, reorg suspects, and the settlement-window re-verification over the
-    /// attempt ledger.
-    ///
-    /// Loads the mempool-only attempts (no block height) and the settlement-window
-    /// confirmed attempts, joins the carried suspects, issues one
-    /// [`crate::chain::gateway::ChainGateway::get_tx_confirmations`] call, and
-    /// reconciles each attempt against its fresh observation. A rate-limit storm
-    /// (every attempt 429) short-circuits to a rate-limited result the handler turns
-    /// into a defer.
-    async fn pass_bc(&self, suspects: &[ReorgSuspect]) -> Result<GatewayPassResult> {
         let mut summary = IterationSummary::default();
 
-        // The live attempts to query in the single batched call.
-        let attempts = self.gateway_pass_attempts(suspects).await?;
+        let attempts = self.watched_attempts(tip).await?;
         if attempts.is_empty() {
-            // Nothing to observe: no gateway call at all this iteration.
-            return Ok(GatewayPassResult {
-                summary,
-                rate_limited_until: None,
-            });
+            return Ok(summary);
         }
-        let tip = read_tip(&self.pool, &self.network).await?.ok_or_else(|| {
-            crate::Error::Config(format!("no materialised tip for {}", self.network))
-        })?;
+        // Stamped before the lookup, not after it: a batch the providers keep failing
+        // on goes to the back of the order like any other instead of blocking the rest.
+        let ids: Vec<Uuid> = attempts.iter().map(|a| a.attempt_id).collect();
+        attempt::mark_polled(&self.pool, &ids).await?;
 
-        let observations = match self.batched_observe(&attempts).await {
-            Ok(observations) => observations,
-            // A rate-limit storm (every provider returned 429) parks the loop: the
-            // handler defers until the cooldown lifts, which does NOT burn the single
-            // attempt the queue allows. No state changes this iteration.
+        let hashes: Vec<[u8; 32]> = attempts.iter().map(|a| a.tx_hash).collect();
+        let answers = match self.gateway.get_tx_confirmations(&hashes).await {
+            Ok(answers) => answers,
+            // Every provider returned 429: the handler defers until the cooldown lifts,
+            // which does NOT burn the single attempt the queue allows.
             Err(err) => match rate_limit_storm_until(&err) {
                 Some(until) => {
-                    return Ok(GatewayPassResult {
-                        summary,
-                        rate_limited_until: Some(until),
-                    });
+                    summary.rate_limited_until = Some(until);
+                    return Ok(summary);
                 }
                 None => return Err(err),
             },
         };
 
+        let mut failure = None;
         for live in &attempts {
-            let observed = observations
-                .get(&live.tx_hash)
-                .copied()
-                .unwrap_or_else(crate::chain::gateway::TxConfirmation::not_on_chain);
-            let outcome = self.reconcile_attempt(live, observed, tip).await?;
-            tally(&mut summary, outcome);
-        }
-        Ok(GatewayPassResult {
-            summary,
-            rate_limited_until: None,
-        })
-    }
-
-    /// Load the attempts the batched gateway call should observe: the mempool-only
-    /// attempts (no block height), the settlement-window confirmed attempts
-    /// (A-reverify), and the carried reorg suspects.
-    ///
-    /// An attempt may qualify under more than one source (a suspect is also an
-    /// on-chain row), so the set is keyed by attempt id to issue each hash once in
-    /// the single batched call.
-    async fn gateway_pass_attempts(&self, suspects: &[ReorgSuspect]) -> Result<Vec<LiveAttempt>> {
-        use std::collections::HashMap;
-
-        let mut by_id: HashMap<Uuid, LiveAttempt> = HashMap::new();
-
-        // Pass B: mempool-only attempts with no block height. One batched lookup
-        // discovers which have landed.
-        for live in self.load_mempool_attempts().await? {
-            by_id.insert(live.attempt_id, live);
-        }
-
-        // A-reverify + Pass C share the on-chain set: every confirmed attempt still
-        // inside the settlement window rides the same batched call so a
-        // post-confirmation reorg is caught, and any suspect Pass A collected is
-        // re-verified against a fresh lookup. Both come from the on-chain attempt
-        // enumeration; the suspect ids mark which entries reconcile as a suspect.
-        let suspect_ids: Vec<Uuid> = suspects.iter().map(|s| s.attempt_id).collect();
-        for live in self.load_onchain_attempts_for_reverify().await? {
-            by_id.entry(live.attempt_id).or_insert(live);
-        }
-
-        // Every suspect Pass A collected is re-verified by a fresh lookup, regardless
-        // of the settlement window: a below-threshold attempt past the rollback window
-        // must be re-checked even if it has slipped out of the reverify window.
-        let suspect_attempts = attempt::load_attempts_by_ids(&self.pool, &suspect_ids).await?;
-        for live in self.hydrate_attempts(suspect_attempts).await? {
-            by_id
-                .entry(live.attempt_id)
-                .and_modify(|existing| existing.is_reorg_suspect = true)
-                .or_insert(LiveAttempt {
-                    is_reorg_suspect: true,
-                    ..live
-                });
-        }
-
-        let mut attempts: Vec<LiveAttempt> = by_id.into_values().collect();
-        // Deterministic order so the batched call and the reconcile loop visit
-        // attempts in a stable sequence.
-        attempts.sort_by_key(|a| a.attempt_id);
-        Ok(attempts)
-    }
-
-    /// Load mempool-only attempts (no block height) for the batched discovery pass:
-    /// the reconcile/watch set, which never abandons on age or absence here.
-    async fn load_mempool_attempts(&self) -> Result<Vec<LiveAttempt>> {
-        let attempts = attempt::load_reconcile_attempts(&self.pool, CONFIRM_BATCH_LIMIT).await?;
-        self.hydrate_attempts(attempts).await
-    }
-
-    /// Load the on-chain attempts (those with a block height) the settlement-window
-    /// re-verification and the suspect re-check both query, keyed for the batched
-    /// gateway call.
-    async fn load_onchain_attempts_for_reverify(&self) -> Result<Vec<LiveAttempt>> {
-        // Only attempts still inside the settlement-reverify window need a fresh
-        // lookup; a deeply-settled attempt is past any reorg and is never re-queried.
-        let attempts = attempt::load_onchain_attempts(&self.pool, CONFIRM_BATCH_LIMIT).await?;
-        let tip = read_tip(&self.pool, &self.network).await?.unwrap_or(0);
-        let window = self.config.settlement_reverify_blocks;
-        let inside: Vec<attempt::ChainAttempt> = attempts
-            .into_iter()
-            .filter(|a| match a.block_height {
-                Some(h) => tip.saturating_sub(h) < window,
-                None => false,
-            })
-            .collect();
-        self.hydrate_attempts(inside).await
-    }
-
-    /// Resolve each attempt's record bytes (for the publish/replacement index
-    /// enqueue), turning the row API's [`attempt::ChainAttempt`] into the confirm
-    /// loop's [`LiveAttempt`].
-    async fn hydrate_attempts(
-        &self,
-        attempts: Vec<attempt::ChainAttempt>,
-    ) -> Result<Vec<LiveAttempt>> {
-        let mut out = Vec::with_capacity(attempts.len());
-        for a in attempts {
-            out.push(self.hydrate_attempt(a).await?);
-        }
-        Ok(out)
-    }
-
-    /// Resolve one attempt into a [`LiveAttempt`], loading its record bytes when it
-    /// serves a record (a split serves only its wallet and carries none).
-    async fn hydrate_attempt(&self, a: attempt::ChainAttempt) -> Result<LiveAttempt> {
-        let record_bytes = match a.record_id {
-            Some(record_id) => {
-                sqlx::query_scalar("SELECT record_bytes FROM cw_core.poe_record WHERE id = $1")
-                    .bind(record_id)
-                    .fetch_optional(&self.pool)
-                    .await?
+            let answer = observed(&answers, &live.tx_hash);
+            match self.reconcile_attempt(live, answer, tip).await {
+                Ok(outcome) => tally(&mut summary, outcome),
+                Err(error) => {
+                    tracing::error!(
+                        attempt_id = %live.attempt_id,
+                        error = %error,
+                        "an attempt could not be reconciled with the chain"
+                    );
+                    failure.get_or_insert(error);
+                }
             }
-            None => None,
-        };
-        Ok(LiveAttempt {
-            attempt_id: a.id,
-            kind: a.kind,
-            record_id: a.record_id,
-            wallet_id: a.wallet_id,
-            tx_hash: a.tx_hash,
-            block_height: a.block_height,
-            block_time: a.block_time,
-            first_seen_on_chain_at: a.first_seen_on_chain_at,
-            status: a.status,
-            spent_inputs: a.spent_inputs,
-            record_bytes,
-            is_reorg_suspect: false,
-        })
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(summary),
+        }
     }
 
-    /// Issue the single batched confirmation lookup for a pass's attempts.
-    async fn batched_observe(
-        &self,
-        attempts: &[LiveAttempt],
-    ) -> Result<crate::chain::gateway::TxConfirmationMap> {
-        let hashes: Vec<[u8; 32]> = attempts.iter().map(|a| a.tx_hash).collect();
-        self.gateway.get_tx_confirmations(&hashes).await
+    /// The attempts this iteration asks the chain about, those that have not landed first.
+    ///
+    /// The two sets are batched apart, so that attempts which never land cannot crowd out
+    /// the ones to be settled. A settled attempt past [`ConfirmConfig::reverify_window`]
+    /// is past any reorg and is never asked about again.
+    async fn watched_attempts(&self, tip: u64) -> Result<Vec<LiveAttempt>> {
+        let mut attempts = attempt::load_unlanded_attempts(&self.pool, CONFIRM_BATCH_LIMIT).await?;
+        attempts.extend(
+            attempt::load_landed_attempts(
+                &self.pool,
+                tip,
+                self.config.reverify_window(),
+                CONFIRM_BATCH_LIMIT,
+            )
+            .await?,
+        );
+        Ok(attempts.into_iter().map(LiveAttempt::from).collect())
     }
 
     /// Reconcile one attempt against a fresh gateway observation, running the
@@ -997,60 +812,66 @@ impl<G: crate::chain::gateway::ChainGateway> ConfirmHandler<G> {
     /// The TWO-SOURCE gate is enforced here: a rollback runs only when the attempt
     /// was previously on chain (`first_seen_on_chain_at` set) AND the fresh
     /// observation reports it gone AND the tip is past the safety window. An attempt
-    /// never abandoned on age or absence: a gone-but-no-conflicting-spend attempt is
-    /// left in the reconcile state for the operator pass.
+    /// is never abandoned on age or absence: one that is gone without a conflicting spend
+    /// stays watched, and the operator is told.
     async fn reconcile_attempt(
         &self,
         live: &LiveAttempt,
-        observed: crate::chain::gateway::TxConfirmation,
+        answer: TxConfirmation,
         tip: u64,
     ) -> Result<ReconcileOutcome> {
-        let was_on_chain = live.first_seen_on_chain_at.is_some();
-        let gone = observed.num_confirmations == 0 && observed.block_height.is_none();
-
-        if gone {
-            // Gone from a fresh lookup. If it was never on chain it is still in the
-            // mempool to our view (never abandoned on absence here). If it WAS on
-            // chain this is the second source of the reorg gate.
-            if !was_on_chain {
-                return Ok(ReconcileOutcome::Mempool);
+        let (counted, block_height, block_time) = match answer {
+            // The observed coordinates count, not the stored ones: a reorg can
+            // re-include the transaction at a new height.
+            TxConfirmation::OnChain {
+                num_confirmations,
+                block_height,
+                block_time,
+            } => (num_confirmations, block_height, block_time),
+            // Never seen on chain, so still in a mempool for all we know.
+            TxConfirmation::NotOnChain if live.first_seen_on_chain_at.is_none() => {
+                // One that has been waiting for long may have lost its input already, to a
+                // transaction that settled when this one was not among its rivals.
+                if matches!(
+                    live.status,
+                    attempt::AttemptStatus::Stuck | attempt::AttemptStatus::Superseded
+                ) {
+                    if let Some(conflict) = self.settled_conflict(live, tip).await? {
+                        return self.abandon_by_conflict(live, &conflict).await;
+                    }
+                }
+                return self
+                    .alert_unlanded(live, answer)
+                    .await
+                    .map(|alerted| alerted.unwrap_or(ReconcileOutcome::Mempool));
             }
-            return self.decide_rollback(live, tip).await;
-        }
-
-        // On chain to the fresh lookup requires REAL, COMPLETE coordinates: both a
-        // block height AND a block time. An observation that reports a confirmation
-        // count but is missing either coordinate is incomplete provider data
-        // (cross-endpoint replica lag, a truncated response, a rollback race mid-poll),
-        // never an on-chain sighting. Confirming or re-pinning on it would settle the
-        // record at a fabricated coordinate (a height 0, or a synthesized now() block
-        // time), so an incomplete observation is treated as not-yet-observed: a
-        // not-yet-on-chain attempt stays in the mempool watch set, and an
-        // already-confirmed attempt is left untouched for the next lookup.
-        let (Some(block_height), Some(block_time)) = (observed.block_height, observed.block_time)
-        else {
-            if was_on_chain {
-                return Ok(ReconcileOutcome::Progress);
+            // It WAS on chain: this is the second source of the reorg gate.
+            TxConfirmation::NotOnChain => return self.decide_rollback(live, tip).await,
+            // Nothing learnt of where it is. For one that has not been seen on chain that is
+            // worth an alert all the same, if it lasts.
+            TxConfirmation::Inconclusive if live.block_height.is_some() => {
+                return Ok(ReconcileOutcome::Unanswered);
             }
-            return Ok(ReconcileOutcome::Mempool);
+            TxConfirmation::Inconclusive => {
+                return self
+                    .alert_unlanded(live, answer)
+                    .await
+                    .map(|alerted| alerted.unwrap_or(ReconcileOutcome::Unanswered));
+            }
         };
-        // Use the observed coordinates (a reorg can re-include the transaction at a
-        // new height).
-        if observed.num_confirmations >= self.config.confirmation_threshold {
-            self.confirm_attempt(live, block_height, Some(block_time), tip)
+        // Nobody has said that a node took it: the answer to its send was lost.
+        if live.status == attempt::AttemptStatus::Recorded {
+            attempt::mark_sent(&self.pool, live.attempt_id).await?;
+        }
+        // The count and the height can come from two requests, with a reorg in between that
+        // moved the transaction to a newer block. The depth that settles it is one the
+        // height bears out as well.
+        let depth = counted.min((tip + 1).saturating_sub(block_height));
+        if depth >= self.config.confirmation_threshold {
+            self.confirm_attempt(live, block_height, block_time, tip)
                 .await
-        } else if live.is_reorg_suspect {
-            // A suspect the fresh lookup still sees on chain: the two-source gate
-            // disagreed (lag, not a reorg), so re-pin rather than roll back.
-            self.repin_attempt(live, block_height, Some(block_time))
-                .await?;
-            Ok(ReconcileOutcome::ReorgSuspectCleared)
         } else {
-            // A mempool attempt that just landed (or an A-reverify attempt still
-            // present) below threshold: re-pin the freshly observed coordinates so
-            // Pass A can settle it next iteration, and count it as live progress.
-            self.repin_attempt(live, block_height, Some(block_time))
-                .await?;
+            self.repin_attempt(live, block_height, block_time).await?;
             Ok(ReconcileOutcome::Progress)
         }
     }
@@ -1061,40 +882,26 @@ impl<G: crate::chain::gateway::ChainGateway> ConfirmHandler<G> {
     /// past it with the budget exhausted -> leave it in the reconcile state (no
     /// automatic refund under the no-validity-interval model).
     async fn decide_rollback(&self, live: &LiveAttempt, tip: u64) -> Result<ReconcileOutcome> {
-        // A confirmed attempt the settlement-window reverify pass found gone MAY be a
-        // post-confirmation reorg: the tx that had settled is no longer on chain.
-        // `settlement_depth == confirmation_threshold` and the reverify window
-        // deliberately re-checks confirmed records, so `Confirmed` is NOT terminal
-        // inside that window. But a brief absence a few blocks deep is a transient
-        // gateway/reorg hiccup that may re-include, NOT a genuine deep reorg, so the
-        // confirmation is reversed ONLY under the same two proofs that drive any
-        // rollback: a settlement-deep conflicting spend (a true double-spend reorg), or
-        // the tip past the rollback window (the arithmetic half of the two-source
-        // gate). Without one of those, the confirmed attempt is left untouched and the
-        // next pass re-observes it (it typically re-includes). When a proof holds, the
-        // confirmation is reversed FIRST — un-confirm the attempt back to an active
-        // broadcaster (coordinates cleared) and revert its record to `submitted` — so
-        // the same rollback machinery that drives a reorged-out broadcaster carries it
-        // forward. Without this reversal the abandon guard (`status NOT IN
-        // ('confirmed',...)`) and the supersede gate (`is_active_broadcaster`) both
-        // hard-exclude `confirmed`, so a confirmed-then-reorged record would reach zero
-        // rollback action and stay `confirmed` pointing at a vanished tx.
-        if live.status == attempt::AttemptStatus::Confirmed {
-            let past_window = match live.block_height {
-                Some(height) => tip.saturating_sub(height) >= self.config.rollback_window_blocks,
-                None => true,
-            };
-            let conflict = self.has_settlement_deep_conflict(live, tip).await?;
-            if !past_window && !conflict {
-                // A transient absence inside the rollback window with no death proof:
-                // leave it confirmed. The two-source gate has not been met.
-                return Ok(ReconcileOutcome::RollbackPendingWindow);
-            }
-            if !self.revert_confirmed_reorged_out(live).await? {
-                // A racing pass already reverted (or re-confirmed) it; nothing to do
-                // this pass. The next pass re-observes the reverted broadcaster.
-                return Ok(ReconcileOutcome::RollbackPendingWindow);
-            }
+        // Absence alone proves nothing yet: a brief one, a few blocks deep, is a hiccup of
+        // the provider or a reorg that takes the transaction in again. It counts only under
+        // one of the two proofs that drive a rollback: a settlement-deep conflicting spend,
+        // or the tip past the rollback window since the transaction was last seen (the
+        // arithmetic half of the two-source gate). `Confirmed` is not terminal here: the
+        // settlement window re-checks confirmed attempts for exactly this.
+        let past_window = match live.block_height {
+            Some(height) => tip.saturating_sub(height) >= self.config.rollback_window_blocks,
+            None => true,
+        };
+        let conflict = self.settled_conflict(live, tip).await?;
+        if !past_window && conflict.is_none() {
+            return Ok(ReconcileOutcome::RollbackPendingWindow);
+        }
+        // The transaction is in no block, so the ledger must stop saying that it is, and the
+        // attempt must be live again: a confirmed one can be neither abandoned nor replaced.
+        if live.block_height.is_some() && !self.take_off_chain(live).await? {
+            // Another pass moved it first, or a submit holds the wallet. The next pass
+            // observes it again.
+            return Ok(ReconcileOutcome::RollbackPendingWindow);
         }
 
         // The single money-moving proof: a confirmed transaction has spent one of
@@ -1108,279 +915,154 @@ impl<G: crate::chain::gateway::ChainGateway> ConfirmHandler<G> {
         // or refunded: a shallow conflicting spend can be reorged out and the
         // original re-land, and an absent transaction can be rebroadcast and land
         // while its inputs are unspent.
-        if let Some(outcome) = self
-            .try_abandon_on_settlement_deep_conflict(live, tip)
-            .await?
-        {
-            return Ok(outcome);
+        if let Some(conflict) = conflict {
+            return self.abandon_by_conflict(live, &conflict).await;
         }
 
-        // No settlement-deep conflict. Absence alone is not a death proof, so the
-        // only automatic action is the supersede control (a cancelling replacement),
-        // and only once the tip is past the safety window so a transient absence (a
-        // gateway hiccup, a brief reorg that may re-include) is not mistaken for a
-        // reorg.
-        let past_window = match live.block_height {
-            Some(height) => tip.saturating_sub(height) >= self.config.rollback_window_blocks,
-            None => true,
-        };
-        if !past_window {
-            // Inside the safety window: a transient absence is not yet a rollback.
-            return Ok(ReconcileOutcome::RollbackPendingWindow);
-        }
-
+        // No proof of death: the only automatic action is a cancelling replacement.
         // The rollback retry budget is read from the record's prior rollbacks.
         let Some(record_id) = live.record_id else {
             // A split has no record to roll a replacement forward for; a reorged-out
             // split is reconciled only by a settlement-deep conflict (handled above).
+            self.alert_stuck(live).await?;
             return Ok(ReconcileOutcome::RollbackBudgetExhausted);
         };
         let retry_count = self.record_rollback_retry_count(record_id).await?;
         if retry_count + 1 > self.config.max_rollback_retries {
-            // Budget exhausted: the reorged-out attempt stays in the reconcile state.
+            // Budget exhausted: what to do with the attempt is the operator's to decide.
             // Under the no-validity-interval model there is no automatic refund here;
             // input restore and refund move only on a settlement-deep conflicting
             // spend (handled above), which a confirmed cancelling replacement supplies.
+            self.alert_stuck(live).await?;
             Ok(ReconcileOutcome::RollbackBudgetExhausted)
         } else {
-            self.rollback_retry(live, record_id, retry_count).await
+            self.rollback_retry(live, record_id).await
         }
     }
 
-    /// Whether a settlement-deep conflicting spend of one of this attempt's inputs
-    /// exists, without mutating anything.
-    ///
-    /// A read-only probe sharing the same query as the abandon path, used to decide
-    /// whether a reorged-out `confirmed` attempt has a genuine death proof (so its
-    /// confirmation may be reversed) versus a transient absence (leave it confirmed).
-    async fn has_settlement_deep_conflict(&self, live: &LiveAttempt, tip: u64) -> Result<bool> {
-        let depth = self.config.settlement_depth();
-        for input in live.spent_inputs.iter() {
-            let input_ref = input.utxo_ref()?;
-            if attempt::settlement_deep_conflicting_spend(
-                &self.pool,
-                live.wallet_id,
-                &live.tx_hash,
-                &input_ref,
-                tip,
-                depth,
-            )
-            .await?
-            .is_some()
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// Abandon a reorged-out attempt if (and only if) a settlement-deep conflicting
-    /// spend of one of its inputs exists, in ONE transaction under the wallet lock.
-    ///
-    /// This is the foreign-conflict death path: a different confirmed transaction
-    /// (a cancelling replacement that already confirmed, or a foreign transaction in
-    /// the new chain) has spent one of this attempt's inputs and that spend has
-    /// itself reached the settlement depth, so this attempt can never land. When
-    /// found, the attempt is abandoned with its exclusive inputs restored, its
-    /// outputs tombstoned, its indexed record deleted, and a refund written only on
-    /// a never-confirmed record. Returns `Some(outcome)` when a conflict abandoned
-    /// the attempt (or the arm yielded on wallet-lock contention), or `None` when no
-    /// settlement-deep conflict exists (so the caller falls through to the supersede
-    /// control action — never an automatic refund).
-    async fn try_abandon_on_settlement_deep_conflict(
+    /// The settled transaction that has spent an input of the attempt, if there is one.
+    async fn settled_conflict(
         &self,
         live: &LiveAttempt,
         tip: u64,
-    ) -> Result<Option<ReconcileOutcome>> {
-        let depth = self.config.settlement_depth();
-        let inputs: Vec<UtxoRef> = live
-            .spent_inputs
-            .iter()
-            .map(AttemptInput::utxo_ref)
-            .collect::<Result<_>>()?;
-
-        // Find a settlement-deep conflicting spend and the exact winner input it
-        // spent, so the abandon restores the loser's EXCLUSIVE inputs only.
-        let mut conflict: Option<([u8; 32], u64, Vec<UtxoRef>)> = None;
-        for input in &inputs {
-            if let Some((winner_tx, winner_depth)) = attempt::settlement_deep_conflicting_spend(
-                &self.pool,
-                live.wallet_id,
-                &live.tx_hash,
-                input,
-                tip,
-                depth,
-            )
-            .await?
-            {
-                // Load the winner's full spent-input set so a shared input the winner
-                // also spent is not restored to the loser.
-                let winner_inputs =
-                    match attempt::load_attempt_by_tx_hash(&self.pool, &winner_tx).await? {
-                        Some(w) => w
-                            .spent_inputs
-                            .iter()
-                            .map(AttemptInput::utxo_ref)
-                            .collect::<Result<Vec<_>>>()?,
-                        None => vec![*input],
-                    };
-                conflict = Some((winner_tx, winner_depth, winner_inputs));
-                break;
-            }
-        }
-
-        let Some((winner_tx, winner_depth, winner_inputs)) = conflict else {
-            return Ok(None);
-        };
-
-        // Abandon under the wallet lock (it mutates wallet_utxo), yielding rather
-        // than blocking on a live submit.
-        let Some(lock) = self.acquire_wallet_for_mutation(live).await? else {
-            return Ok(Some(ReconcileOutcome::Yielded));
-        };
-
-        let attempt = match attempt::load_attempt(&self.pool, live.attempt_id).await? {
-            Some(a) => a,
-            None => {
-                let _ = lock.release().await;
-                return Ok(Some(ReconcileOutcome::AbandonedByConflict));
-            }
-        };
-
-        let mut tx = self.pool.begin().await?;
-        // A reorged-out attempt whose record never landed is refunded; a record that
-        // is already confirmed (the winner carried it) is confirmed-success and is
-        // never refunded. The flag is "record is confirmed-success" so the refund
-        // fires only on a non-terminal record.
-        let record_confirmed_success = match attempt.record_id {
-            Some(record_id) => self.record_is_confirmed(record_id).await?,
-            None => false,
-        };
-        self.abandon_attempt_in_tx(
-            &mut tx,
-            &attempt,
-            &inputs,
-            &winner_inputs,
-            &winner_tx,
-            winner_depth,
-            live.block_height.unwrap_or(0),
-            record_confirmed_success,
+    ) -> Result<Option<attempt::Conflict>> {
+        attempt::settled_conflict(
+            &self.pool,
+            live.wallet_id,
+            &live.tx_hash,
+            &live.spent_inputs,
+            tip,
+            self.config.settlement_depth(),
         )
-        .await?;
+        .await
+    }
+
+    /// Abandon an absent attempt whose input a settled transaction has spent, under the
+    /// wallet lock (yielding rather than blocking on a live submit).
+    async fn abandon_by_conflict(
+        &self,
+        live: &LiveAttempt,
+        conflict: &attempt::Conflict,
+    ) -> Result<ReconcileOutcome> {
+        let Some(lock) = self.acquire_wallet_for_mutation(live).await? else {
+            return Ok(ReconcileOutcome::Yielded);
+        };
+        let mut tx = self.pool.begin().await?;
+        if let Some(record_id) = live.record_id {
+            attempt::lock_record_attempts_in_tx(&mut tx, record_id).await?;
+        }
+        if let Some(attempt) = attempt::load_attempt(&mut *tx, live.attempt_id).await? {
+            abandon_in_tx(&mut tx, attempt, conflict).await?;
+        }
         tx.commit().await?;
         let _ = lock.release().await;
-        Ok(Some(ReconcileOutcome::AbandonedByConflict))
+        Ok(ReconcileOutcome::AbandonedByConflict)
     }
 
-    /// Whether a record is already in the `confirmed` terminal-success state.
-    async fn record_is_confirmed(&self, record_id: Uuid) -> Result<bool> {
-        let status: Option<String> =
-            sqlx::query_scalar("SELECT status FROM cw_core.poe_record WHERE id = $1")
-                .bind(record_id)
-                .fetch_optional(&self.pool)
-                .await?;
-        Ok(status.as_deref() == Some("confirmed"))
-    }
-
-    /// Reverse a post-confirmation reorg: un-confirm a `confirmed` attempt the
-    /// settlement-window reverify pass found gone, in ONE transaction under the
-    /// wallet advisory lock.
+    /// Take note that a transaction is no longer in the block it was seen in, in ONE
+    /// transaction under the wallet advisory lock. Returns whether that was done.
     ///
-    /// The attempt is moved back to `broadcast` with its on-chain coordinates cleared
-    /// (it is no longer on a block, but it DID reach the wire, so `broadcast` not
-    /// `recorded`, and `first_seen_on_chain_at` is preserved so the two-source reorg
-    /// gate still treats it as having-been-on-chain). Its wallet inputs stay
-    /// `confirmed_spent` and are deliberately NOT demoted: `confirmed_spent` is a
-    /// reserved (non-selectable) state, so the inputs remain held by the now-active
-    /// broadcaster exactly as a never-confirmed reorged-out original's `pending_spent`
-    /// inputs are, and both downstream consumers already accept `confirmed_spent` —
-    /// the abandon's input restore and a replacement's input re-lease both flip from
-    /// `pending_spent` OR `confirmed_spent`. Leaving them put avoids reintroducing a
-    /// spendable window. The record is reverted from `confirmed` to `submitted` with
-    /// its projected coordinates cleared so Pass A does not re-settle it on the stale
-    /// height; the `confirmed` index row is left in place (the original can still
-    /// re-land) and is deleted only on the proof-gated abandon. A `reorg_reverted`
-    /// event records the transition.
+    /// The attempt loses its coordinates and, if it was `confirmed`, is live again. It goes
+    /// back to `broadcast`, not `recorded`, because it did reach the wire;
+    /// `first_seen_on_chain_at` stays, so that the reorg gate still knows it has been on
+    /// chain. The record follows, and a `reorg_reverted` event tells of a confirmation taken
+    /// back. If the transaction had been settled, the record's other ones were given up on its
+    /// account, and are watched again: on the chain that took its place, one of them may be
+    /// there instead.
     ///
-    /// Guarded to a `confirmed` attempt still pointed-to by its record AND still at the
-    /// EXACT coordinates the reversal observed gone (a CAS on `status`, `tx_hash`, and
-    /// `block_height`). This is the critical safety fence for a stale observation: a
-    /// concurrent pass may have already re-confirmed the same transaction re-included
-    /// at a NEW height before this (older) gone-observation fires. Binding the revert
-    /// to the height it actually saw gone makes a re-confirmation at a different height
-    /// match zero rows, so a fresh real coordinate is never un-done by a stale reorg
-    /// observation. A racing pass that already reverted or re-confirmed it likewise
-    /// matches zero rows and the caller takes the no-op path. Returns whether the
-    /// reversal was applied.
-    async fn revert_confirmed_reorged_out(&self, live: &LiveAttempt) -> Result<bool> {
-        // The exact height the reversal observed confirmed-then-gone. A confirmed
-        // attempt always carries one (it is loaded only with a block height); a missing
-        // one is a corrupt row the reversal must not act on.
-        let Some(observed_height) = live.block_height else {
+    /// The outputs the transaction made are withdrawn from the pool, since nothing can spend
+    /// them until it lands again. Its inputs stay reserved in their spent state, held by the
+    /// live attempt; both the abandon's restore and a replacement's re-lease take them from
+    /// there.
+    ///
+    /// Bound to the very height the transaction was seen gone from. The observation may be
+    /// stale: another pass may have found the transaction in a new block meanwhile, and that
+    /// real coordinate must not be undone.
+    async fn take_off_chain(&self, live: &LiveAttempt) -> Result<bool> {
+        let Some(gone_from) = live.block_height else {
             return Ok(false);
         };
-        let observed_height = i64::try_from(observed_height)
+        let gone_from = i64::try_from(gone_from)
             .map_err(|_| crate::Error::Config("block height overflow".into()))?;
-
         let Some(lock) = self.acquire_wallet_for_mutation(live).await? else {
-            // Yielded on wallet-lock contention: a later pass retries the reversal.
             return Ok(false);
         };
 
         let mut tx = self.pool.begin().await?;
-
-        // Un-confirm the attempt: back to an active broadcaster with cleared
-        // coordinates. Guarded to `confirmed` at the EXACT observed tx_hash and height
-        // so a re-confirmation at a different height (a re-inclusion a concurrent pass
-        // already pinned) is never reverted by this stale gone-observation.
-        let reverted = sqlx::query(
+        if let Some(record_id) = live.record_id {
+            attempt::lock_record_attempts_in_tx(&mut tx, record_id).await?;
+        }
+        let taken_off = sqlx::query(
             "UPDATE cw_core.chain_attempt \
-             SET status = 'broadcast', block_height = NULL, block_time = NULL, \
+             SET status = CASE WHEN status = 'confirmed' THEN 'broadcast' ELSE status END, \
+                 block_height = NULL, block_time = NULL, \
                  next_attempt_after = NULL, updated_at = now() \
-             WHERE id = $1 AND status = 'confirmed' AND tx_hash = $2 AND block_height = $3",
+             WHERE id = $1 AND status = $2 AND block_height = $3",
         )
         .bind(live.attempt_id)
-        .bind(live.tx_hash.as_slice())
-        .bind(observed_height)
+        .bind(live.status.as_str())
+        .bind(gone_from)
         .execute(&mut *tx)
         .await?
         .rows_affected()
             == 1;
-        if !reverted {
+        if !taken_off {
             tx.rollback().await?;
             let _ = lock.release().await;
             return Ok(false);
         }
+        utxo::withdraw_outputs_in_tx(&mut tx, live.wallet_id, live.tx_hash).await?;
 
-        // Revert the record from `confirmed` to `submitted` with cleared projected
-        // coordinates, guarded so it still points at this attempt (so a record that
-        // changed hands is not touched). The cleared coordinates keep Pass A from
-        // re-settling on the stale height; the index row is left for the proof-gated
-        // abandon to delete (the original can still re-land before any replacement).
         if let Some(record_id) = live.record_id {
+            let was_confirmed = live.status == attempt::AttemptStatus::Confirmed;
+            attempt::revive_losers_in_tx(&mut tx, record_id, &live.tx_hash).await?;
             sqlx::query(
                 "UPDATE cw_core.poe_record \
-                 SET status = 'submitted', block_height = NULL, block_time = NULL \
-                 WHERE id = $1 AND status = 'confirmed' AND current_attempt_id = $2",
+                 SET status = 'submitted' \
+                 WHERE id = $1 AND status = 'confirmed' AND $3 AND current_attempt_id = $2",
             )
             .bind(record_id)
             .bind(live.attempt_id)
+            .bind(was_confirmed)
             .execute(&mut *tx)
             .await?;
+            attempt::project_record_in_tx(&mut tx, record_id).await?;
 
-            let detail = serde_json::json!({
-                "reason": "reorg_reverted",
-                "tx_hash": hex::encode(live.tx_hash),
-                "prior_block_height": live.block_height,
-            });
-            crate::events::append_subject_event(
-                &mut *tx,
-                "poe_record",
-                &record_id.to_string(),
-                "reorg_reverted",
-                &detail,
-            )
-            .await?;
+            if was_confirmed {
+                let detail = serde_json::json!({
+                    "reason": "reorg_reverted",
+                    "tx_hash": hex::encode(live.tx_hash),
+                    "prior_block_height": live.block_height,
+                });
+                crate::events::append_subject_event(
+                    &mut *tx,
+                    "poe_record",
+                    &record_id.to_string(),
+                    "reorg_reverted",
+                    &detail,
+                )
+                .await?;
+            }
         }
 
         tx.commit().await?;
@@ -1395,23 +1077,21 @@ impl<G: crate::chain::gateway::ChainGateway> ConfirmHandler<G> {
     /// Marks the attempt `confirmed`, promotes its spent inputs to `confirmed_spent`
     /// and its produced outputs to spendable/canonical, and (for a publish or
     /// replacement) flips its record to `confirmed`, copies the projection onto the
-    /// record, appends the `confirmed` event, and enqueues the single-writer index
-    /// job. When the confirmed attempt has linked siblings (an original/replacement
-    /// pair), each sibling that shares an input with the winner is abandoned by a
+    /// record, and appends the `confirmed` event.
+    /// Every other attempt that shares an input with the winner is abandoned by a
     /// settlement-deep conflict in the SAME transaction: its exclusive inputs are
-    /// restored, its outputs tombstoned, and NO refund is written (the record is
-    /// confirmed-success). Because the winner is only confirmed at/above the
+    /// restored and its outputs tombstoned. NO refund is written for a sibling (the record
+    /// is confirmed-success); a record of its own that is left without a transaction is
+    /// refunded. Because the winner is only confirmed at/above the
     /// settlement threshold, the conflicting spend that terminalises a loser is
     /// itself settlement-deep, so the abandon cannot be un-proven by a shallow reorg.
     async fn confirm_attempt(
         &self,
         live: &LiveAttempt,
         block_height: u64,
-        block_time: Option<DateTime<Utc>>,
+        block_time: DateTime<Utc>,
         tip: u64,
     ) -> Result<ReconcileOutcome> {
-        let block_time = block_time.unwrap_or_else(Utc::now);
-
         // A deeper re-confirmation of an already-confirmed attempt at the SAME height
         // is a pure no-op that touches no wallet rows (the settlement-window
         // re-verification re-observes a confirmed attempt every iteration). Short out
@@ -1422,6 +1102,9 @@ impl<G: crate::chain::gateway::ChainGateway> ConfirmHandler<G> {
         if live.status == attempt::AttemptStatus::Confirmed
             && live.block_height == Some(block_height)
         {
+            if live.yielded {
+                attempt::clear_yield(&self.pool, live.attempt_id).await?;
+            }
             return Ok(ReconcileOutcome::Confirmed);
         }
 
@@ -1434,6 +1117,9 @@ impl<G: crate::chain::gateway::ChainGateway> ConfirmHandler<G> {
         };
 
         let mut tx = self.pool.begin().await?;
+        if let Some(record_id) = live.record_id {
+            attempt::lock_record_attempts_in_tx(&mut tx, record_id).await?;
+        }
 
         let flipped =
             attempt::mark_confirmed_in_tx(&mut tx, live.attempt_id, block_height, block_time)
@@ -1446,16 +1132,10 @@ impl<G: crate::chain::gateway::ChainGateway> ConfirmHandler<G> {
             return Ok(ReconcileOutcome::Confirmed);
         }
 
-        // For a publish/replacement attempt, flip the record and enqueue its index
-        // job; a split has no record.
+        // For a publish/replacement attempt, flip the record; a split has none.
         if let Some(record_id) = live.record_id {
-            let record_flipped = self
-                .flip_record_confirmed(&mut tx, live, record_id, block_height, block_time)
+            self.flip_record_confirmed(&mut tx, live, record_id, block_height, block_time)
                 .await?;
-            if record_flipped {
-                self.enqueue_index_job(&mut tx, live, block_height, block_time)
-                    .await?;
-            }
         }
 
         // Promote the winner's wallet state: its spent inputs become confirmed_spent
@@ -1466,33 +1146,32 @@ impl<G: crate::chain::gateway::ChainGateway> ConfirmHandler<G> {
             .map(AttemptInput::utxo_ref)
             .collect::<Result<_>>()?;
         if !input_refs.is_empty() {
-            let confirmed = [crate::wallet::utxo::ConfirmedSpend {
+            let confirmed = [utxo::ConfirmedSpend {
                 spend_tx_hash: live.tx_hash,
                 inputs: input_refs.clone(),
             }];
-            crate::wallet::utxo::apply_confirmed_in_tx(
-                &mut tx,
-                live.wallet_id,
-                &confirmed,
-                &self.wallet_config,
-            )
-            .await?;
+            utxo::apply_confirmed_in_tx(&mut tx, live.wallet_id, &confirmed, &self.wallet_config)
+                .await?;
         }
 
-        // Terminalise any linked siblings (the original/replacement pair) the winner
-        // conflicts with, in this same transaction. The winner is settlement-deep
-        // (confirmed at/above the threshold), so the conflict is settlement-deep at
-        // the instant the loser is abandoned.
-        if let Some(record_id) = live.record_id {
-            self.abandon_conflicting_siblings(
-                &mut tx,
-                live,
-                record_id,
-                &input_refs,
-                block_height,
-                tip,
-            )
-            .await?;
+        // Whatever else spends an input of the winner is dead now, and goes in this same
+        // transaction: the other one of an original and its replacement, or a transaction
+        // that was built on what a split had let go of. The winner is settlement-deep at this
+        // instant, so no shallow reorg un-proves that.
+        let conflict = attempt::Conflict {
+            tx_hash: live.tx_hash,
+            block_height,
+            depth: (tip + 1).saturating_sub(block_height),
+        };
+        let rivals = attempt::live_rivals_in_tx(
+            &mut tx,
+            live.wallet_id,
+            live.attempt_id,
+            &live.spent_inputs,
+        )
+        .await?;
+        for rival in rivals {
+            abandon_in_tx(&mut tx, rival, &conflict).await?;
         }
 
         tx.commit().await?;
@@ -1504,11 +1183,14 @@ impl<G: crate::chain::gateway::ChainGateway> ConfirmHandler<G> {
     /// attempt's coordinates/tx_hash/fee/spent_inputs projection onto the record and
     /// appending the `confirmed` event, within the caller's transaction.
     ///
-    /// Guarded so it fires only on a genuine transition: `submitted` -> `confirmed`,
-    /// or a `confirmed` record at a DIFFERENT height (a reorg moved the transaction,
-    /// which needs a re-index). A same-height re-confirmation matches zero rows (a
-    /// true no-op), and a terminal record is never resurrected. Returns whether the
-    /// record transitioned (the index enqueue hangs off this being true).
+    /// The record is made to ride the attempt that landed, whichever of its attempts that
+    /// is: a record handed to a replacement, or waiting for one, may be published by the
+    /// original after all, and a later reorg must find the record by it.
+    ///
+    /// Guarded so it fires only on a genuine transition: a live record -> `confirmed`, or
+    /// a `confirmed` record at DIFFERENT coordinates (a reorg moved the transaction, or
+    /// put the record's other one in its place). A repeated confirmation matches zero rows
+    /// (a true no-op), and a failed record is never resurrected.
     async fn flip_record_confirmed(
         &self,
         tx: &mut sqlx::PgConnection,
@@ -1516,7 +1198,7 @@ impl<G: crate::chain::gateway::ChainGateway> ConfirmHandler<G> {
         record_id: Uuid,
         block_height: u64,
         block_time: DateTime<Utc>,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let height = i64::try_from(block_height)
             .map_err(|_| crate::Error::Config("block height overflow".into()))?;
         let attempt = attempt::load_attempt_in_tx(tx, &live.tx_hash).await?;
@@ -1534,12 +1216,14 @@ impl<G: crate::chain::gateway::ChainGateway> ConfirmHandler<G> {
         let flipped = sqlx::query(
             "UPDATE cw_core.poe_record \
              SET status = 'confirmed', tx_hash = $2, block_height = $3, block_time = $4, \
+                 current_attempt_id = $7, \
                  actual_fee_lovelace = COALESCE($5, actual_fee_lovelace), \
                  spent_inputs = $6, \
                  first_seen_on_chain_at = COALESCE(first_seen_on_chain_at, now()) \
              WHERE id = $1 \
-               AND (status = 'submitted' \
-                    OR (status = 'confirmed' AND block_height IS DISTINCT FROM $3))",
+               AND (status IN ('submitting', 'submitted') \
+                    OR (status = 'confirmed' \
+                        AND (block_height, tx_hash) IS DISTINCT FROM ($3, $2)))",
         )
         .bind(record_id)
         .bind(live.tx_hash.as_slice())
@@ -1547,6 +1231,7 @@ impl<G: crate::chain::gateway::ChainGateway> ConfirmHandler<G> {
         .bind(block_time)
         .bind(fee)
         .bind(spent_json)
+        .bind(live.attempt_id)
         .execute(&mut *tx)
         .await?
         .rows_affected()
@@ -1566,183 +1251,6 @@ impl<G: crate::chain::gateway::ChainGateway> ConfirmHandler<G> {
             )
             .await?;
         }
-        Ok(flipped)
-    }
-
-    /// Enqueue the single-writer index job for a confirmed attempt's transaction,
-    /// carrying the record bytes inline, within the caller's transaction.
-    async fn enqueue_index_job(
-        &self,
-        tx: &mut sqlx::PgConnection,
-        live: &LiveAttempt,
-        block_height: u64,
-        block_time: DateTime<Utc>,
-    ) -> Result<()> {
-        let Some(record_bytes) = &live.record_bytes else {
-            return Ok(());
-        };
-        let job = crate::chain::records::IndexTxJob {
-            tx_hash: hex::encode(live.tx_hash),
-            block_height,
-            block_time,
-            metadata: crate::chain::records::MetadataSource::Inline {
-                metadata_cbor: record_bytes.clone(),
-            },
-        };
-        crate::chain::records::enqueue_index_tx(&mut *tx, &job).await?;
-        Ok(())
-    }
-
-    /// Abandon every linked sibling of a freshly-confirmed winner that shares an
-    /// input with it, by settlement-deep conflict, within the caller's transaction.
-    ///
-    /// Walks the record's non-terminal attempts (the replacement watch set), and for
-    /// each one OTHER than the winner whose `spent_inputs` intersect the winner's:
-    /// mark it `abandoned` with the conflict evidence, restore its EXCLUSIVE inputs
-    /// (every input the winner did NOT spend; the shared input stays confirmed_spent
-    /// by the winner), tombstone its produced outputs, and delete its indexed
-    /// chain_records row if any. NO refund is written: the record is confirmed (the
-    /// PoE landed). Because the winner is confirmed at/above the settlement
-    /// threshold, the conflict is settlement-deep at the instant each loser is
-    /// abandoned.
-    async fn abandon_conflicting_siblings(
-        &self,
-        tx: &mut sqlx::PgConnection,
-        winner: &LiveAttempt,
-        record_id: Uuid,
-        winner_inputs: &[UtxoRef],
-        winner_block_height: u64,
-        _tip: u64,
-    ) -> Result<()> {
-        let siblings = attempt::load_record_attempts_in_tx(tx, record_id).await?;
-        let depth = self.config.settlement_depth();
-        for sibling in &siblings {
-            if sibling.tx_hash == winner.tx_hash {
-                continue;
-            }
-            let sibling_inputs: Vec<UtxoRef> = sibling
-                .spent_inputs
-                .iter()
-                .map(AttemptInput::utxo_ref)
-                .collect::<Result<_>>()?;
-            let shares_input = sibling_inputs.iter().any(|s| winner_inputs.contains(s));
-            if !shares_input {
-                // No shared input: the winner does not conflict with this sibling, so
-                // it is not proven dead by the winner. Leave it in the watch set.
-                continue;
-            }
-            // The winner is settlement-deep, so the conflict that kills this sibling
-            // is settlement-deep. Record the evidence (winner tx + its depth).
-            let winner_depth = depth;
-            self.abandon_attempt_in_tx(
-                tx,
-                sibling,
-                &sibling_inputs,
-                winner_inputs,
-                &winner.tx_hash,
-                winner_depth,
-                winner_block_height,
-                /* record_is_confirmed_success */ true,
-            )
-            .await?;
-        }
-        Ok(())
-    }
-
-    /// The shared abandon arm: mark an attempt `abandoned` by settlement-deep
-    /// conflict, restore its exclusive inputs, tombstone its outputs, delete its
-    /// indexed chain_records row, and (only on a never-confirmed record) write the
-    /// single refund, within the caller's transaction.
-    ///
-    /// `winner_inputs` are the inputs the confirmed conflicting transaction spent;
-    /// any input of the abandoned attempt that the winner also spent stays
-    /// `confirmed_spent` by the winner and is NOT restored. When
-    /// `record_is_confirmed_success` is true (the winner carried the record forward),
-    /// no refund is written; otherwise, if the record is still non-terminal, it is
-    /// flipped to `permanent_failure` with its single refund in this same
-    /// transaction.
-    #[allow(clippy::too_many_arguments)]
-    async fn abandon_attempt_in_tx(
-        &self,
-        tx: &mut sqlx::PgConnection,
-        attempt: &attempt::ChainAttempt,
-        attempt_inputs: &[UtxoRef],
-        winner_inputs: &[UtxoRef],
-        winner_tx_hash: &[u8; 32],
-        winner_depth: u64,
-        winner_block_height: u64,
-        record_is_confirmed_success: bool,
-    ) -> Result<()> {
-        let flipped = attempt::mark_abandoned_in_tx(tx, attempt.id).await?;
-        if !flipped {
-            // Already terminal: a converging path abandoned or confirmed it. Skip.
-            return Ok(());
-        }
-
-        // The settlement-deep proof-of-death evidence: the confirmed conflicting
-        // transaction hash and the depth it had reached when the abandon fired (which
-        // is at/above the settlement threshold for this arm to run).
-        let evidence = serde_json::json!({
-            "reason": "pod_conflict",
-            "conflicting_tx_hash": hex::encode(winner_tx_hash),
-            "conflicting_depth": winner_depth,
-            "conflicting_block_height": winner_block_height,
-        });
-        crate::events::append_subject_event(
-            &mut *tx,
-            "chain_attempt",
-            &attempt.id.to_string(),
-            "attempt_abandoned",
-            &evidence,
-        )
-        .await?;
-
-        // Restore the abandoned attempt's EXCLUSIVE inputs (every input the winner
-        // did not spend); a shared input stays confirmed_spent by the winner.
-        let exclusive: Vec<UtxoRef> = attempt_inputs
-            .iter()
-            .filter(|r| !winner_inputs.contains(r))
-            .copied()
-            .collect();
-        crate::wallet::utxo::restore_inputs_in_tx(&mut *tx, attempt.wallet_id, &exclusive).await?;
-
-        // Tombstone the abandoned attempt's (reorged-out) produced outputs and delete
-        // its indexed chain_records row so the index does not serve a dead tx.
-        crate::wallet::utxo::tombstone_outputs_in_tx(&mut *tx, attempt.wallet_id, attempt.tx_hash)
-            .await?;
-        crate::chain::records::delete_chain_record_by_tx_hash(&mut *tx, attempt.tx_hash).await?;
-
-        // Clear the record's pointer to the dead attempt so a future generation guard
-        // can claim it, and refund only on a never-confirmed record.
-        if let Some(record_id) = attempt.record_id {
-            sqlx::query(
-                "UPDATE cw_core.poe_record SET current_attempt_id = NULL \
-                 WHERE id = $1 AND current_attempt_id = $2",
-            )
-            .bind(record_id)
-            .bind(attempt.id)
-            .execute(&mut *tx)
-            .await?;
-
-            if !record_is_confirmed_success {
-                // The winner that supplied the conflict did NOT carry this record
-                // forward (an operator-issued cancelling replacement whose PoE never
-                // landed): refund the never-confirmed record in this same transaction.
-                // The single-refund PK(record_id) keeps it at most once. A record that
-                // is already confirmed-success never reaches here.
-                let detail = serde_json::json!({
-                    "reason": RefundReason::RollbackRetriesExhausted.as_str(),
-                    "conflicting_tx_hash": hex::encode(winner_tx_hash),
-                });
-                record_permanent_failure_in_tx(
-                    tx,
-                    record_id,
-                    RefundReason::RollbackRetriesExhausted,
-                    &detail,
-                )
-                .await?;
-            }
-        }
         Ok(())
     }
 
@@ -1758,8 +1266,11 @@ impl<G: crate::chain::gateway::ChainGateway> ConfirmHandler<G> {
         &self,
         live: &LiveAttempt,
         block_height: u64,
-        block_time: Option<DateTime<Utc>>,
+        block_time: DateTime<Utc>,
     ) -> Result<()> {
+        if live.block_height == Some(block_height) {
+            return Ok(());
+        }
         let mut tx = self.pool.begin().await?;
         if live.status == attempt::AttemptStatus::Confirmed {
             let affected = attempt::repin_confirmed_attempt_in_tx(
@@ -1770,61 +1281,22 @@ impl<G: crate::chain::gateway::ChainGateway> ConfirmHandler<G> {
             )
             .await?;
             if affected == 0 {
-                // The attempt was not `confirmed` as assumed (or already at this
-                // height): not a silent success. Re-pin the record/index coordinates
-                // is unnecessary; commit the (empty) transaction and surface nothing
-                // further. A zero here past the confirmed guard is logged as an anomaly.
+                // Another path moved it since it was loaded; its coordinates are not this
+                // observation's to change.
                 tracing::warn!(
                     attempt_id = %live.attempt_id,
                     block_height,
                     "confirmed-attempt re-pin affected zero rows"
                 );
-            } else {
-                self.repin_record_and_index(&mut tx, live, block_height, block_time)
-                    .await?;
             }
         } else {
             attempt::repin_attempt_in_tx(&mut tx, live.attempt_id, block_height, block_time)
                 .await?;
-            self.repin_record_and_index(&mut tx, live, block_height, block_time)
-                .await?;
+        }
+        if let Some(record_id) = live.record_id {
+            attempt::project_record_in_tx(&mut tx, record_id).await?;
         }
         tx.commit().await?;
-        Ok(())
-    }
-
-    /// Re-pin a record's projected coordinates (and re-enqueue the index job at the
-    /// new height for a confirmed re-inclusion) within the caller's transaction.
-    async fn repin_record_and_index(
-        &self,
-        tx: &mut sqlx::PgConnection,
-        live: &LiveAttempt,
-        block_height: u64,
-        block_time: Option<DateTime<Utc>>,
-    ) -> Result<()> {
-        let Some(record_id) = live.record_id else {
-            return Ok(());
-        };
-        let height = i64::try_from(block_height)
-            .map_err(|_| crate::Error::Config("block height overflow".into()))?;
-        sqlx::query(
-            "UPDATE cw_core.poe_record \
-             SET block_height = $2, block_time = $3, \
-                 first_seen_on_chain_at = COALESCE(first_seen_on_chain_at, now()) \
-             WHERE id = $1 AND status IN ('submitted', 'confirmed')",
-        )
-        .bind(record_id)
-        .bind(height)
-        .bind(block_time)
-        .execute(&mut *tx)
-        .await?;
-
-        // A confirmed re-inclusion at a new height must re-pin the index too, so the
-        // single writer's chain_records coordinates follow the canonical chain.
-        if live.status == attempt::AttemptStatus::Confirmed {
-            self.enqueue_index_job(tx, live, block_height, block_time.unwrap_or_else(Utc::now))
-                .await?;
-        }
         Ok(())
     }
 
@@ -1842,7 +1314,7 @@ impl<G: crate::chain::gateway::ChainGateway> ConfirmHandler<G> {
     async fn acquire_wallet_for_mutation(
         &self,
         live: &LiveAttempt,
-    ) -> Result<Option<crate::runtime::locks::AdvisoryLock>> {
+    ) -> Result<Option<AdvisoryLock>> {
         // Fast path: a non-blocking try-acquire. The common case is uncontended.
         if let Some(lock) = crate::wallet::pool::try_lock_wallet(&self.pool, live.wallet_id).await?
         {
@@ -1894,535 +1366,146 @@ impl<G: crate::chain::gateway::ChainGateway> ConfirmHandler<G> {
         Ok(u32::try_from(count.max(0)).unwrap_or(0))
     }
 
-    /// Roll a reorged-out original forward with a cancelling replacement: clear the
-    /// record's `current_attempt_id`, bump the record's rollback-retry count, and
-    /// enqueue the cancelling-replacement submit job (forced to spend the original's
-    /// inputs) in ONE transaction so a crash can never leave a rolled-back record with
-    /// no pending replacement. It does NOT supersede the original here: the submit path
-    /// supersedes the still-active original atomically with recording the replacement
-    /// (see [`Self::supersede_and_enqueue_replacement_in_tx`]).
+    /// Hand a reorged-out original's record over to a cancelling replacement.
     ///
-    /// The original is left an active broadcaster and reconcilable (it can still land
-    /// before the replacement); it is terminalised only when the replacement
-    /// re-confirms on the canonical chain to settlement depth (a settlement-deep
-    /// conflict), by the confirm/abandon symmetry. There is no refund here.
+    /// The original stays an active broadcaster that can still land, and is terminalised
+    /// only when the replacement confirms to settlement depth. There is no refund here.
     async fn rollback_retry(
         &self,
         live: &LiveAttempt,
         record_id: Uuid,
-        prior_retry_count: u32,
     ) -> Result<ReconcileOutcome> {
-        let attempt = match attempt::load_attempt(&self.pool, live.attempt_id).await? {
-            Some(a) => a,
-            None => return Ok(ReconcileOutcome::RollbackPendingWindow),
-        };
-
         let mut tx = self.pool.begin().await?;
-        let superseded = self
-            .supersede_and_enqueue_replacement_in_tx(
-                &mut tx,
-                &attempt,
-                record_id,
-                prior_retry_count,
-            )
-            .await?;
-        if !superseded {
-            tx.rollback().await?;
+        let Some(original) = attempt::load_attempt(&mut *tx, live.attempt_id).await? else {
+            return Ok(ReconcileOutcome::RollbackPendingWindow);
+        };
+        if !hand_over_in_tx(&mut tx, &original, record_id, Timing::BackedOff).await? {
             return Ok(ReconcileOutcome::RollbackPendingWindow);
         }
         tx.commit().await?;
         Ok(ReconcileOutcome::RollbackRetry)
     }
 
-    /// The shared enqueue-replacement handoff that rolls a record forward with a
-    /// cancelling replacement, within the caller's transaction.
+    /// Tell the operator about a transaction that is taking too long to land, once at each
+    /// of two points, counted from when a node first took it: past the alert threshold it
+    /// is marked `stuck`, and past the long horizon, if the chain does not know it, it is
+    /// said to be gone. Returns what was done, `None` when there is nothing (new) to say.
     ///
-    /// Moves the record to `submitted` with a cleared `current_attempt_id` and a
-    /// bumped rollback count, appends the `retrying` event, and enqueues the
-    /// cancelling-replacement submit job forced to spend the original's inputs (the
-    /// conflict the at-most-one-lands invariant rests on) in the SAME transaction.
-    ///
-    /// It does NOT supersede the original here. The supersede is the submit path's
-    /// ATOMIC supersede-and-record handoff: when the enqueued replacement submits, it
-    /// marks the still-active original `superseded` and sets the `superseded_by` link
-    /// in the same record-before-broadcast transaction that records the replacement
-    /// and claims the record's generation, so the original leaves the
-    /// active-broadcaster set the instant the replacement enters it (the one-active
-    /// index is satisfied at every instant). Pre-superseding the original here would
-    /// leave it `superseded` before the replacement submits, and the submit-side
-    /// supersede (guarded to an active broadcaster) would then no-op, so the
-    /// replacement could never record and the cancelling transaction would never be
-    /// built. The original stays reconcilable until the replacement confirms to
-    /// settlement depth; there is NO refund and NO input restore here.
-    ///
-    /// Returns `true` when the handoff was applied, `false` when the original is no
-    /// longer an active broadcaster or the record is no longer live (a racing path
-    /// already moved it), in which case the caller rolls back without acting.
-    async fn supersede_and_enqueue_replacement_in_tx(
+    /// It NEVER moves money or inputs, and abandons nothing: under the no-validity-interval
+    /// model a not-found transaction can still be sent again and land while its inputs are
+    /// unspent, so absence is no proof of death at any age. The inputs stay reserved until
+    /// a conflicting spend is settlement-deep, which is what replacing the transaction
+    /// ([`crate::chain::replace`]) brings about. One that has been replaced is expected not
+    /// to land, so nothing is said of it.
+    async fn alert_unlanded(
         &self,
-        tx: &mut sqlx::PgConnection,
-        original: &attempt::ChainAttempt,
-        record_id: Uuid,
-        prior_retry_count: u32,
-    ) -> Result<bool> {
-        // Verify the original is still an active broadcaster, but do NOT supersede it
-        // here: the actual supersede is the submit path's atomic supersede-and-record
-        // handoff, which marks the original `superseded` (guarded to an active
-        // broadcaster) in the SAME transaction that records the cancelling replacement.
-        // Pre-superseding here would make that submit-side supersede no-op, so the
-        // replacement could never record (a lost generation) and the cancelling
-        // transaction would never be built.
-        if !original.status.is_active_broadcaster() {
-            // The original is no longer an active broadcaster (already superseded,
-            // confirmed, or abandoned by a racing path): abandon the handoff.
+        live: &LiveAttempt,
+        answer: TxConfirmation,
+    ) -> Result<Option<ReconcileOutcome>> {
+        let waited = live
+            .mempool_entered_at
+            .and_then(|entered| (Utc::now() - entered).to_std().ok())
+            .unwrap_or_default();
+        match live.status {
+            attempt::AttemptStatus::Broadcast if waited >= self.config.mempool_alert_after => {
+                Ok(self
+                    .alert_stuck(live)
+                    .await?
+                    .then_some(ReconcileOutcome::Stuck))
+            }
+            attempt::AttemptStatus::Stuck
+                if answer == TxConfirmation::NotOnChain
+                    && waited >= self.config.mempool_proof_of_death_after =>
+            {
+                Ok(self
+                    .alert_presumed_dead(live)
+                    .await?
+                    .then_some(ReconcileOutcome::PresumedDead))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Mark a broadcast attempt `stuck` and raise the operator's alert, together: marked
+    /// first, a failure in between would leave the attempt stuck and nobody told. Returns
+    /// whether it was not marked yet.
+    async fn alert_stuck(&self, live: &LiveAttempt) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        if !attempt::mark_stuck(&mut *tx, live.attempt_id).await? {
             return Ok(false);
         }
-
-        // Move the record to `submitted` with a cleared attempt pointer and a bumped
-        // rollback count, guarded on the record still being live AND still pointing at
-        // THIS original. The cleared pointer forces the replacement submit down the
-        // build path (the resume preamble is skipped when no current attempt rides the
-        // record) AND satisfies the replacement's generation guard, which claims a
-        // `submitted` record with no current attempt; the submit-side supersede then
-        // re-checks and supersedes the still-active original atomically with recording
-        // the replacement. `submitting` is admitted (and normalised to `submitted`)
-        // for a stranded FIRST-publish original the recovery alert surfaced: its record
-        // never reached `submitted` because the original never broadcast, but the
-        // original is still a live in-flight attempt whose inputs are reserved, so a
-        // cancelling replacement is the correct operator resolution.
-        //
-        // The `current_attempt_id = $2` predicate makes the handoff idempotent under
-        // concurrency: two confirm passes (or a confirm pass racing an operator call)
-        // for the same reorged-out original both target this row, but only the FIRST
-        // observes it still pointing at the original — that pass clears the pointer and
-        // wins; the second matches zero rows, returns false, and the caller rolls back
-        // without bumping the count, appending a duplicate event, or enqueuing a second
-        // replacement. This mirrors the submit-side clear-pointer generation guard.
-        let row: Option<RollbackRow> = sqlx::query_as(
-            "UPDATE cw_core.poe_record \
-             SET rollback_retry_count = rollback_retry_count + 1, \
-                 current_attempt_id = NULL, \
-                 status = 'submitted' \
-             WHERE id = $1 AND current_attempt_id = $2 \
-               AND status IN ('submitting', 'submitted', 'confirmed') \
-             RETURNING rollback_retry_count, request_id",
-        )
-        .bind(record_id)
-        .bind(original.id)
-        .fetch_optional(&mut *tx)
-        .await?;
-
-        let Some(row) = row else {
-            return Ok(false);
-        };
-
-        let new_count =
-            u32::try_from(row.rollback_retry_count.max(0)).unwrap_or(prior_retry_count + 1);
-        let detail = serde_json::json!({
-            "reason": "rollback_retry",
-            "rollback_retry_count": new_count,
-            "prior_block_height": original.block_height,
-        });
-        crate::events::append_subject_event(
-            &mut *tx,
-            "poe_record",
-            &record_id.to_string(),
-            "retrying",
-            &detail,
-        )
-        .await?;
-
-        // Enqueue the cancelling replacement, forced to spend the original's inputs,
-        // in the SAME transaction as the supersede + state-clear. Use the deduplicating
-        // enqueue with a singleton key per (record, rollback generation): even if the
-        // current_attempt_id guard above were bypassed, two handoffs for the same
-        // generation can never put two replacement submit jobs in flight. The key
-        // includes the bumped count so a LATER legitimate rollback (a fresh generation
-        // after the first replacement resolves) is not suppressed by a completed job.
-        let forced_inputs = forced_inputs_from_attempt(&original.spent_inputs);
-        let job = crate::chain::submit::SubmitJob {
-            request_id: row.request_id.unwrap_or_default(),
-            record_id,
-            replacement_for: Some(hex::encode(original.tx_hash)),
-            forced_inputs,
-        };
-        let backoff_secs = rollback_retry_backoff_secs(prior_retry_count);
-        crate::runtime::enqueue::enqueue_dedupe(
-            &mut *tx,
-            crate::chain::submit::SUBMIT_QUEUE,
-            &job,
-            crate::runtime::enqueue::EnqueueOptions {
-                run_at: Some(Utc::now() + chrono::Duration::seconds(i64::from(backoff_secs))),
-                singleton_key: Some(format!("rollback:{record_id}:{new_count}")),
-                ..Default::default()
-            },
-        )
-        .await?;
-
+        self.append_alert(&mut tx, live, MEMPOOL_STUCK_EVENT)
+            .await?;
+        tx.commit().await?;
+        tracing::warn!(
+            attempt_id = %live.attempt_id,
+            wallet_id = %live.wallet_id,
+            tx_hash = %hex::encode(live.tx_hash),
+            "a transaction is not landing; the operator can have it replaced"
+        );
         Ok(true)
     }
 
-    /// The alert-only mempool reconcile pass: surface stuck transactions as an
-    /// operator-visible reconcile state. It NEVER moves money and NEVER moves
-    /// inputs.
-    ///
-    /// Over the not-yet-on-chain attempts past the alert threshold (keyed on the
-    /// attempt's `mempool_entered_at`, never the record's `created_at`):
-    ///
-    /// - a `broadcast` attempt transitions to `stuck` and raises an operator alert;
-    /// - an attempt past the long horizon whose fresh gateway lookup reports it not
-    ///   found has its alert escalated (a louder "presumed dead" reconcile state).
-    ///
-    /// Neither transition refunds, restores inputs, or abandons: under the
-    /// no-validity-interval model a not-found transaction can still be rebroadcast
-    /// and land while its inputs are unspent, so absence + horizon is not a proof of
-    /// death. The only money-moving proof is a settlement-deep conflicting spend
-    /// (the confirmation of an operator-issued cancelling replacement, reconciled by
-    /// the confirm/abandon passes), so a stuck attempt's inputs stay reserved until
-    /// that conflict or an explicit operator resolution. An attempt newer than the
-    /// alert threshold is a normal in-flight transaction and is untouched.
-    async fn reconcile_stuck_mempool_attempts(&self) -> Result<StuckReconcileSummary> {
-        let mut summary = StuckReconcileSummary::default();
-
-        let candidates = attempt::load_stuck_mempool_candidates(
-            &self.pool,
-            self.config.mempool_alert_after,
-            CONFIRM_BATCH_LIMIT,
-        )
-        .await?;
-        if candidates.is_empty() {
-            return Ok(summary);
-        }
-
-        // The escalation lookup is batched over only the candidates past the long
-        // horizon, so a stuck-but-not-yet-presumed-dead attempt costs no gateway
-        // traffic. A candidate found on chain is not absent and is left for the
-        // on-chain confirm passes; only a not-found candidate past the horizon
-        // escalates.
-        let now = Utc::now();
-        let escalation_targets: Vec<&attempt::ChainAttempt> = candidates
-            .iter()
-            .filter(|a| {
-                attempt::mempool_entry_older_than(
-                    a.mempool_entered_at,
-                    self.config.mempool_proof_of_death_after,
-                    now,
-                )
-            })
-            .collect();
-        let absent = self.observe_absent(&escalation_targets).await?;
-
-        for candidate in &candidates {
-            // Transition broadcast -> stuck and alert. A candidate already `stuck` or
-            // `superseded` re-runs this idempotently: mark_stuck no-ops a non-broadcast
-            // row, and the alert is keyed by attempt id so an operator sees one
-            // reconcile state per attempt.
-            if candidate.status == attempt::AttemptStatus::Broadcast {
-                let transitioned = attempt::mark_stuck(&self.pool, candidate.id).await?;
-                if transitioned {
-                    self.alert_stuck(candidate).await?;
-                    summary.stuck += 1;
-                }
-            }
-
-            // Escalate the alert for a candidate past the long horizon whose fresh
-            // lookup reports it not found. Still alert-only: no abandon, no restore,
-            // no refund.
-            if absent.contains(&candidate.id) {
-                self.alert_presumed_dead(candidate).await?;
-                summary.escalated += 1;
-            }
-        }
-
-        Ok(summary)
-    }
-
-    /// Look up which of the given attempts a fresh gateway observation reports not
-    /// found on chain, in one batched call.
-    ///
-    /// "Not found" is the same `gone` signal the reconcile pass uses: zero
-    /// confirmations and no block height. The result is purely an alerting signal:
-    /// under the no-validity-interval model a not-found transaction can still be
-    /// rebroadcast and land, so the caller only ever escalates an alert on it. A
-    /// gateway failure yields an empty set (no over-alerting); the next pass retries.
-    async fn observe_absent(
-        &self,
-        attempts: &[&attempt::ChainAttempt],
-    ) -> Result<std::collections::HashSet<Uuid>> {
-        let mut absent = std::collections::HashSet::new();
-        if attempts.is_empty() {
-            return Ok(absent);
-        }
-        let hashes: Vec<[u8; 32]> = attempts.iter().map(|a| a.tx_hash).collect();
-        let observations = match self.gateway.get_tx_confirmations(&hashes).await {
-            Ok(observations) => observations,
-            // A rate-limit storm or a transient gateway failure must not be read as
-            // "absent" (which would over-alert): on any lookup failure no candidate is
-            // escalated this pass, and the next pass retries.
-            Err(_) => return Ok(absent),
-        };
-        for attempt in attempts {
-            let observed = observations
-                .get(&attempt.tx_hash)
-                .copied()
-                .unwrap_or_else(crate::chain::gateway::TxConfirmation::not_on_chain);
-            let gone = observed.num_confirmations == 0 && observed.block_height.is_none();
-            if gone {
-                absent.insert(attempt.id);
-            }
-        }
-        Ok(absent)
-    }
-
-    /// Raise the operator-facing stuck alert for an attempt, on the attempt's
-    /// subject so an operator can list and act on the exact attempt.
-    async fn alert_stuck(&self, attempt: &attempt::ChainAttempt) -> Result<()> {
-        crate::events::append_subject_event(
-            &self.pool,
-            CHAIN_ATTEMPT_SUBJECT_KIND,
-            &attempt.id.to_string(),
-            MEMPOOL_STUCK_EVENT,
-            &serde_json::json!({
-                "attempt_id": attempt.id,
-                "record_id": attempt.record_id,
-                "wallet_id": attempt.wallet_id,
-                "tx_hash": hex::encode(attempt.tx_hash),
-                "mempool_entered_at": attempt.mempool_entered_at,
-            }),
-        )
-        .await?;
-        Ok(())
-    }
-
-    /// Escalate the operator-facing alert for a stuck attempt past the long horizon
-    /// whose fresh lookup reports it not found. Still alert-only.
-    async fn alert_presumed_dead(&self, attempt: &attempt::ChainAttempt) -> Result<()> {
-        crate::events::append_subject_event(
-            &self.pool,
-            CHAIN_ATTEMPT_SUBJECT_KIND,
-            &attempt.id.to_string(),
-            MEMPOOL_PRESUMED_DEAD_EVENT,
-            &serde_json::json!({
-                "attempt_id": attempt.id,
-                "record_id": attempt.record_id,
-                "wallet_id": attempt.wallet_id,
-                "tx_hash": hex::encode(attempt.tx_hash),
-                "mempool_entered_at": attempt.mempool_entered_at,
-            }),
-        )
-        .await?;
-        Ok(())
-    }
-
-    /// List the attempts an operator should see in the wedged-attempt reconcile
-    /// control surface: not-yet-on-chain attempts an operator can resolve with a
-    /// cancelling replacement, oldest first.
-    ///
-    /// Two states qualify, both not on chain (`block_height IS NULL`):
-    ///
-    ///   - `stuck` — an attempt that reached the wire and passed the mempool alert
-    ///     threshold (the confirm loop's mempool reconcile).
-    ///   - `recorded` with no mempool entry — a stranded attempt that never reached
-    ///     the wire, surfaced by the recovery sweep's stranded alert. Its
-    ///     `mempool_entered_at` is NULL, so it sorts first.
-    ///
-    /// This is the read side of the control-plane list. The matching write side is
-    /// [`issue_cancelling_replacement`](Self::issue_cancelling_replacement), the
-    /// operator resolution that drives the replacement record-before-broadcast path.
-    pub async fn list_stuck_attempts(&self, limit: i64) -> Result<Vec<StuckAttempt>> {
-        let rows: Vec<StuckAttemptRow> = sqlx::query_as(
-            "SELECT id, record_id, wallet_id, tx_hash, mempool_entered_at, yield_count \
-             FROM cw_core.chain_attempt \
-             WHERE block_height IS NULL \
-               AND (status = 'stuck' \
-                    OR (status = 'recorded' AND mempool_entered_at IS NULL)) \
-             ORDER BY mempool_entered_at ASC NULLS FIRST, created_at ASC \
-             LIMIT $1",
-        )
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
-        rows.into_iter().map(StuckAttemptRow::into_stuck).collect()
-    }
-
-    /// The operator control action that resolves a wedged attempt: issue a cancelling
-    /// replacement that re-spends one of the wedged transaction's inputs.
-    ///
-    /// This is the ONLY way to terminalise a wedged attempt without waiting for it to
-    /// land: enqueuing the replacement rolls the record forward; the submit path then
-    /// supersedes the original atomically with recording the replacement, forced to
-    /// spend the original's inputs (so it conflicts, the gateway-enforced intersection
-    /// check guarantees it). When that replacement confirms to settlement depth, the
-    /// confirm authority abandons the original by the settlement-deep conflict,
-    /// restoring its exclusive inputs and writing the refund only if the record never
-    /// landed. This action itself moves NO money and restores NO inputs; it only rolls
-    /// the record forward with a replacement.
-    ///
-    /// It resolves the two operator-actionable wedged states:
-    ///
-    ///   - `stuck` — an attempt that reached the wire (mempool) and passed the alert
-    ///     threshold without landing (the confirm loop's mempool reconcile).
-    ///   - `recorded` — a stranded attempt that never reached the wire (a broadcast
-    ///     that failed before any node observed it), surfaced by the recovery sweep's
-    ///     stranded alert. Its bytes are durable and its inputs reserved, so the same
-    ///     cancelling replacement re-spends them and produces the settlement-deep
-    ///     conflict proof a refund is gated on. A blind age-refund is never safe for a
-    ///     `recorded` attempt because the body may yet be in a mempool; the cancelling
-    ///     replacement is the proof-producing resolution instead.
-    ///
-    /// A healthy `broadcast` attempt is left alone (it is progressing normally).
-    ///
-    /// The enqueue is one transaction under the wallet lock, taken yield-not-block so
-    /// the action serialises with a live submit on the same wallet and never
-    /// deadlocks. Returns `Ok(true)` when the handoff was issued, `Ok(false)` when the
-    /// attempt is no longer a wedged active broadcaster (a racing path already resolved
-    /// it) or the action yielded on wallet-lock contention.
-    pub async fn issue_cancelling_replacement(&self, attempt_id: Uuid) -> Result<bool> {
-        let original = match attempt::load_attempt(&self.pool, attempt_id).await? {
-            Some(a) => a,
-            None => return Ok(false),
-        };
-        if !matches!(
-            original.status,
-            attempt::AttemptStatus::Stuck | attempt::AttemptStatus::Recorded
-        ) {
-            // Only a wedged attempt (stuck on the wire, or stranded recorded) is
-            // resolved by this control action; anything else (already superseded/
-            // confirmed/abandoned, or a still-healthy broadcast) is a no-op.
-            return Ok(false);
-        }
-        let Some(record_id) = original.record_id else {
-            // A split has no record to roll a replacement forward for; a stuck split
-            // is resolved by a settlement-deep conflict only.
-            return Ok(false);
-        };
-
-        // Take the wallet advisory lock yield-not-block: the handoff supersedes the
-        // original and enqueues the replacement under the lock, in the invariant lock
-        // order, so it never deadlocks with a live submit on the same wallet.
-        let Some(lock) =
-            crate::wallet::pool::try_lock_wallet(&self.pool, original.wallet_id).await?
-        else {
-            return Ok(false);
-        };
-
-        let prior_retry_count = self.record_rollback_retry_count(record_id).await?;
+    /// Raise the louder alert for a stuck attempt the chain does not know, once. Returns
+    /// whether it had not been raised yet.
+    async fn alert_presumed_dead(&self, live: &LiveAttempt) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
-        let applied = self
-            .supersede_and_enqueue_replacement_in_tx(
-                &mut tx,
-                &original,
-                record_id,
-                prior_retry_count,
-            )
-            .await?;
-        if applied {
-            tx.commit().await?;
-        } else {
-            tx.rollback().await?;
+        if !attempt::mark_presumed_dead(&mut *tx, live.attempt_id).await? {
+            return Ok(false);
         }
-        let _ = lock.release().await;
-        Ok(applied)
+        self.append_alert(&mut tx, live, MEMPOOL_PRESUMED_DEAD_EVENT)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
     }
-}
 
-/// The columns a rollback supersede returns: the bumped retry count and the
-/// originating request id (carried onto the cancelling-replacement submit job).
-#[derive(sqlx::FromRow)]
-struct RollbackRow {
-    rollback_retry_count: i32,
-    request_id: Option<String>,
-}
-
-/// The counts the alert-only mempool reconcile pass produces in one iteration.
-///
-/// Both transitions are alert-only: neither moves money nor inputs. `stuck` is the
-/// number of broadcast attempts newly transitioned to `stuck` and alerted;
-/// `escalated` is the number whose alert was escalated because they are past the
-/// long horizon and a fresh lookup reports them not found.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct StuckReconcileSummary {
-    /// Broadcast attempts newly marked `stuck` and alerted this pass.
-    stuck: u64,
-    /// Stuck attempts whose alert was escalated to "presumed dead" this pass.
-    escalated: u64,
-}
-
-/// One stuck attempt the operator-facing control surface lists.
-///
-/// The list exposes exactly what an operator needs to decide whether to issue a
-/// cancelling replacement: the attempt and record/wallet it belongs to, its
-/// transaction hash, when it entered the mempool, and how many times its
-/// confirm/abandon mutation has yielded on wallet-lock contention (a high count
-/// flags a pathologically contended wallet).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StuckAttempt {
-    /// The stuck attempt's id (the argument to
-    /// [`ConfirmHandler::issue_cancelling_replacement`]).
-    pub attempt_id: Uuid,
-    /// The record this attempt serves, for a publish/replacement; `None` for a
-    /// split.
-    pub record_id: Option<Uuid>,
-    /// The wallet whose inputs the stuck transaction reserves.
-    pub wallet_id: Uuid,
-    /// The 32-byte transaction hash, hex-encoded.
-    pub tx_hash: String,
-    /// When the transaction entered the mempool (the alert-timing basis).
-    pub mempool_entered_at: Option<DateTime<Utc>>,
-    /// How many times this attempt's confirm/abandon mutation yielded on wallet-lock
-    /// contention.
-    pub yield_count: i32,
-}
-
-/// The raw row the stuck-attempt list reads before the typed decode.
-#[derive(sqlx::FromRow)]
-struct StuckAttemptRow {
-    id: Uuid,
-    record_id: Option<Uuid>,
-    wallet_id: Uuid,
-    tx_hash: Vec<u8>,
-    mempool_entered_at: Option<DateTime<Utc>>,
-    yield_count: i32,
-}
-
-impl StuckAttemptRow {
-    fn into_stuck(self) -> Result<StuckAttempt> {
-        Ok(StuckAttempt {
-            attempt_id: self.id,
-            record_id: self.record_id,
-            wallet_id: self.wallet_id,
-            tx_hash: hex::encode(&self.tx_hash),
-            mempool_entered_at: self.mempool_entered_at,
-            yield_count: self.yield_count,
-        })
+    /// Append an operator-facing event on the attempt's subject, so that an operator can
+    /// find and act on the exact attempt.
+    async fn append_alert(
+        &self,
+        tx: &mut sqlx::PgConnection,
+        live: &LiveAttempt,
+        event_type: &str,
+    ) -> Result<()> {
+        crate::events::append_subject_event(
+            tx,
+            CHAIN_ATTEMPT_SUBJECT_KIND,
+            &live.attempt_id.to_string(),
+            event_type,
+            &serde_json::json!({
+                "attempt_id": live.attempt_id,
+                "record_id": live.record_id,
+                "wallet_id": live.wallet_id,
+                "tx_hash": hex::encode(live.tx_hash),
+                "mempool_entered_at": live.mempool_entered_at,
+            }),
+        )
+        .await?;
+        Ok(())
     }
-}
-
-/// Build the cancelling replacement's forced-input set from the superseded
-/// original attempt's recorded spent inputs, so the replacement is forced to
-/// re-spend at least one of them (the conflict the at-most-one-lands invariant
-/// rests on). An empty original input set yields an empty forced set; the submit
-/// handler treats that as a degenerate replacement and surfaces the failure through
-/// its own terminal path rather than silently double-publishing.
-fn forced_inputs_from_attempt(
-    inputs: &[crate::chain::attempt::AttemptInput],
-) -> Vec<crate::chain::submit::ForcedInput> {
-    inputs
-        .iter()
-        .map(|i| crate::chain::submit::ForcedInput {
-            tx_hash: i.tx_hash.clone(),
-            index: i.index,
-            lovelace: i.lovelace,
-        })
-        .collect()
 }
 
 impl<G: crate::chain::gateway::ChainGateway + 'static> JobHandler for ConfirmHandler<G> {
     async fn handle(&self, _ctx: JobContext) -> JobOutcome {
-        // Run one iteration. An all-provider 429 storm defers until the cooldown
-        // lifts (preserving the single attempt); otherwise the iteration completes
-        // and the cron tick re-fires the loop on its cadence.
-        match self.run_iteration().await {
+        // One pass at a time across all replicas. A pass acts on what the chain answered
+        // when it asked; were two to overlap, the slower one could settle a transaction
+        // that the other has just seen rolled back. A tick that finds a pass under way has
+        // nothing to add to it.
+        let lock = match AdvisoryLock::try_acquire(&self.pool, CONFIRM_ADVISORY_LOCK).await {
+            Ok(Some(lock)) => lock,
+            Ok(None) => return JobOutcome::Complete,
+            Err(e) => {
+                return JobOutcome::Fail {
+                    error: crate::runtime::JobError::new("confirm_lock_failed", e.to_string()),
+                };
+            }
+        };
+        let outcome = self.run_iteration().await;
+        let _ = lock.release().await;
+        // An all-provider 429 storm defers until the cooldown lifts (preserving the single
+        // attempt); otherwise the iteration completes and the cron tick re-fires the loop
+        // on its cadence.
+        match outcome {
             Ok(summary) => match summary.rate_limited_until {
                 Some(until) => JobOutcome::Defer { until },
                 None => JobOutcome::Complete,
@@ -2434,24 +1517,84 @@ impl<G: crate::chain::gateway::ChainGateway + 'static> JobHandler for ConfirmHan
     }
 }
 
-/// A reorg suspect carried from Pass A into the batched Pass B/C gateway call.
+/// Abandon an attempt that a settled transaction conflicts with, and every attempt that
+/// spends an output of one abandoned here: that output will never exist. Runs within the
+/// caller's transaction and under the wallet lock.
 ///
-/// Selected when an attempt is on chain below the confirmation threshold AND the
-/// materialised tip has advanced past the rollback window (the arithmetic half of
-/// the two-source gate). The fresh gateway lookup is the second source.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReorgSuspect {
-    /// The suspect attempt's id.
-    pub attempt_id: Uuid,
-    /// The 32-byte transaction hash to re-query.
-    pub tx_hash: [u8; 32],
-    /// The block height the attempt was last seen at (the prior height the
-    /// rollback decision compares the fresh observation against).
-    pub prior_block_height: u64,
+/// The inputs nothing else spends return to the pool, the outputs go, and the event names the
+/// conflicting transaction. The public index is the scan's, which reads the blocks again when
+/// they were rolled back. A record left without its transaction rides
+/// another of its own that can still land, if there is one. If none can, and none has
+/// settled, the record is refunded.
+async fn abandon_in_tx(
+    tx: &mut sqlx::PgConnection,
+    attempt: attempt::ChainAttempt,
+    conflict: &attempt::Conflict,
+) -> Result<()> {
+    let conflicting_tx_hash = hex::encode(conflict.tx_hash);
+    let mut dead = vec![attempt];
+    while let Some(attempt) = dead.pop() {
+        if !attempt::mark_abandoned_in_tx(tx, attempt.id, conflict).await? {
+            // A converging path abandoned or confirmed it.
+            continue;
+        }
+        crate::events::append_subject_event(
+            &mut *tx,
+            CHAIN_ATTEMPT_SUBJECT_KIND,
+            &attempt.id.to_string(),
+            "attempt_abandoned",
+            &serde_json::json!({
+                "reason": "pod_conflict",
+                "conflicting_tx_hash": conflicting_tx_hash,
+                "conflicting_depth": conflict.depth,
+                "conflicting_block_height": conflict.block_height,
+            }),
+        )
+        .await?;
+
+        let inputs: Vec<UtxoRef> = attempt
+            .spent_inputs
+            .iter()
+            .map(AttemptInput::utxo_ref)
+            .collect::<Result<_>>()?;
+        utxo::restore_inputs_in_tx(&mut *tx, attempt.wallet_id, &inputs).await?;
+        utxo::tombstone_outputs_in_tx(&mut *tx, attempt.wallet_id, attempt.tx_hash).await?;
+        dead.extend(
+            attempt::live_spenders_in_tx(&mut *tx, attempt.wallet_id, &attempt.tx_hash).await?,
+        );
+
+        let Some(record_id) = attempt.record_id else {
+            continue;
+        };
+        sqlx::query(
+            "UPDATE cw_core.poe_record SET current_attempt_id = NULL \
+             WHERE id = $1 AND current_attempt_id = $2",
+        )
+        .bind(record_id)
+        .bind(attempt.id)
+        .execute(&mut *tx)
+        .await?;
+        let handed_back = attempt::hand_back_in_tx(&mut *tx, record_id).await?;
+        attempt::project_record_in_tx(&mut *tx, record_id).await?;
+        if !handed_back {
+            // Refunds nothing while the record has an attempt that is not abandoned.
+            let detail = serde_json::json!({
+                "reason": RefundReason::RollbackRetriesExhausted.as_str(),
+                "conflicting_tx_hash": conflicting_tx_hash,
+            });
+            record_permanent_failure_in_tx(
+                tx,
+                record_id,
+                RefundReason::RollbackRetriesExhausted,
+                &detail,
+            )
+            .await?;
+        }
+    }
+    Ok(())
 }
 
-/// A live attempt the confirm loop reconciles, loaded for a pass and hydrated with
-/// its record bytes (for the index enqueue) when it serves a record.
+/// A live attempt the confirm loop reconciles, loaded for a pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveAttempt {
     /// The attempt's id.
@@ -2471,32 +1614,35 @@ pub struct LiveAttempt {
     /// When the transaction was first seen on chain, if ever (the prior-sighting
     /// half of the two-source reorg gate).
     pub first_seen_on_chain_at: Option<DateTime<Utc>>,
+    /// When a node first took the transaction, if ever.
+    pub mempool_entered_at: Option<DateTime<Utc>>,
     /// The attempt's lifecycle status (decides the re-pin arm: a `confirmed` attempt
     /// re-pins under the confirmed guard).
     pub status: crate::chain::attempt::AttemptStatus,
     /// The wallet inputs the transaction spends; promoted on confirm, used to detect
     /// a settlement-deep conflict on abandon.
     pub spent_inputs: Vec<AttemptInput>,
-    /// The record's canonical bytes, carried inline into the index_tx job on a
-    /// threshold-flip; `None` for a split (no record) or when the record was already
-    /// terminalised.
-    pub record_bytes: Option<Vec<u8>>,
-    /// Whether this attempt was carried into the batched pass as a reorg suspect. A
-    /// suspect the fresh lookup still sees on chain reconciles as
-    /// `ReorgSuspectCleared` rather than plain `Progress`.
-    pub is_reorg_suspect: bool,
+    /// Whether a change to the attempt had to yield the wallet and is still to be made.
+    pub yielded: bool,
 }
 
-/// The result of the batched Pass B/C gateway call: the partial summary it
-/// produced and, when every provider was rate-limited, the instant the cooldown
-/// lifts.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct GatewayPassResult {
-    /// The outcomes the pass aggregated.
-    pub summary: IterationSummary,
-    /// When every provider in the failover pair returned 429 this pass, the
-    /// instant the cooldown lifts; `None` otherwise.
-    pub rate_limited_until: Option<DateTime<Utc>>,
+impl From<attempt::ChainAttempt> for LiveAttempt {
+    fn from(a: attempt::ChainAttempt) -> Self {
+        Self {
+            attempt_id: a.id,
+            kind: a.kind,
+            record_id: a.record_id,
+            wallet_id: a.wallet_id,
+            tx_hash: a.tx_hash,
+            block_height: a.block_height,
+            block_time: a.block_time,
+            first_seen_on_chain_at: a.first_seen_on_chain_at,
+            mempool_entered_at: a.mempool_entered_at,
+            status: a.status,
+            spent_inputs: a.spent_inputs,
+            yielded: a.next_attempt_after.is_some(),
+        }
+    }
 }
 
 /// The instant a rate-limit storm parks the confirm loop until, or `None` when
@@ -2521,48 +1667,21 @@ fn tally(summary: &mut IterationSummary, outcome: ReconcileOutcome) {
     match outcome {
         ReconcileOutcome::Confirmed => summary.confirmed += 1,
         ReconcileOutcome::Progress => summary.progress += 1,
-        ReconcileOutcome::TipBehind => summary.tip_behind += 1,
-        ReconcileOutcome::ReorgSuspectCleared => summary.reorg_suspect_cleared += 1,
         ReconcileOutcome::RollbackRetry => summary.rollback_retry += 1,
         ReconcileOutcome::RollbackBudgetExhausted => summary.rollback_budget_exhausted += 1,
         ReconcileOutcome::RollbackPendingWindow => summary.rollback_pending_window += 1,
         ReconcileOutcome::AbandonedByConflict => summary.abandoned_by_conflict += 1,
         ReconcileOutcome::Mempool => summary.mempool += 1,
+        ReconcileOutcome::Stuck => summary.stuck += 1,
+        ReconcileOutcome::PresumedDead => summary.presumed_dead += 1,
+        ReconcileOutcome::Unanswered => summary.unanswered += 1,
         ReconcileOutcome::Yielded => summary.yielded += 1,
     }
-}
-
-/// Fold one summary's counts into another (Pass A's into the iteration total).
-fn fold_summary(into: &mut IterationSummary, other: &IterationSummary) {
-    into.confirmed += other.confirmed;
-    into.progress += other.progress;
-    into.tip_behind += other.tip_behind;
-    into.reorg_suspect_cleared += other.reorg_suspect_cleared;
-    into.rollback_retry += other.rollback_retry;
-    into.rollback_budget_exhausted += other.rollback_budget_exhausted;
-    into.rollback_pending_window += other.rollback_pending_window;
-    into.abandoned_by_conflict += other.abandoned_by_conflict;
-    into.mempool += other.mempool;
-    into.mempool_stuck += other.mempool_stuck;
-    into.mempool_stuck_escalated += other.mempool_stuck_escalated;
-    into.yielded += other.yielded;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rollback_backoff_grows_then_caps() {
-        assert_eq!(rollback_retry_backoff_secs(0), 20);
-        assert_eq!(rollback_retry_backoff_secs(1), 40);
-        assert_eq!(rollback_retry_backoff_secs(2), 80);
-        assert_eq!(rollback_retry_backoff_secs(3), 160);
-        // 20 * 2^4 = 320 -> capped at 300.
-        assert_eq!(rollback_retry_backoff_secs(4), 300);
-        // A large count saturates at the cap, never overflowing.
-        assert_eq!(rollback_retry_backoff_secs(100), 300);
-    }
 
     #[test]
     fn confirm_policy_is_a_single_attempt_singleton_loop() {

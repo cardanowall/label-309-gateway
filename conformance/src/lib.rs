@@ -12,16 +12,17 @@
 //! - **Boot one in-process.** [`BootedGateway::start`] creates an isolated
 //!   database, runs the migrator, wires a conformance pricing seam, serves the
 //!   engine router on an ephemeral port, and seeds an operator/account/api-key
-//!   directly (there is no public key-issuance API yet, so the harness writes the
-//!   credential into the database). The published clients drive it over real HTTP.
+//!   directly in the database, so the data-plane legs do not route through the
+//!   control plane they are not testing. The published clients drive it over
+//!   real HTTP.
 //!   This is what the default live suite uses.
 //! - **Target an external one.** [`base_url`] and [`database_url`] read
 //!   `GATEWAY_BASE_URL` and `GATEWAY_CONFORMANCE_DATABASE_URL`, so the same flows
 //!   can run against a separately booted binary (for the live preprod leg).
 //!
 //! The chain side is stubbed for every flow except the live preprod leg in the
-//! gate: [`BootedGateway::stub_confirm`] anchors a published record into the
-//! indexer exactly as the confirm loop's threshold flip would, so the records
+//! gate: [`BootedGateway::stub_confirm`] confirms a published record and puts it into
+//! the index exactly as the confirm loop and the scan would, so the records
 //! read surface returns it without a real submission.
 
 use std::sync::Arc;
@@ -357,7 +358,7 @@ impl BootedGateway {
     /// row and advance its `poe_record` to a confirmed, on-chain state.
     ///
     /// This is the offline Stub-gateway path: it does for one record exactly what
-    /// the confirm loop's threshold flip and the index writer do on a real
+    /// the confirm loop and the chain scan do on a real
     /// settlement, so the records read surface (list, get, the owner projection)
     /// returns the record without a real Cardano submission. Returns the synthetic
     /// transaction hash (64-char lowercase hex) the record was anchored under.
@@ -576,8 +577,13 @@ impl BootedGateway {
 
     /// Re-arm every still-`pending` delivery row for an endpoint to due now, so the
     /// next [`Self::run_delivery`] pass retries it without waiting on the
-    /// (possibly multi-second) jittered backoff. Returns how many rows were re-armed.
+    /// (possibly multi-second) jittered backoff, nor on the pause of an endpoint that keeps
+    /// failing. Returns how many rows were re-armed.
     pub async fn rearm_pending(&self, endpoint_id: Uuid) -> Result<u64, sqlx::Error> {
+        sqlx::query("UPDATE cw_core.webhook_endpoint SET next_send_at = NULL WHERE id = $1")
+            .bind(endpoint_id)
+            .execute(&self.pool)
+            .await?;
         let affected = sqlx::query(
             "UPDATE cw_core.webhook_delivery SET next_attempt_at = now() \
              WHERE endpoint_id = $1 AND state = 'pending'",

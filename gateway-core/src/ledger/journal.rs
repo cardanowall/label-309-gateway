@@ -439,6 +439,14 @@ where
     .fetch_optional(&mut *txn)
     .await?
     .unwrap_or(0);
+
+    // Whoever held the lock may have been the same call. What it left of the balance is not
+    // what this one is to be measured against.
+    if let Some(out) = read_logged_clamp(&mut txn, account_id, amount_micros, r#ref).await? {
+        txn.commit().await?;
+        outer.commit().await?;
+        return Ok(out);
+    }
     let available = balance_micros.max(0);
     let debited = amount_micros.min(available);
 
@@ -456,7 +464,12 @@ where
             metadata: json!({ "reason": reason, "clamped_request_micros": amount_micros }),
             request_id,
         };
-        insert_ledger_entry(&mut *txn, &entry).await?;
+        // The entry of a clamp comes with its log row, so this one is of something else.
+        if insert_ledger_entry(&mut *txn, &entry).await? == InsertOutcome::AlreadyApplied {
+            return Err(Error::Config(format!(
+                "the ref {ref:?} already names a ledger adjustment that is not a clamped debit"
+            )));
+        }
     }
 
     let log_insert = sqlx::query(
@@ -470,9 +483,8 @@ where
     .execute(&mut *txn)
     .await;
 
-    // Insert-first idempotency, belt-and-suspenders: the anchor lock already
-    // serialises same-account callers, but a unique-violation here (e.g. a racer
-    // that committed under a different account-lock path) is resolved by
+    // The balance lock serialises the callers, but an account that was never funded has no
+    // balance row to lock. There a unique-violation is resolved by
     // re-reading the committed row rather than erroring. A debit ledger row, if
     // any, rolls back with the aborted inner transaction — so we restart a clean
     // one to read the winner; READ COMMITTED gives the re-read a fresh snapshot,
@@ -573,19 +585,17 @@ pub struct LedgerHistoryRow {
     pub entry_ref: Option<String>,
     /// The quote a publish debit consumed, or `None`.
     pub quote_id: Option<Uuid>,
-    /// The Cardano network fee component of a publish debit, in micro-USD,
-    /// LEFT JOINed from the consumed quote. `None` for any entry that is not a
-    /// publish (no quote to join) — storage charges, adjustments, refunds.
+    /// The network fee in a publish debit, in micro-USD, from the consumed quote. `None`
+    /// for any other entry.
     pub network_usd_micros: Option<i64>,
-    /// The service-fee (margin) component of a publish debit, in micro-USD,
-    /// from the consumed quote. `None` for non-publish entries. The publish
-    /// debit amount equals `network_usd_micros + service_usd_micros` — the
-    /// margin is parked on the publish line (the storage charge is billed at
-    /// raw cost on its own line) so a storage-only upload can be refunded
-    /// independently.
+    /// The cost of the storage in an upload debit, in micro-USD, from the upload it paid
+    /// for. `None` for any other entry.
+    pub storage_usd_micros: Option<i64>,
+    /// The service fee in a publish or an upload debit, in micro-USD: the markup on the
+    /// cost beside it. The two sum to the debit. `None` for any other entry.
     pub service_usd_micros: Option<i64>,
-    /// The markup the publish was priced at, as a fraction (e.g. `0.2500` =
-    /// 25%), from the consumed quote. `None` for non-publish entries.
+    /// The markup the debit was priced at, as a fraction (e.g. `0.2500` = 25%). `None` for
+    /// an entry that is neither a publish nor an upload debit.
     pub margin_pct: Option<rust_decimal::Decimal>,
     /// Opaque structured context stamped at insert (never interpreted here).
     pub metadata: serde_json::Value,
@@ -612,18 +622,22 @@ pub async fn list_ledger_entries(
         Some((at, id)) => (Some(at), Some(id)),
         None => (None, None),
     };
-    // LEFT JOIN the consumed quote so a publish debit carries its own cost
-    // breakdown (network fee + service fee + margin) inline; non-publish rows
-    // have a NULL quote_id and so NULL breakdown columns. This is the only read
-    // surface for the per-publish components — there is no read-by-quote-id
-    // endpoint — so the account-facing history can decompose each publish line
-    // into the figures the user can reconcile against the chain explorer.
+    // A debit carries its own cost breakdown inline: a publish from the quote it consumed,
+    // an upload from the attempt its ref names. This is the only read surface for the
+    // components, so the account-facing history can decompose each line into the figures
+    // the user can reconcile. The CASE keeps the cast away from the refs of other kinds,
+    // which need not be ids.
     let rows: Vec<LedgerHistoryRow> = sqlx::query_as(
         "SELECT l.id, l.kind, l.amount_micros, l.ref AS entry_ref, l.quote_id, \
-                q.network_usd_micros, q.service_usd_micros, q.margin_pct, \
+                q.network_usd_micros, \
+                u.charged_usd_micros - u.service_usd_micros AS storage_usd_micros, \
+                COALESCE(q.service_usd_micros, u.service_usd_micros) AS service_usd_micros, \
+                COALESCE(q.margin_pct, u.margin_pct) AS margin_pct, \
                 l.metadata, l.occurred_at \
          FROM cw_core.balance_ledger l \
          LEFT JOIN cw_core.publish_quote q ON q.id = l.quote_id \
+         LEFT JOIN cw_core.storage_upload_attempt u \
+                ON u.id = CASE WHEN l.kind = 'storage_upload' THEN l.ref::uuid END \
          WHERE l.account_id = $1 \
            AND ($2::timestamptz IS NULL OR (l.occurred_at, l.id) < ($2, $3)) \
          ORDER BY l.occurred_at DESC, l.id DESC \

@@ -1,7 +1,8 @@
-//! The upload-attempt state machine: the durable reservation that makes a paid
-//! storage upload crash-deterministic and exactly-once-charged.
+//! The upload-attempt state machine: the durable reservation that makes a storage upload
+//! crash-deterministic and exactly-once-charged.
 //!
-//! A paid upload is a three-phase saga. The route signs the ANS-104 data item once
+//! An upload is a three-phase saga. One within the free window goes through it too, with
+//! nothing held and nothing charged. The route signs the ANS-104 data item once
 //! (the randomised RSA-PSS signature, and therefore the item id, is fixed from
 //! here), then:
 //!
@@ -10,14 +11,14 @@
 //!      provider is paid. A second concurrent request for the same logical upload
 //!      (`account_id, backend, sha256`) loses the partial-unique insert and instead
 //!      ATTACHES to the existing live attempt: no second hold, signature, or charge.
-//!   2. [`claim_post_lease`] fences the external POST: among the many contenders
-//!      that may legitimately settle one `reserved` attempt (the live handler, an
-//!      attached retry, a recovery sweep), exactly one holds the POST window at a
-//!      time.
-//!   3. [`commit_attempt`] (provider 2xx) or [`release_attempt`] (definite failure)
-//!      settles the attempt with a compare-and-set on `state`, so the live handler
+//!   2. [`PostLease`](crate::storage::PostLease) fences the send: of the live handler
+//!      and the recovery sweep, one at a time sends a `reserved` attempt's content.
+//!   3. [`commit_attempt`] (the provider stored it) or a release (it did not, and will
+//!      not) settles the attempt with a compare-and-set on `state`, so the live handler
 //!      and the recovery sweep can never both settle one attempt: the CAS has one
-//!      winner, and the loser performs no ledger side effect.
+//!      winner, and the loser performs no ledger side effect. A release also needs that
+//!      nobody else is sending the content: it would return the money for something being
+//!      stored right now.
 //!
 //! Every ledger row the saga writes keys its `ref` on the attempt id, so the hold,
 //! its release, the final charge, and any refund all correlate on one stable key
@@ -28,14 +29,19 @@
 //! the route promotes that file off the auto-delete guard before [`reserve_attempt`]
 //! and deletes it on settlement.
 
+use std::time::Duration;
+
 use rust_decimal::Decimal;
 use serde_json::json;
 use uuid::Uuid;
 
+use crate::ledger::charge::Charge;
 use crate::ledger::journal::{insert_ledger_entry, LedgerEntry, ACCOUNT_SUBJECT_KIND};
-use crate::storage::backend::StorageReceipt;
+use crate::storage::backend::{CreditCost, StorageReceipt};
 use crate::storage::credit::{insert_credit_entry, CreditEntry, CreditKind};
 use crate::storage::persist::{lookup_receipt, PersistedUpload};
+use crate::storage::send::PostLease;
+use crate::storage::session::CompletionClaim;
 use crate::{Error, Result};
 
 /// A test-only interleaving gate for the lost-slot window of [`reserve_attempt`].
@@ -119,13 +125,10 @@ pub mod race_window {
     }
 }
 
-/// The terminal, client-facing event a recovery sweep emits when an attempt is
-/// unrecoverable: the provider confirms the bytes never landed AND the durable
-/// staged content did not survive, so the body cannot be reconstructed. It rides
-/// the owning account's subject (the failing upload predates any PoE record, so
-/// there is no record subject to hang it on, and the account is the identity that
-/// must re-upload). Its SSE projection is a distinct wire name so a client tells a
-/// retryable upload failure apart from an ordinary balance change.
+/// The client-facing event of an upload that ended without being stored after its request had
+/// been answered: the recovery sweep gave it up or an operator closed it. It rides the owning
+/// account's subject, for the upload predates any PoE record. Its SSE projection has a name
+/// of its own, so a client tells it apart from an ordinary balance change.
 pub const STORAGE_UPLOAD_FAILED_EVENT: &str = "storage.upload.failed";
 
 /// The state an attempt is in. `reserved` is the only mutable state; `committed`
@@ -174,6 +177,11 @@ pub enum ReleaseReason {
     /// durable staged content did not survive, so the body cannot be reconstructed.
     /// The client MUST re-upload the original bytes.
     UnrecoverableStagedContentLost,
+    /// No send went through in all the tries an upload gets. The provider does not hold the
+    /// bytes, and the client may upload the same content again.
+    SendsExhausted,
+    /// An operator closed the upload. The client may upload the same content again.
+    ClosedByOperator,
 }
 
 impl ReleaseReason {
@@ -183,6 +191,22 @@ impl ReleaseReason {
         match self {
             ReleaseReason::ProviderRejected => "provider_rejected",
             ReleaseReason::UnrecoverableStagedContentLost => "unrecoverable_staged_content_lost",
+            ReleaseReason::SendsExhausted => "sends_exhausted",
+            ReleaseReason::ClosedByOperator => "closed_by_operator",
+        }
+    }
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "provider_rejected" => Ok(ReleaseReason::ProviderRejected),
+            "unrecoverable_staged_content_lost" => {
+                Ok(ReleaseReason::UnrecoverableStagedContentLost)
+            }
+            "sends_exhausted" => Ok(ReleaseReason::SendsExhausted),
+            "closed_by_operator" => Ok(ReleaseReason::ClosedByOperator),
+            other => Err(Error::Config(format!(
+                "unknown attempt release reason {other:?}"
+            ))),
         }
     }
 }
@@ -223,6 +247,9 @@ pub struct Attempt {
     pub state: AttemptState,
     /// Why the attempt was released, set only in the `released` state.
     pub release_reason: Option<ReleaseReason>,
+    /// When the content is due to be sent again, after a send that ended without a clear
+    /// answer.
+    pub next_send_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl Attempt {
@@ -248,6 +275,7 @@ struct AttemptRow {
     data_item_id: String,
     state: String,
     release_reason: Option<String>,
+    next_send_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl AttemptRow {
@@ -261,18 +289,11 @@ impl AttemptRow {
             .map_err(|_| Error::Config("attempt byte count is negative".into()))?;
         let chargeable_bytes = u64::try_from(self.chargeable_bytes)
             .map_err(|_| Error::Config("attempt chargeable bytes is negative".into()))?;
-        let release_reason = match self.release_reason.as_deref() {
-            None => None,
-            Some("provider_rejected") => Some(ReleaseReason::ProviderRejected),
-            Some("unrecoverable_staged_content_lost") => {
-                Some(ReleaseReason::UnrecoverableStagedContentLost)
-            }
-            Some(other) => {
-                return Err(Error::Config(format!(
-                    "unknown attempt release reason {other:?}"
-                )))
-            }
-        };
+        let release_reason = self
+            .release_reason
+            .as_deref()
+            .map(ReleaseReason::from_str)
+            .transpose()?;
         Ok(Attempt {
             id: self.id,
             account_id: self.account_id,
@@ -286,6 +307,7 @@ impl AttemptRow {
             data_item_id: self.data_item_id,
             state: AttemptState::from_str(&self.state)?,
             release_reason,
+            next_send_at: self.next_send_at,
         })
     }
 }
@@ -313,13 +335,13 @@ pub struct ReserveSpec<'a> {
     pub bytes: u64,
     /// The chargeable bytes (netted of the free window).
     pub chargeable_bytes: u64,
-    /// The deterministic user-facing USD storage charge (`> 0`, the free path takes
-    /// no attempt).
-    pub charged_usd_micros: i64,
+    /// The deterministic user-facing storage charge, zero within the free window.
+    pub charge: Charge,
+    /// The markup the charge was priced with, as a fraction.
+    pub margin_pct: Decimal,
     /// The operator's believed winc consumption, held against the funding source
-    /// until the reconcile cron corrects it. Nonzero (the credit-ledger CHECK
-    /// rejects a zero delta).
-    pub estimated_winc: Decimal,
+    /// until the receipt names the real one.
+    pub credit_cost: CreditCost,
     /// The data-item id (SHA-256 of the signature).
     pub data_item_id: &'a str,
     /// The signature bytes (RSA-4096 = 512 bytes).
@@ -332,27 +354,41 @@ pub struct ReserveSpec<'a> {
     pub staged_path: &'a str,
     /// The originating request id, stamped on the ledger entries for tracing.
     pub request_id: Option<Uuid>,
+    /// The upload session the content came through. The reservation points it at the attempt.
+    pub session: Option<CompletionClaim>,
+    /// How long the lease on sending the content lasts unless renewed.
+    pub lease_ttl: Duration,
 }
 
 /// The result of trying to reserve the live slot for a logical upload.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum ReserveOutcome {
-    /// This request won the live-slot race: it owns the attempt and must proceed to
-    /// claim the POST window and upload.
-    Claimed(Attempt),
+    /// This request won the live-slot race: the attempt is its own to send, and it has held
+    /// the lease on that since the row exists. So nobody judges the content lost while it is
+    /// being moved into place, and nothing that can fail lies in between.
+    Claimed(PostLease),
     /// A concurrent request already owns the live slot for this logical upload; this
     /// request ATTACHED to it. The carried attempt is the winner's: a `reserved`
     /// one is still in flight (the caller returns the `accepted` disposition). No
     /// second hold, signature, or charge was taken.
     Attached(Attempt),
-    /// The live slot was lost to a concurrent request that has since committed: the
-    /// winner already stored these exact bytes for this account on this backend, so
-    /// the prior receipt satisfies the upload. The caller returns it as a dedup hit;
-    /// no second hold, signature, or charge was taken.
+    /// These exact bytes have been stored for this account on this backend since the caller
+    /// looked, so the prior receipt satisfies the upload. The caller returns it as a dedup
+    /// hit; nothing was held or charged.
     Deduplicated(PersistedUpload),
     /// Affordability failed under the locked balance: the reservation was rolled
-    /// back, nothing was held, the provider is never paid. The caller returns 402.
-    InsufficientFunds,
+    /// back, nothing was held, the provider is never paid. The caller returns 402
+    /// with the balance it was refused at.
+    InsufficientFunds { balance_micros: i64 },
+    /// The credit of the funding source does not cover the content any more: other uploads
+    /// have taken it since the caller looked. Nothing was held.
+    InsufficientCredit,
+    /// The funding source was drained since the caller was entitled to it. Nothing was held;
+    /// another source may serve the caller by now.
+    SourceNotActive,
+    /// The session the content came through is no longer the caller's to complete, or is
+    /// gone. Nothing was held.
+    SessionTakenOver,
 }
 
 /// Reserve the live slot for a logical upload, placing the USD hold and the
@@ -368,11 +404,9 @@ pub enum ReserveOutcome {
 /// is attempt insert -> balance `FOR UPDATE` -> `balance_ledger` -> the winc journal,
 /// matching the wallet side's discipline so two storage transactions never deadlock.
 ///
-/// The lost-slot case converges rather than erroring: when the conflicting winner
-/// has already left `reserved` (it committed or was released between this insert's
-/// conflict and the attach read), the slot is now free, so this re-reads
-/// `storage_upload` for a committed receipt — a hit is a [`ReserveOutcome::Deduplicated`]
-/// success — and otherwise retries the claim from the top against the freed slot.
+/// A contender that has settled in the meantime does not make this an error. Its slot is
+/// free, so the claim is tried again; and when it has stored the bytes, its receipt is found
+/// in the transaction of the claim and answers the upload ([`ReserveOutcome::Deduplicated`]).
 pub async fn reserve_attempt(
     pool: &sqlx::PgPool,
     spec: &ReserveSpec<'_>,
@@ -384,8 +418,10 @@ pub async fn reserve_attempt(
         .map_err(|_| Error::Config("upload byte count overflows i64".into()))?;
     let chargeable_i64 = i64::try_from(spec.chargeable_bytes)
         .map_err(|_| Error::Config("chargeable byte count overflows i64".into()))?;
+    let charged_usd_micros = spec.charge.total_usd_micros();
 
     loop {
+        let lease = PostLease::new(pool, id, spec.lease_ttl);
         let mut txn = pool.begin().await?;
 
         // The authoritative live-slot claim. A losing insert (a concurrent contender
@@ -393,9 +429,12 @@ pub async fn reserve_attempt(
         let inserted: Option<(Uuid,)> = sqlx::query_as(
             "INSERT INTO cw_core.storage_upload_attempt \
                (id, account_id, operator_id, funding_source_id, backend, sha256, bytes, \
-                chargeable_bytes, charged_usd_micros, estimated_winc, data_item_id, \
-                data_item_signature, data_item_anchor, data_item_tag_bytes, staged_path, state) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'reserved') \
+                chargeable_bytes, charged_usd_micros, service_usd_micros, margin_pct, \
+                estimated_winc, data_item_id, data_item_signature, data_item_anchor, \
+                data_item_tag_bytes, staged_path, state, upload_claim_token, \
+                upload_claim_expires_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, \
+                     'reserved', $18, now() + make_interval(secs => $19)) \
              ON CONFLICT (account_id, backend, sha256) WHERE state = 'reserved' DO NOTHING \
              RETURNING id",
         )
@@ -407,13 +446,17 @@ pub async fn reserve_attempt(
         .bind(spec.sha256.as_slice())
         .bind(bytes_i64)
         .bind(chargeable_i64)
-        .bind(spec.charged_usd_micros)
-        .bind(spec.estimated_winc)
+        .bind(charged_usd_micros)
+        .bind(spec.charge.service_usd_micros)
+        .bind(spec.margin_pct)
+        .bind(spec.credit_cost.winc)
         .bind(spec.data_item_id)
         .bind(spec.data_item_signature)
         .bind(spec.data_item_anchor)
         .bind(spec.data_item_tag_bytes)
         .bind(spec.staged_path)
+        .bind(lease.token())
+        .bind(spec.lease_ttl.as_secs_f64())
         .fetch_optional(&mut *txn)
         .await?;
 
@@ -430,18 +473,32 @@ pub async fn reserve_attempt(
                 return Ok(ReserveOutcome::Attached(winner));
             }
 
-            // The winner settled (committed or released) between our conflict and
-            // this read, freeing the live slot. A committed winner already stored
-            // these exact bytes, so the upload deduplicates against its receipt; a
-            // released winner stored nothing, so the slot is free and we retry the
-            // claim from the top.
-            if let Some(receipt) =
-                lookup_receipt(pool, spec.account_id, spec.backend, &spec.sha256).await?
-            {
-                return Ok(ReserveOutcome::Deduplicated(receipt));
-            }
+            // The winner settled between our conflict and this read, so the slot is free.
             continue;
         };
+
+        // The slot keeps other live attempts out, not one that has committed: it stored these
+        // bytes since the caller looked. Judged before the attempt exists for anyone else,
+        // because whoever takes over an attempt sends it.
+        let stored = lookup_receipt(&mut *txn, spec.account_id, spec.backend, &spec.sha256).await?;
+        if let Some(receipt) = stored {
+            txn.rollback().await?;
+            return Ok(ReserveOutcome::Deduplicated(receipt));
+        }
+
+        // The lock makes a drain wait for this reservation, or this reservation see it: the
+        // operator counts on nothing new being charged to a drained source.
+        let active: bool = sqlx::query_scalar(
+            "SELECT status = 'active' FROM cw_core.storage_funding_source \
+             WHERE id = $1 FOR SHARE",
+        )
+        .bind(spec.funding_source_id)
+        .fetch_one(&mut *txn)
+        .await?;
+        if !active {
+            txn.rollback().await?;
+            return Ok(ReserveOutcome::SourceNotActive);
+        }
 
         // Won the slot. Lock the account balance so a concurrent consume/charge
         // cannot interleave between this affordability check and the hold debit.
@@ -453,102 +510,101 @@ pub async fn reserve_attempt(
         .await?
         .unwrap_or(0);
 
-        if balance_micros < spec.charged_usd_micros {
+        // An upload that costs nothing is not refused for what the account owes otherwise.
+        if charged_usd_micros > 0 && balance_micros < charged_usd_micros {
             // The hold would overdraw. Roll back so the claimed live slot is freed,
             // the staged file is dropped by the caller, and the provider is never
             // paid.
             txn.rollback().await?;
-            return Ok(ReserveOutcome::InsufficientFunds);
+            return Ok(ReserveOutcome::InsufficientFunds { balance_micros });
         }
 
         // The USD hold: a signed-negative, non-overdrawing reservation keyed on the
         // attempt id. Its later release carries the same magnitude, so the
         // hold/release pair nets to zero and a retry is an idempotent no-op.
-        let hold = LedgerEntry {
-            account_id: spec.account_id,
-            kind: "storage_hold".to_string(),
-            amount_micros: -spec.charged_usd_micros,
-            r#ref: Some(attempt_id.to_string()),
-            quote_id: None,
-            metadata: json!({ "chargeable_bytes": chargeable_i64 }),
-            request_id: spec.request_id,
-        };
-        insert_ledger_entry(&mut *txn, &hold).await?;
+        let hold = json!({ "chargeable_bytes": chargeable_i64 });
+        move_usd(
+            &mut txn,
+            "storage_hold",
+            spec.account_id,
+            attempt_id,
+            -charged_usd_micros,
+            hold,
+            spec.request_id,
+        )
+        .await?;
 
         // The operator's believed winc charge, in the same transaction. The
         // reconcile cron corrects any drift against the actual provider balance.
-        let winc_charge = CreditEntry {
-            funding_source_id: spec.funding_source_id,
-            kind: CreditKind::Charge,
-            winc_delta: -spec.estimated_winc,
-            r#ref: Some(attempt_id.to_string()),
-        };
-        insert_credit_entry(&mut *txn, &winc_charge).await?;
+        if !spec.credit_cost.winc.is_zero() {
+            let winc_charge = CreditEntry {
+                funding_source_id: spec.funding_source_id,
+                kind: CreditKind::Charge,
+                winc_delta: -spec.credit_cost.winc,
+                r#ref: Some(attempt_id.to_string()),
+            };
+            insert_credit_entry(&mut *txn, &winc_charge).await?;
+            // The entry has locked the balance, so uploads that found the same credit free
+            // are looked at one after the other here.
+            let left: Decimal = sqlx::query_scalar(
+                "SELECT winc_balance FROM cw_core.storage_credit WHERE funding_source_id = $1",
+            )
+            .bind(spec.funding_source_id)
+            .fetch_one(&mut *txn)
+            .await?;
+            if spec.credit_cost.floor.is_some_and(|floor| left < floor) {
+                txn.rollback().await?;
+                return Ok(ReserveOutcome::InsufficientCredit);
+            }
+        }
+
+        // In the same transaction: from here on the session's upload is the attempt's to
+        // finish, and whoever asks about the session has to be told so.
+        if let Some(claim) = &spec.session {
+            let linked = sqlx::query(
+                "UPDATE cw_core.storage_upload_session SET attempt_id = $3 \
+                  WHERE id = $1 AND completion_token = $2 AND state = 'assembling'",
+            )
+            .bind(claim.session_id)
+            .bind(claim.token)
+            .bind(attempt_id)
+            .execute(&mut *txn)
+            .await?
+            .rows_affected();
+            if linked == 0 {
+                txn.rollback().await?;
+                return Ok(ReserveOutcome::SessionTakenOver);
+            }
+        }
 
         txn.commit().await?;
-
-        let attempt = load_attempt(pool, attempt_id)
-            .await?
-            .ok_or_else(|| Error::Config("reserved attempt vanished after commit".into()))?;
-        return Ok(ReserveOutcome::Claimed(attempt));
+        return Ok(ReserveOutcome::Claimed(lease));
     }
 }
 
-/// Acquire the external-POST claim-lease on a `reserved` attempt, returning the new
-/// claim token when granted.
-///
-/// The atomic claim-CAS grants the lease only when the attempt is still `reserved`
-/// and the lease is unheld or lapsed (the prior owner died mid-POST), so among many
-/// contenders exactly one owns the POST window. A caller that does not get the token
-/// must NOT POST. `lease_ttl_secs` is the lease lifetime; it exceeds the upload
-/// timeout, so a healthy owner's timeout-abort always fires before the lease lapses.
-pub async fn claim_post_lease(
-    pool: &sqlx::PgPool,
+/// Journal one of the USD movements of an attempt, keyed on its id. Nothing is journalled for
+/// an upload that costs nothing.
+async fn move_usd(
+    tx: &mut sqlx::PgConnection,
+    kind: &str,
+    account_id: Uuid,
     attempt_id: Uuid,
-    lease_ttl_secs: i64,
-) -> Result<Option<Uuid>> {
-    let token = Uuid::now_v7();
-    let granted: Option<(Uuid,)> = sqlx::query_as(
-        "UPDATE cw_core.storage_upload_attempt \
-            SET upload_claim_token = $2, \
-                upload_claim_expires_at = now() + make_interval(secs => $3) \
-          WHERE id = $1 AND state = 'reserved' \
-            AND (upload_claim_token IS NULL OR upload_claim_expires_at < now()) \
-          RETURNING upload_claim_token",
-    )
-    .bind(attempt_id)
-    .bind(token)
-    .bind(lease_ttl_secs as f64)
-    .fetch_optional(pool)
-    .await?;
-    Ok(granted.map(|(t,)| t))
-}
-
-/// Release the external-POST claim-lease without settling the attempt.
-///
-/// Called on the ambiguous-`Unavailable` return: the attempt stays `reserved` (the
-/// bytes may have landed), but the POST window is freed so the recovery sweep can
-/// reclaim it. Forward-looking and idempotent.
-///
-/// The release is fenced on `claim_token`: only the worker that still holds the
-/// lease it POSTed under clears it. A worker whose lease lapsed (and was re-granted
-/// to a recovery sweep that minted a fresh token) matches no row and clears nothing,
-/// so a lost-ownership release is a benign no-op rather than wiping the new owner's
-/// active lease.
-pub async fn release_post_lease(
-    pool: &sqlx::PgPool,
-    attempt_id: Uuid,
-    claim_token: Uuid,
+    amount_micros: i64,
+    metadata: serde_json::Value,
+    request_id: Option<Uuid>,
 ) -> Result<()> {
-    sqlx::query(
-        "UPDATE cw_core.storage_upload_attempt \
-            SET upload_claim_token = NULL, upload_claim_expires_at = NULL \
-          WHERE id = $1 AND state = 'reserved' AND upload_claim_token = $2",
-    )
-    .bind(attempt_id)
-    .bind(claim_token)
-    .execute(pool)
-    .await?;
+    if amount_micros != 0 {
+        let entry = LedgerEntry {
+            account_id,
+            kind: kind.to_string(),
+            amount_micros,
+            r#ref: Some(attempt_id.to_string()),
+            quote_id: None,
+            metadata,
+            request_id,
+        };
+        insert_ledger_entry(tx, &entry).await?;
+    }
     Ok(())
 }
 
@@ -559,7 +615,7 @@ pub enum SettleOutcome {
     /// the USD ACTUALLY debited by this settlement, so the route and poll responses
     /// report the real charge rather than the reserve-time estimate: the held amount
     /// for a fresh committed receipt, and `0` for a deduped commit (the bytes were
-    /// already stored) or a release (the bytes never landed).
+    /// already stored).
     Settled { charged_usd_micros: i64 },
     /// The attempt was no longer `reserved` (another settler won the CAS first);
     /// this caller did nothing.
@@ -579,8 +635,7 @@ pub enum SettleOutcome {
 /// shares the committed dedup identity `(account_id, backend, sha256)` with the
 /// live-attempt guard, so a settled attempt whose bytes another receipt already holds
 /// for this account+backend deduplicates to no receipt row. In that case the user is
-/// not charged again — the hold is released and the believed winc charge is refunded
-/// (a dedup-no-rebill). This makes "no charge without a receipt row" a structural
+/// not charged again (a dedup-no-rebill). This makes "no charge without a receipt row" a structural
 /// invariant rather than a hoped-for coincidence. When the receipt does insert, the
 /// hold-release and the `storage_upload` debit key their `ref` on the attempt id, so
 /// the hold/release pair nets to zero and the net effect is exactly one storage
@@ -662,45 +717,53 @@ pub async fn commit_attempt(
 
     // The hold is always released (the reservation is over either way). Whether the
     // user is charged is contingent on the receipt: a fresh receipt charges once, a
-    // dedup-no-rebill refunds the believed winc instead so the attempt nets to zero.
-    let release = LedgerEntry {
-        account_id: row.account_id,
-        kind: "storage_hold_release".to_string(),
-        amount_micros: row.charged_usd_micros,
-        r#ref: Some(attempt_id.to_string()),
-        quote_id: None,
-        metadata: json!({}),
+    // dedup-no-rebill does not.
+    move_usd(
+        &mut txn,
+        "storage_hold_release",
+        row.account_id,
+        attempt_id,
+        row.charged_usd_micros,
+        json!({}),
         request_id,
-    };
-    insert_ledger_entry(&mut *txn, &release).await?;
+    )
+    .await?;
 
     let settled_charge = if receipt_inserted.is_some() {
         // Fresh receipt: apply the final storage debit. With the hold-release above
         // it nets to exactly one charge, both keyed on the attempt id. The CAS above
         // already stamped the realized charge as the held estimate, which is correct
         // for this branch, so no second stamp is needed.
-        let charge = LedgerEntry {
-            account_id: row.account_id,
-            kind: "storage_upload".to_string(),
-            amount_micros: -row.charged_usd_micros,
-            r#ref: Some(attempt_id.to_string()),
-            quote_id: None,
-            metadata: json!({ "chargeable_bytes": row.chargeable_bytes }),
+        move_usd(
+            &mut txn,
+            "storage_upload",
+            row.account_id,
+            attempt_id,
+            -row.charged_usd_micros,
+            json!({ "chargeable_bytes": row.chargeable_bytes }),
             request_id,
-        };
-        insert_ledger_entry(&mut *txn, &charge).await?;
+        )
+        .await?;
         row.charged_usd_micros
     } else {
         // Dedup-no-rebill: another receipt already holds these bytes for this
-        // account+backend, so no new artifact was stored and no charge is owed. The
-        // hold is released above; compensate the believed winc charge appended at
-        // reserve time so the operator's credit is also made whole. Override the
+        // account+backend, so no charge is owed. The hold is released above; override the
         // provisional realized charge the CAS stamped down to 0, so the poll route
         // and the live response report no charge.
-        refund_estimated_winc(&mut txn, attempt_id, row.funding_source_id).await?;
         stamp_settled_charge(&mut txn, attempt_id, 0).await?;
         0
     };
+    match receipt.winc {
+        // The provider took this much for the item, whoever is charged for the content.
+        Some(winc) => {
+            settle_winc(&mut txn, attempt_id, row.funding_source_id, winc).await?;
+        }
+        // Nothing says that the provider was paid for this item as well.
+        None if receipt_inserted.is_none() => {
+            refund_estimated_winc(&mut txn, attempt_id, row.funding_source_id).await?;
+        }
+        None => {}
+    }
 
     txn.commit().await?;
     Ok(SettleOutcome::Settled {
@@ -730,24 +793,49 @@ async fn stamp_settled_charge(
     Ok(())
 }
 
+/// Bring the believed winc charge appended at reserve time to what the provider took.
+async fn settle_winc(
+    txn: &mut sqlx::PgConnection,
+    attempt_id: Uuid,
+    funding_source_id: Uuid,
+    winc: Decimal,
+) -> Result<()> {
+    let believed = estimated_winc(&mut *txn, attempt_id).await?;
+    if believed != winc {
+        let settlement = CreditEntry {
+            funding_source_id,
+            kind: CreditKind::Settlement,
+            winc_delta: believed - winc,
+            r#ref: Some(attempt_id.to_string()),
+        };
+        insert_credit_entry(&mut *txn, &settlement).await?;
+    }
+    Ok(())
+}
+
+async fn estimated_winc(txn: &mut sqlx::PgConnection, attempt_id: Uuid) -> Result<Decimal> {
+    let winc = sqlx::query_scalar(
+        "SELECT estimated_winc FROM cw_core.storage_upload_attempt WHERE id = $1",
+    )
+    .bind(attempt_id)
+    .fetch_one(txn)
+    .await?;
+    Ok(winc)
+}
+
 /// Compensate the believed winc charge appended at reserve time, reading its exact
 /// magnitude off the attempt row so the refund cancels the charge precisely.
 ///
 /// Used by every settlement that does NOT bill the operator's credit: a released
-/// attempt (the bytes never landed) and a committed-but-deduped attempt (the bytes
-/// were already stored, so no new credit was consumed). The reconcile cron remains
+/// attempt (the bytes never landed) and a committed-but-deduped attempt that no receipt
+/// says was paid for. The reconcile cron remains
 /// the authority on the real provider balance; this only undoes the believed hold.
 async fn refund_estimated_winc(
-    txn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    txn: &mut sqlx::PgConnection,
     attempt_id: Uuid,
     funding_source_id: Uuid,
 ) -> Result<()> {
-    let estimated_winc: Decimal = sqlx::query_scalar(
-        "SELECT estimated_winc FROM cw_core.storage_upload_attempt WHERE id = $1",
-    )
-    .bind(attempt_id)
-    .fetch_one(&mut **txn)
-    .await?;
+    let estimated_winc = estimated_winc(&mut *txn, attempt_id).await?;
     if !estimated_winc.is_zero() {
         let winc_refund = CreditEntry {
             funding_source_id,
@@ -755,169 +843,115 @@ async fn refund_estimated_winc(
             winc_delta: estimated_winc,
             r#ref: Some(attempt_id.to_string()),
         };
-        insert_credit_entry(&mut **txn, &winc_refund).await?;
+        insert_credit_entry(&mut *txn, &winc_refund).await?;
     }
     Ok(())
 }
 
-/// Release a `reserved` attempt on a definite provider failure: flip it `released`,
-/// stamp the reason, return the hold, and compensate the believed winc charge, all
-/// in one transaction guarded by the compare-and-set on `state`.
-///
-/// As with [`commit_attempt`] the CAS is single-winner. The `storage_hold_release`
-/// credit returns the held USD (the user is not charged), and the winc `refund`
-/// compensates the believed `charge` appended at reserve time, both keyed on the
-/// attempt id so a retry is an idempotent no-op.
-pub async fn release_attempt(
-    pool: &sqlx::PgPool,
-    attempt_id: Uuid,
+/// An attempt that ended without its content being stored.
+#[derive(Debug)]
+pub(super) struct ReleasedAttempt {
+    id: Uuid,
+    account_id: Uuid,
+    sha256: Vec<u8>,
+    bytes: i64,
+    backend: String,
     reason: ReleaseReason,
-    request_id: Option<Uuid>,
-) -> Result<SettleOutcome> {
-    let mut txn = pool.begin().await?;
+    /// What was held for the upload and went back to the account.
+    pub(super) returned_usd_micros: i64,
+}
 
+/// Release a `reserved` attempt within the caller's transaction: stamp the reason, return the
+/// hold and compensate the believed winc charge. Returns `None`, with nothing changed, when
+/// the attempt is settled or someone else is sending its content.
+///
+/// `lease` is the token of the lease the caller holds on sending. A caller that holds none
+/// passes `None`, and then nobody may hold one: the content may be on its way to being
+/// stored, and paid for.
+///
+/// As with [`commit_attempt`] the CAS is single-winner. Both ledger rows key on the attempt
+/// id, so a retry is an idempotent no-op.
+pub(super) async fn release_attempt(
+    tx: &mut sqlx::PgConnection,
+    attempt_id: Uuid,
+    lease: Option<Uuid>,
+    reason: ReleaseReason,
+) -> Result<Option<ReleasedAttempt>> {
     // The CAS stamps the realized charge as 0 in the SAME statement that leaves
     // 'reserved' (a release never bills the user), so the state CHECK requiring a
     // non-null realized charge holds at the statement boundary.
     let won: Option<SettleRow> = sqlx::query_as(
         "UPDATE cw_core.storage_upload_attempt \
-            SET state = 'released', release_reason = $2, \
+            SET state = 'released', release_reason = $3, \
                 data_item_signature = NULL, data_item_anchor = NULL, \
                 data_item_tag_bytes = NULL, staged_path = NULL, \
                 upload_claim_token = NULL, upload_claim_expires_at = NULL, \
                 settled_charge_usd_micros = 0, \
                 settled_at = now() \
           WHERE id = $1 AND state = 'reserved' \
+            AND (upload_claim_token IS NOT DISTINCT FROM $2 \
+                 OR ($2 IS NULL AND upload_claim_expires_at < now())) \
           RETURNING account_id, operator_id, funding_source_id, sha256, bytes, \
                     chargeable_bytes, charged_usd_micros, backend",
     )
     .bind(attempt_id)
+    .bind(lease)
     .bind(reason.as_str())
-    .fetch_optional(&mut *txn)
+    .fetch_optional(&mut *tx)
     .await?;
-
     let Some(row) = won else {
-        txn.rollback().await?;
-        return Ok(SettleOutcome::AlreadySettled);
+        return Ok(None);
     };
 
-    // Return the held USD: the upload failed, so the user is not charged. The
-    // release magnitude equals the original hold, so the pair nets to zero.
-    let release = LedgerEntry {
-        account_id: row.account_id,
-        kind: "storage_hold_release".to_string(),
-        amount_micros: row.charged_usd_micros,
-        r#ref: Some(attempt_id.to_string()),
-        quote_id: None,
-        metadata: json!({ "release_reason": reason.as_str() }),
-        request_id,
-    };
-    insert_ledger_entry(&mut *txn, &release).await?;
+    // The release magnitude equals the original hold, so the pair nets to zero.
+    move_usd(
+        &mut *tx,
+        "storage_hold_release",
+        row.account_id,
+        attempt_id,
+        row.charged_usd_micros,
+        json!({ "release_reason": reason.as_str() }),
+        None,
+    )
+    .await?;
 
     // Compensate the believed winc charge appended at reserve time; the reconcile
     // cron remains the authority on the real provider balance.
-    refund_estimated_winc(&mut txn, attempt_id, row.funding_source_id).await?;
+    refund_estimated_winc(&mut *tx, attempt_id, row.funding_source_id).await?;
 
-    txn.commit().await?;
-    Ok(SettleOutcome::Settled {
-        charged_usd_micros: 0,
-    })
+    Ok(Some(ReleasedAttempt {
+        id: attempt_id,
+        account_id: row.account_id,
+        sha256: row.sha256,
+        bytes: row.bytes,
+        backend: row.backend,
+        reason,
+        returned_usd_micros: row.charged_usd_micros,
+    }))
 }
 
-/// Release a `reserved` attempt the recovery sweep proved unrecoverable, and emit
-/// the terminal client-facing upload-failed event, all in one compare-and-set
-/// transaction.
-///
-/// This is the [`release_attempt`] twin for the one release cause the live handler
-/// never produces: the sweep found the provider does not hold the data item AND the
-/// durable staged content did not survive, so the body cannot be reconstructed. The
-/// reason is fixed to [`ReleaseReason::UnrecoverableStagedContentLost`]. Beyond the
-/// hold-release + winc-refund the ordinary release writes, this appends
-/// [`STORAGE_UPLOAD_FAILED_EVENT`] on the owning account's subject INSIDE the same
-/// transaction as the release CAS, so the event commits if and only if this settler
-/// won the CAS: a redundant settler whose CAS returns no row appends nothing, and
-/// the single-winner CAS makes the terminal event exactly-once. The payload carries
-/// the attempt id + the content digest so the client can correlate the failure to
-/// the file it uploaded and re-upload exactly those bytes.
-pub async fn release_unrecoverable(
-    pool: &sqlx::PgPool,
-    attempt_id: Uuid,
-    request_id: Option<Uuid>,
-) -> Result<SettleOutcome> {
-    let reason = ReleaseReason::UnrecoverableStagedContentLost;
-    let mut txn = pool.begin().await?;
-
-    // The CAS stamps the realized charge as 0 in the SAME statement that leaves
-    // 'reserved' (a release never bills the user), so the state CHECK requiring a
-    // non-null realized charge holds at the statement boundary.
-    let won: Option<SettleRow> = sqlx::query_as(
-        "UPDATE cw_core.storage_upload_attempt \
-            SET state = 'released', release_reason = $2, \
-                data_item_signature = NULL, data_item_anchor = NULL, \
-                data_item_tag_bytes = NULL, staged_path = NULL, \
-                upload_claim_token = NULL, upload_claim_expires_at = NULL, \
-                settled_charge_usd_micros = 0, \
-                settled_at = now() \
-          WHERE id = $1 AND state = 'reserved' \
-          RETURNING account_id, operator_id, funding_source_id, sha256, bytes, \
-                    chargeable_bytes, charged_usd_micros, backend",
-    )
-    .bind(attempt_id)
-    .bind(reason.as_str())
-    .fetch_optional(&mut *txn)
-    .await?;
-
-    let Some(row) = won else {
-        txn.rollback().await?;
-        return Ok(SettleOutcome::AlreadySettled);
-    };
-
-    let sha256: [u8; 32] = row
-        .sha256
-        .as_slice()
-        .try_into()
-        .map_err(|_| Error::Config("released attempt sha256 is not 32 bytes".into()))?;
-    let bytes = u64::try_from(row.bytes)
-        .map_err(|_| Error::Config("released attempt byte count is negative".into()))?;
-
-    // Return the held USD: the bytes never landed, so the user is not charged. The
-    // release magnitude equals the original hold, so the pair nets to zero.
-    let release = LedgerEntry {
-        account_id: row.account_id,
-        kind: "storage_hold_release".to_string(),
-        amount_micros: row.charged_usd_micros,
-        r#ref: Some(attempt_id.to_string()),
-        quote_id: None,
-        metadata: json!({ "release_reason": reason.as_str() }),
-        request_id,
-    };
-    insert_ledger_entry(&mut *txn, &release).await?;
-
-    // Compensate the believed winc charge appended at reserve time.
-    refund_estimated_winc(&mut txn, attempt_id, row.funding_source_id).await?;
-
-    // The terminal client-facing event, appended in the same transaction as the CAS
-    // so it commits exactly when the attempt transitioned to released. It rides the
-    // owning account's subject and carries the keys the client needs to re-upload.
+/// Tell the account that an upload has ended without being stored, in the transaction that
+/// released it. For a release nobody waits for an answer to; it carries what the client needs
+/// to know which file to upload again.
+pub(super) async fn announce_release(
+    tx: &mut sqlx::PgConnection,
+    released: &ReleasedAttempt,
+) -> Result<()> {
     crate::events::append_subject_event(
-        &mut txn,
+        &mut *tx,
         ACCOUNT_SUBJECT_KIND,
-        &row.account_id.to_string(),
+        &released.account_id.to_string(),
         STORAGE_UPLOAD_FAILED_EVENT,
         &json!({
-            "attempt_id": attempt_id,
-            "sha256": hex::encode(sha256),
-            "bytes": bytes,
-            "backend": row.backend,
-            "reason": reason.as_str(),
+            "attempt_id": released.id,
+            "sha256": hex::encode(&released.sha256),
+            "bytes": released.bytes,
+            "backend": released.backend,
+            "reason": released.reason.as_str(),
         }),
     )
     .await?;
-
-    txn.commit().await?;
-    Ok(SettleOutcome::Settled {
-        charged_usd_micros: 0,
-    })
+    Ok(())
 }
 
 /// The columns a settlement CAS returns to drive its ledger side effects.
@@ -927,7 +961,6 @@ struct SettleRow {
     operator_id: Uuid,
     funding_source_id: Uuid,
     sha256: Vec<u8>,
-    #[allow(dead_code)]
     bytes: i64,
     chargeable_bytes: i64,
     charged_usd_micros: i64,
@@ -938,7 +971,7 @@ struct SettleRow {
 pub async fn load_attempt(pool: &sqlx::PgPool, attempt_id: Uuid) -> Result<Option<Attempt>> {
     let row: Option<AttemptRow> = sqlx::query_as(
         "SELECT id, account_id, funding_source_id, backend, sha256, bytes, chargeable_bytes, \
-                charged_usd_micros, settled_charge_usd_micros, data_item_id, state, release_reason \
+                charged_usd_micros, settled_charge_usd_micros, data_item_id, state, release_reason, next_send_at \
          FROM cw_core.storage_upload_attempt WHERE id = $1",
     )
     .bind(attempt_id)
@@ -960,7 +993,7 @@ pub async fn load_live_attempt(
 ) -> Result<Option<Attempt>> {
     let row: Option<AttemptRow> = sqlx::query_as(
         "SELECT id, account_id, funding_source_id, backend, sha256, bytes, chargeable_bytes, \
-                charged_usd_micros, settled_charge_usd_micros, data_item_id, state, release_reason \
+                charged_usd_micros, settled_charge_usd_micros, data_item_id, state, release_reason, next_send_at \
          FROM cw_core.storage_upload_attempt \
          WHERE account_id = $1 AND backend = $2 AND sha256 = $3 AND state = 'reserved' \
          LIMIT 1",
@@ -971,62 +1004,6 @@ pub async fn load_live_attempt(
     .fetch_optional(pool)
     .await?;
     row.map(AttemptRow::into_attempt).transpose()
-}
-
-/// The bounded signed envelope a `reserved` attempt persists, read by the recovery
-/// sweep to reconstruct the byte-identical data item for a re-POST.
-#[derive(Debug, Clone)]
-pub struct PersistedEnvelope {
-    /// The signature bytes (RSA-4096 = 512 bytes).
-    pub signature: Vec<u8>,
-    /// The optional 32-byte anchor.
-    pub anchor: Option<Vec<u8>>,
-    /// The serialised tag block.
-    pub tag_bytes: Vec<u8>,
-    /// The durable staged content path.
-    pub staged_path: Option<String>,
-    /// The data-item id.
-    pub data_item_id: String,
-}
-
-/// Read the persisted signed envelope for a `reserved` attempt (the recovery
-/// sweep's reconstruction inputs), or `None` when the attempt is not reserved (its
-/// envelope was nulled on settlement).
-pub async fn load_envelope(
-    pool: &sqlx::PgPool,
-    attempt_id: Uuid,
-) -> Result<Option<PersistedEnvelope>> {
-    let row: Option<EnvelopeRow> = sqlx::query_as(
-        "SELECT data_item_signature, data_item_anchor, data_item_tag_bytes, staged_path, \
-                data_item_id \
-         FROM cw_core.storage_upload_attempt \
-         WHERE id = $1 AND state = 'reserved'",
-    )
-    .bind(attempt_id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row.and_then(|r| {
-        // A reserved attempt always carries its signature + tag block; if they are
-        // somehow absent the envelope is unusable, so report none.
-        let signature = r.data_item_signature?;
-        Some(PersistedEnvelope {
-            signature,
-            anchor: r.data_item_anchor,
-            tag_bytes: r.data_item_tag_bytes.unwrap_or_default(),
-            staged_path: r.staged_path,
-            data_item_id: r.data_item_id,
-        })
-    }))
-}
-
-/// The envelope columns the recovery reconstruction reads.
-#[derive(sqlx::FromRow)]
-struct EnvelopeRow {
-    data_item_signature: Option<Vec<u8>>,
-    data_item_anchor: Option<Vec<u8>>,
-    data_item_tag_bytes: Option<Vec<u8>>,
-    staged_path: Option<String>,
-    data_item_id: String,
 }
 
 #[cfg(test)]
@@ -1046,14 +1023,15 @@ mod tests {
     }
 
     #[test]
-    fn release_reason_strings_match_the_check_constraint() {
-        assert_eq!(
-            ReleaseReason::ProviderRejected.as_str(),
-            "provider_rejected"
-        );
-        assert_eq!(
-            ReleaseReason::UnrecoverableStagedContentLost.as_str(),
-            "unrecoverable_staged_content_lost"
-        );
+    fn release_reason_round_trips() {
+        for reason in [
+            ReleaseReason::ProviderRejected,
+            ReleaseReason::UnrecoverableStagedContentLost,
+            ReleaseReason::SendsExhausted,
+            ReleaseReason::ClosedByOperator,
+        ] {
+            assert_eq!(ReleaseReason::from_str(reason.as_str()).unwrap(), reason);
+        }
+        assert!(ReleaseReason::from_str("nonsense").is_err());
     }
 }

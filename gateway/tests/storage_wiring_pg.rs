@@ -16,7 +16,9 @@ use std::time::Duration;
 
 use age::secrecy::SecretString;
 use ans104::{Ans104Signer, ArweaveJwkSigner};
-use gateway::assembly::{build_runtime, build_storage, funding_keys, unlock_keyring};
+use gateway::assembly::{
+    build_chain_egress, build_runtime, build_storage, funding_keys, unlock_keyring,
+};
 use gateway::config::{GatewayConfig, StorageBackendKind};
 use gateway_core::testsupport::TestDb;
 use gateway_core::wallet::config::Network;
@@ -217,7 +219,7 @@ async fn a_storage_section_builds_the_data_plane_seam_and_funding_keys() {
             backend = "arlocal"
             arlocal_endpoint = "http://localhost:1984"
             durable_staging_dir = "{durable}"
-            ar_usd_per_byte_femto = 1500
+            min_free_disk_bytes = 0
             upload_timeout_secs = 30
             reconcile_horizon_secs = 60
             upload_claim_lease_ttl_secs = 45
@@ -238,15 +240,14 @@ async fn a_storage_section_builds_the_data_plane_seam_and_funding_keys() {
     let keyring = Arc::new(unlock_keyring(&config).expect("unlock the operator keyring"));
 
     // The data-plane storage seam builds: the backend POSTs through arlocal and the
-    // upload-signing seam carries the durable directory and the in-flight deadlines.
+    // upload-signing seam carries the durable directory and the lease lifetime.
     let storage_state = build_storage(pool.clone(), &config, storage_cfg, keyring.clone())
         .expect("the data-plane storage seam builds");
     assert_eq!(storage_state.backend_name(), "arlocal");
     let signing = storage_state
         .signing()
         .expect("the keyring holds an Arweave key, so the paid-upload signing seam is wired");
-    assert_eq!(signing.durable_staging_dir(), durable.as_path());
-    assert_eq!(signing.upload_timeout(), Duration::from_secs(30));
+    assert_eq!(signing.staging().dir(), durable.as_path());
     assert_eq!(signing.upload_claim_lease_ttl(), Duration::from_secs(45));
 
     // The control plane sees the verified Arweave funding key the instance holds,
@@ -336,7 +337,7 @@ async fn a_storage_section_registers_the_recovery_sweep_cron() {
             backend = "arlocal"
             arlocal_endpoint = "http://localhost:1984"
             durable_staging_dir = "{durable}"
-            ar_usd_per_byte_femto = 1500
+            min_free_disk_bytes = 0
             upload_timeout_secs = 30
             reconcile_horizon_secs = 60
             upload_claim_lease_ttl_secs = 45
@@ -348,9 +349,14 @@ async fn a_storage_section_registers_the_recovery_sweep_cron() {
 
     let keyring = Arc::new(unlock_keyring(&config).expect("unlock the operator keyring"));
     let runtime = Arc::new(
-        build_runtime(pool.clone(), &config, keyring)
-            .await
-            .expect("build the full runtime assembly with storage wired"),
+        build_runtime(
+            pool.clone(),
+            &config,
+            keyring,
+            &build_chain_egress(&pool, &config),
+        )
+        .await
+        .expect("build the full runtime assembly with storage wired"),
     );
 
     let run = {

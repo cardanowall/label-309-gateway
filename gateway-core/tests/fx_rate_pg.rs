@@ -14,7 +14,9 @@ use gateway_core::api::state::PricingSource;
 use gateway_core::chain::params::Network as ParamsNetwork;
 use gateway_core::pricing::cooldown::{clear_cooldown, read_cooldown, write_cooldown};
 use gateway_core::pricing::pg_pricing::PgFxPricing;
-use gateway_core::pricing::{ensure_fx_seeded, FxRefreshConfig};
+use gateway_core::pricing::{
+    ensure_fx_seeded, record_reading, FxReading, FxRefreshConfig, FxRefreshOutcome, SkipReason,
+};
 use gateway_core::testsupport::TestDb;
 use gateway_core::wallet::config::{LovelaceBand, Network, WalletConfig};
 
@@ -185,9 +187,10 @@ async fn seed_account(pool: &sqlx::PgPool) -> uuid::Uuid {
         .execute(pool)
         .await
         .expect("insert operator");
-    gateway_core::ledger::account::create_account(pool, operator_id)
+    gateway_core::ledger::account::create_account(pool, operator_id, None)
         .await
         .expect("create account")
+        .account_id
 }
 
 #[tokio::test]
@@ -411,6 +414,7 @@ fn unreachable_fx_config() -> FxRefreshConfig {
         coin_price_providers: Vec::new(),
         turbo_payment_url: "http://127.0.0.1:1/turbo".to_string(),
         arweave_gateway_url: "http://127.0.0.1:1/arweave".to_string(),
+        max_snapshot_age: std::time::Duration::from_secs(3600),
     }
 }
 
@@ -442,5 +446,95 @@ async fn ensure_fx_seeded_is_idempotent_and_never_duplicates_the_seed() {
     assert_eq!(
         count, 1,
         "ensure_fx_seeded must leave exactly one row, never a duplicate seed"
+    );
+}
+
+/// A feed that misplaces a digit answers like any other. Its price is put off while the previous
+/// snapshot vouches for the market, and after that until another reading says the same.
+#[tokio::test]
+async fn a_price_far_from_the_previous_one_is_put_off() {
+    let hour = std::time::Duration::from_secs(3600);
+    let previous = (450_000, 20_955_000);
+    let near = (900_000, 10_477_500);
+    let far = (4_500_000, 20_955_000);
+    let far_again = (4_800_000, 20_000_000);
+    for (minutes, readings, taken) in [
+        (15, vec![near], near),
+        (15, vec![(900_001, 20_955_000)], previous),
+        (15, vec![(224_999, 20_955_000)], previous),
+        (15, vec![(450_000, 41_910_001)], previous),
+        (15, vec![(450_000, 10_477_499)], previous),
+        (15, vec![far, far_again], previous),
+        (45, vec![far], previous),
+        (45, vec![far, far_again], far_again),
+        (45, vec![far, (45_000, 20_955_000)], previous),
+        (15, vec![far, near], near),
+        (600, vec![far], previous),
+    ] {
+        let db = TestDb::fresh().await.expect("fresh db");
+        seed_fx_rate(&db.pool, previous.0, previous.1, minutes * 60).await;
+
+        let mut last = None;
+        for (ada_usd_micros, ar_usd_per_byte_femto) in &readings {
+            let reading = FxReading {
+                ada_usd_micros: *ada_usd_micros,
+                ar_usd_per_byte_femto: *ar_usd_per_byte_femto,
+                source: "turbo+coinpaprika".to_string(),
+                raw: serde_json::json!({}),
+            };
+            let outcome = record_reading(&db.pool, &reading, hour).await;
+            last = Some(outcome.expect("a database that works"));
+        }
+
+        let newest: (i64, i64) = sqlx::query_as(
+            "SELECT ada_usd_micros, ar_usd_per_byte_femto FROM cw_core.fx_rate \
+             ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .expect("a snapshot");
+        assert_eq!(newest, taken, "after {minutes} minutes: {readings:?}");
+        let put_off = FxRefreshOutcome::Skipped {
+            reason: SkipReason::ImplausiblePrice,
+        };
+        assert_eq!(last == Some(put_off), taken == previous, "{readings:?}");
+    }
+}
+
+/// A pass that has lost its lease can end after the one that took over. Its price is compared
+/// with the one that was written meanwhile, not with the one it has started from.
+#[tokio::test]
+async fn a_price_is_compared_with_the_newest_one() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    seed_fx_rate(&db.pool, 450_000, 20_955_000, 60).await;
+    let mut other = db.pool.begin().await.expect("the other pass");
+    sqlx::raw_sql(
+        "DELETE FROM cw_core.fx_rate_put_off; \
+         INSERT INTO cw_core.fx_rate \
+           (ada_usd_micros, ar_usd_per_byte_femto, source, raw_response) \
+         VALUES (300000, 20955000, 'turbo+coinpaprika', '{}')",
+    )
+    .execute(&mut *other)
+    .await
+    .expect("its price");
+
+    let reading = FxReading {
+        ada_usd_micros: 800_000,
+        ar_usd_per_byte_femto: 20_955_000,
+        source: "turbo+coinpaprika".to_string(),
+        raw: serde_json::json!({}),
+    };
+    let hour = std::time::Duration::from_secs(3600);
+    let late = tokio::spawn({
+        let pool = db.pool.clone();
+        async move { record_reading(&pool, &reading, hour).await }
+    });
+    db.until_a_query_waits().await;
+    other.commit().await.expect("commit");
+    assert_eq!(
+        late.await.expect("join").expect("a database that works"),
+        FxRefreshOutcome::Skipped {
+            reason: SkipReason::ImplausiblePrice,
+        }
     );
 }

@@ -5,7 +5,7 @@
 //! POLICY-NEUTRAL: the engine records balances and prices publishes, but it
 //! never decides who gets credited, what a refund is worth, or whether an
 //! account is delinquent. Those are vendor concerns, expressed through the kind
-//! registry and the pricing hook rather than baked into the engine.
+//! registry and the pricing seam rather than baked into the engine.
 //!
 //! # Account provisioning
 //!
@@ -28,12 +28,13 @@
 //! # Publish quotes
 //!
 //! [`quote`] is the two-phase publish-cost protocol. A quote captures the full
-//! cost of a publish (the engine-computed network fee and storage cost plus a
-//! hook-supplied markup) in one durable, idempotent row. Consuming a quote is a
+//! cost of a publish (the network fee and the storage, each with the account's
+//! markup, both priced by [`charge`]) in one durable, idempotent row. Consuming a quote is a
 //! single transaction that checks affordability and inserts the signed-negative
 //! publish debit, binding the quote to the record. A maintenance job expires
 //! quotes whose TTL lapsed.
 
 pub mod account;
+pub mod charge;
 pub mod journal;
 pub mod quote;

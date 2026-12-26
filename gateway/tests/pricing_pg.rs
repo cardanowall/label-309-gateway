@@ -1,8 +1,8 @@
 //! Integration tests for the reference binary's static pricing seam
 //! ([`gateway::pricing::BinaryPricing`]).
 //!
-//! The static seam prices a quote from the operator-configured `[http]` rate and
-//! markup — the offline path a deployment runs before it wires a live FX oracle.
+//! The static seam prices a quote from the fixed `[static_rates]` and the `[http]`
+//! markup — what a test network runs without a live FX oracle.
 //! It must honor the SAME per-account margin override the live DB-backed seam does,
 //! because margin resolution is orthogonal to how the FX rate is sourced. These
 //! tests pin that a stored override wins over the operator default and is
@@ -63,9 +63,10 @@ async fn seed_account(pool: &sqlx::PgPool) -> uuid::Uuid {
         .execute(pool)
         .await
         .expect("insert operator");
-    gateway_core::ledger::account::create_account(pool, operator_id)
+    gateway_core::ledger::account::create_account(pool, operator_id, None)
         .await
         .expect("create account")
+        .account_id
 }
 
 /// The static seam under the reference deployment's inputs: a 0.25 operator-default
@@ -79,7 +80,7 @@ fn pricing(pool: sqlx::PgPool) -> BinaryPricing {
         ParamsNetwork::Preprod,
         FxRates {
             ada_usd_micros: 500_000,
-            ar_usd_per_byte_femto: 0,
+            ar_usd_per_byte_femto: 1_500,
         },
         Decimal::new(25, 2), // 0.25 operator-default markup
     )

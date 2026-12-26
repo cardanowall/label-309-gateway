@@ -12,7 +12,9 @@
 
 use gateway::bootstrap::{self, Provisioning};
 use gateway::config::{ControlSettings, GatewayConfig, WebhookSettings};
-use gateway_core::api::control::credential::resolve_root_credential;
+use gateway_core::api::control::credential::{
+    mint_operator_token, mint_root_credential, resolve_access_token, resolve_root_credential,
+};
 use gateway_core::api::control::ledger_adjust::MANUAL_ADJUSTMENT_KIND;
 use gateway_core::testsupport::TestDb;
 use gateway_core::wallet::config::{LovelaceBand, Network, WalletConfig};
@@ -35,7 +37,7 @@ fn config(secret_prefix: &str) -> GatewayConfig {
         keyring_passphrase: Zeroizing::new(String::new()),
         http: None,
         storage: None,
-        fx: None,
+        rates: None,
         control: ControlSettings {
             secret_prefix: secret_prefix.to_string(),
             operator_token_ttl_secs: 3600,
@@ -186,6 +188,24 @@ async fn fresh_only_bootstrap_refuses_a_second_run_but_allow_additional_provisio
     );
 }
 
+/// Of several runs that start together on an empty database, one provisions it.
+#[tokio::test]
+async fn bootstraps_that_start_together_provision_one_operator() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let cfg = config("ctl_");
+    let run = || bootstrap::run(&db.pool, &cfg, "primary-operator", Provisioning::FreshOnly);
+
+    let (a, b, c) = tokio::join!(run(), run(), run());
+
+    let provisioned = [a, b, c].iter().filter(|run| run.is_ok()).count();
+    assert_eq!(provisioned, 1);
+    let operators: i64 = sqlx::query_scalar("SELECT count(*) FROM cw_core.operator")
+        .fetch_one(&db.pool)
+        .await
+        .expect("count operators");
+    assert_eq!(operators, 1);
+}
+
 /// A failure mid-provisioning rolls the WHOLE bootstrap back, and a re-run
 /// succeeds. The regression this pins: operator creation and the root mint
 /// used to be separate statements, so a failure between them stranded an
@@ -267,4 +287,63 @@ async fn a_failed_bootstrap_rolls_back_completely_and_a_rerun_succeeds() {
     .await
     .expect("count live credentials after the retry");
     assert_eq!(cred_count, 1, "the retry minted exactly one live root");
+}
+
+/// Whoever has lost the root secret gets another one from the database's side. Nothing of what
+/// the lost one minted survives, and another operator's root is left alone.
+#[tokio::test]
+async fn resetting_the_root_replaces_every_one_the_operator_had() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let cfg = config("ctl_");
+    assert!(bootstrap::reset_root(&db.pool, &cfg, None, None)
+        .await
+        .is_err());
+    for label in ["first", "second"] {
+        bootstrap::run(&db.pool, &cfg, label, Provisioning::AllowAdditional)
+            .await
+            .unwrap();
+    }
+    let operators: Vec<uuid::Uuid> =
+        sqlx::query_scalar("SELECT id FROM cw_core.operator ORDER BY label")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    let lost = mint_root_credential(&db.pool, operators[0], "ctl_", None)
+        .await
+        .unwrap();
+    let token = mint_operator_token(
+        &db.pool,
+        operators[0],
+        "ctl_",
+        chrono::Duration::hours(1),
+        lost.id,
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        bootstrap::reset_root(&db.pool, &cfg, None, None)
+            .await
+            .is_err(),
+        "with two operators one has to be named"
+    );
+    bootstrap::reset_root(&db.pool, &cfg, Some(operators[0]), Some("new"))
+        .await
+        .expect("the root is reset");
+
+    assert!(resolve_root_credential(&db.pool, &lost.secret)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(resolve_access_token(&db.pool, &token.minted.secret)
+        .await
+        .unwrap()
+        .is_none());
+    let live: Vec<String> = sqlx::query_scalar(
+        "SELECT label FROM cw_core.control_credential WHERE revoked_at IS NULL ORDER BY label",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(live, ["new", "second"]);
 }

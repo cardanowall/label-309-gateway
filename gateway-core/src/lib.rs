@@ -55,6 +55,8 @@ pub mod events;
 pub mod http;
 pub mod ledger;
 pub mod maintenance;
+mod notify;
+pub mod page;
 pub mod pricing;
 pub mod runtime;
 pub mod storage;

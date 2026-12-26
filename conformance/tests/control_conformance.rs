@@ -173,6 +173,7 @@ async fn c2_wallet_register_grant_revoke_list() {
     let gw =
         BootedGateway::start_with_control_wallet_keys(vec![gateway_core::api::ControlWalletKey {
             address: address.clone(),
+            network: Network::Preprod,
             label: "conformance-wallet".to_string(),
         }])
         .await
@@ -335,7 +336,7 @@ async fn c4_ledger_adjustment_moves_balance_and_audits() {
         .post(
             &format!("/control/v1/accounts/{account_id}/ledger-adjustment"),
             &operator_token,
-            json!({ "amount_usd_micros": 5_000_000, "reason": "conformance funding" }),
+            json!({ "amount_usd_micros": 5_000_000, "reason": "conformance funding", "ref": "event-1" }),
         )
         .await;
     assert_eq!(adjust.status, 200);

@@ -32,11 +32,21 @@ use gateway_core::testsupport::TestDb;
 use gateway_core::wallet::config::{LovelaceBand, Network, WalletConfig};
 use gateway_core::wallet::keyring::derive_enterprise_address;
 use gateway_core::wallet::operator::{create_operator, register_wallet, RegisterOutcome};
-use gateway_core::wallet::pool::{self, lock_wallet};
+use gateway_core::wallet::pool::{self, lock_wallet, spendable_wallets, WalletCandidate};
 use gateway_core::wallet::quote::quote_fee;
 use gateway_core::wallet::submitter::{StubSubmitter, SubmitOutcome, Submitter};
 use gateway_core::wallet::utxo::{self, ChangeOutput, ObservedUtxo, SpentInput, UtxoRef};
 use uuid::Uuid;
+
+/// The wallet a submit tries first, if any can take it.
+async fn pick_wallet(
+    pool: &sqlx::PgPool,
+    operator_id: Uuid,
+    network: Network,
+) -> gateway_core::Result<Option<WalletCandidate>> {
+    let wallets = spendable_wallets(pool, operator_id, network).await?;
+    Ok(wallets.into_iter().next())
+}
 
 /// Drive the production [`utxo::apply_submit_in_tx`] over its own transaction:
 /// commit on success, roll back when a stale lease fences the apply out. The
@@ -181,7 +191,7 @@ async fn seed_operator(
                     output_index: 0,
                 },
                 lovelace: config.band.mid,
-                pure_ada: true,
+                plain: true,
             })
             .collect();
         let inserted = utxo::ingest_snapshot(pool, registered.wallet_id, &observed, config)
@@ -274,19 +284,15 @@ async fn run_flow(
     record_len: usize,
 ) -> Option<FlowResult> {
     // Pick the least-loaded eligible wallet for this operator. Retry a bounded
-    // number of times: a concurrent picker may have taken the row (FOR UPDATE OF
-    // ... SKIP LOCKED returns nothing when every candidate wallet row is locked by
-    // another picker's in-flight query) or claimed the last canonical UTxO in the
-    // gap between pick and claim. Both are transient under contention, so a `None`
-    // pick yields and retries rather than failing the flow; only a genuinely
-    // exhausted band would keep returning `None` until the bound trips.
+    // number of times: a concurrent flow may claim the last canonical UTxO in the
+    // gap between pick and claim. Only a genuinely exhausted band would keep the
+    // flow from claiming one until the bound trips.
     for _ in 0..2_000 {
-        let Some(candidate) = pool::pick_wallet(pool, operator_id, config.network)
+        let Some(candidate) = pick_wallet(pool, operator_id, config.network)
             .await
             .expect("pick wallet")
         else {
-            // All candidate wallet rows were momentarily SKIP LOCKED by other
-            // pickers; back off and retry.
+            // Every wallet is momentarily drained; back off and retry.
             tokio::task::yield_now().await;
             continue;
         };

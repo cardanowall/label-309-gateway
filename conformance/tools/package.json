@@ -8,6 +8,6 @@
     "flows": "node sdk-ts-flows.mjs"
   },
   "dependencies": {
-    "@cardanowall/sdk-ts": "0.8.0"
+    "@cardanowall/sdk-ts": "0.13.0"
   }
 }

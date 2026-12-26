@@ -39,10 +39,15 @@ use std::time::Duration;
 use gateway_core::chain::attempt::{
     self, AttemptInput, AttemptKind, AttemptOutput, AttemptStatus, NewAttempt,
 };
+use gateway_core::chain::confirm::REPLACEMENT_FAILED_EVENT;
 use gateway_core::chain::recover::{
-    ChainRecoverConfig, ChainRecoverHandler, CHAIN_RECOVER_QUEUE, CHAIN_RECOVER_STRANDED_EVENT,
+    ChainRecoverConfig, ChainRecoverHandler, CHAIN_PUBLISH_WAITING_EVENT, CHAIN_RECOVER_QUEUE,
+    CHAIN_RECOVER_STRANDED_EVENT, RECOVER_BATCH_LIMIT, RESEND_AFTER,
 };
-use gateway_core::chain::submit::{submit_policy, SUBMIT_QUEUE};
+use gateway_core::chain::replace::{replace_stuck_in_tx, ReplaceOutcome};
+use gateway_core::chain::submit::{submit_policy, SUBMIT_QUEUE, WALLET_WAIT_LIMIT};
+use gateway_core::runtime::claim::claim_batch;
+use gateway_core::runtime::enqueue::{enqueue, EnqueueOptions};
 use gateway_core::testsupport::TestDb;
 use uuid::Uuid;
 
@@ -281,12 +286,14 @@ async fn count_split_resume_jobs(pool: &sqlx::PgPool, attempt_id: Uuid) -> i64 {
     .expect("count split resume jobs")
 }
 
-/// Age an attempt's `created_at` back by `age`, so the sweep sees it past the grace
-/// (or the alert horizon) without the test sleeping.
+/// Shift an attempt back by `age`, as if it had been recorded then and nothing had
+/// happened to it since.
 async fn age_attempt(pool: &sqlx::PgPool, attempt_id: Uuid, age: Duration) {
     sqlx::query(
         "UPDATE cw_core.chain_attempt \
-         SET created_at = now() - make_interval(secs => $2) WHERE id = $1",
+         SET created_at = now() - make_interval(secs => $2), \
+             updated_at = now() - make_interval(secs => $2) \
+         WHERE id = $1",
     )
     .bind(attempt_id)
     .bind(age.as_secs_f64())
@@ -300,6 +307,38 @@ async fn register_submit_policy(pool: &sqlx::PgPool) {
     gateway_core::runtime::policy::reconcile(pool, &submit_policy())
         .await
         .expect("reconcile submit policy");
+}
+
+/// Ask for a stuck transaction to be replaced, as the control plane does.
+async fn replace(pool: &sqlx::PgPool, operator_id: Uuid, attempt_id: Uuid) -> ReplaceOutcome {
+    let mut tx = pool.begin().await.expect("begin");
+    let outcome = replace_stuck_in_tx(&mut tx, operator_id, attempt_id)
+        .await
+        .expect("replace");
+    tx.commit().await.expect("commit");
+    outcome
+}
+
+/// Bring every submit job to an end.
+async fn finish_submit_jobs(pool: &sqlx::PgPool, state: &str) {
+    sqlx::query(
+        "UPDATE cw_core.job SET state = $2, finished_at = now() \
+         WHERE queue = $1 AND state IN ('available', 'running')",
+    )
+    .bind(SUBMIT_QUEUE)
+    .bind(state)
+    .execute(pool)
+    .await
+    .expect("finish jobs");
+}
+
+/// Mark an attempt superseded.
+async fn supersede(pool: &sqlx::PgPool, attempt_id: Uuid) {
+    sqlx::query("UPDATE cw_core.chain_attempt SET status = 'superseded' WHERE id = $1")
+        .bind(attempt_id)
+        .execute(pool)
+        .await
+        .expect("supersede");
 }
 
 /// Count available `cardano_submit` jobs for a record (its payload carries the
@@ -360,15 +399,20 @@ async fn attempt_status(pool: &sqlx::PgPool, attempt_id: Uuid) -> String {
 
 /// Count `chain.attempt.stranded` events on an attempt subject.
 async fn count_stranded_alerts(pool: &sqlx::PgPool, attempt_id: Uuid) -> i64 {
+    count_attempt_events(pool, attempt_id, CHAIN_RECOVER_STRANDED_EVENT).await
+}
+
+/// Count the events of one type on an attempt subject.
+async fn count_attempt_events(pool: &sqlx::PgPool, attempt_id: Uuid, event_type: &str) -> i64 {
     sqlx::query_scalar::<_, i64>(
         "SELECT count(*) FROM cw_core.subject_event \
          WHERE subject_kind = 'chain_attempt' AND subject_id = $1 AND event_type = $2",
     )
     .bind(attempt_id.to_string())
-    .bind(CHAIN_RECOVER_STRANDED_EVENT)
+    .bind(event_type)
     .fetch_one(pool)
     .await
-    .expect("count stranded alerts")
+    .expect("count attempt events")
 }
 
 // ---------------------------------------------------------------------------
@@ -480,18 +524,12 @@ async fn re_enqueue_is_idempotent_across_two_sweep_passes() {
 
     let first = handler.run_once().await.expect("first sweep");
     assert_eq!(first.re_enqueued, 1);
-    assert_eq!(first.already_in_flight, 0);
 
-    // The first job is still `available` (nothing drained it), so the second sweep's
-    // per-record singleton key collides and suppresses the duplicate.
+    // The first job is still `available` (nothing drained it).
     let second = handler.run_once().await.expect("second sweep");
     assert_eq!(
         second.re_enqueued, 0,
         "the second sweep enqueues nothing new"
-    );
-    assert_eq!(
-        second.already_in_flight, 1,
-        "the duplicate is the dedupe no-op"
     );
 
     assert_eq!(
@@ -527,10 +565,13 @@ async fn past_the_alert_horizon_the_sweep_alerts_once_and_never_refunds_on_age()
         "the re-enqueue still applies past the alert horizon"
     );
 
-    // The alert is one-shot: a second pass re-enqueues (deduped) but does NOT re-alert.
+    // The alert is one-shot: a second pass does NOT re-alert, although the attempt is
+    // not sent again while the first job is in the queue.
     let second = handler.run_once().await.expect("second sweep");
     assert_eq!(second.alerted, 0, "the alert does not re-fire");
-    assert_eq!(second.already_in_flight, 1);
+    assert_eq!(second.re_enqueued, 0);
+    let third = handler.run_once().await.expect("third sweep");
+    assert_eq!(third.alerted, 0);
 
     assert_eq!(
         count_stranded_alerts(&db.pool, attempt_id).await,
@@ -707,239 +748,160 @@ async fn a_stranded_split_past_the_grace_gets_a_split_resume_re_enqueued() {
 
     // Idempotent: a second sweep nets one split-resume job, not two.
     let again = handler.run_once().await.expect("second sweep");
-    assert_eq!(
-        again.re_enqueued, 0,
-        "the split-resume re-enqueue is deduped"
-    );
-    assert_eq!(again.already_in_flight, 1);
+    assert_eq!(again.re_enqueued, 0, "one split-resume job at a time");
     assert_eq!(count_split_resume_jobs(&db.pool, attempt_id).await, 1);
 }
 
+/// A replacement that was asked for and never made leaves the record to nobody: it cannot
+/// be replaced again, because a replacement seems to be on its way. The sweep gives it
+/// back to its original once the submit job is gone, whether or not the original was sent.
 #[tokio::test]
-async fn an_orphaned_original_is_re_adopted_onto_its_record_and_re_enqueued() {
-    // A rollback handoff cleared the record's pointer to enqueue a cancelling
-    // replacement, but that replacement exhausted wallet contention and never
-    // recorded. The original sits `recorded`+NULL-mempool, the record is `submitted`
-    // with current_attempt_id NULL: a CHARGED record with no live job and no path to
-    // recover, because the steady recovery predicate requires current_attempt_id =
-    // a.id. The sweep must re-adopt the original onto its record and re-enqueue.
-    let db = TestDb::fresh().await.expect("test database");
-    register_submit_policy(&db.pool).await;
-
-    let operator_id = seed_operator(&db.pool).await;
-    let wallet_id = seed_wallet(&db.pool, operator_id).await;
-    let record_id = seed_record(&db.pool, operator_id).await;
-    let attempt_id = seed_recorded_attempt(&db.pool, record_id, wallet_id, 0x51, 0x52).await;
-    // The rollback left the record `submitted` with its pointer cleared.
-    sqlx::query(
-        "UPDATE cw_core.poe_record SET status = 'submitted', current_attempt_id = NULL \
-         WHERE id = $1",
-    )
-    .bind(record_id)
-    .execute(&db.pool)
-    .await
-    .expect("orphan the record");
-    age_attempt(&db.pool, attempt_id, Duration::from_secs(120)).await;
-
-    let handler = ChainRecoverHandler::new(db.pool.clone(), config());
-    let summary = handler.run_once().await.expect("sweep runs");
-
-    assert_eq!(
-        summary.re_enqueued, 1,
-        "an orphaned original is re-enqueued"
-    );
-    assert_eq!(count_submit_jobs(&db.pool, record_id).await, 1);
-    // The record is re-pointed at the original so the resume preamble re-broadcasts it.
-    let (status, current) = read_record(&db.pool, record_id).await;
-    assert_eq!(status, "submitted");
-    assert_eq!(
-        current,
-        Some(attempt_id),
-        "the orphaned original is re-adopted as the record's current attempt"
-    );
-    // No money or inputs moved; the source stays reserved.
-    assert_eq!(count_refunds(&db.pool, record_id).await, 0);
-    assert_eq!(
-        utxo_state(&db.pool, wallet_id, 0x52).await,
-        Some("pending_spent".to_string())
-    );
-}
-
-#[tokio::test]
-async fn an_orphan_with_a_live_non_terminal_sibling_is_not_re_adopted() {
-    // A pointer-NULL record that still has a non-terminal SIBLING (here a `superseded`
-    // original still reconcilable) is ambiguous: re-adopting the recorded attempt could
-    // race the sibling. The orphan guard requires the attempt be the record's ONLY
-    // non-terminal attempt, so it is not re-adopted while a live sibling exists; the
-    // pointer is left untouched for the generation logic, never re-pointed by the sweep.
-    let db = TestDb::fresh().await.expect("test database");
-    register_submit_policy(&db.pool).await;
-
-    let operator_id = seed_operator(&db.pool).await;
-    let wallet_id = seed_wallet(&db.pool, operator_id).await;
-    let record_id = seed_record(&db.pool, operator_id).await;
-    // A live `superseded` sibling (still reconcilable, NOT in the one-active index so it
-    // coexists with the recorded orphan).
-    let sibling = seed_recorded_attempt(&db.pool, record_id, wallet_id, 0x53, 0x54).await;
-    sqlx::query("UPDATE cw_core.chain_attempt SET status = 'superseded' WHERE id = $1")
-        .bind(sibling)
-        .execute(&db.pool)
-        .await
-        .expect("mark sibling superseded");
-    sqlx::query("UPDATE cw_core.poe_record SET current_attempt_id = NULL WHERE id = $1")
-        .bind(record_id)
-        .execute(&db.pool)
-        .await
-        .expect("clear pointer");
-    // The recorded orphan.
-    let orphan = seed_recorded_attempt(&db.pool, record_id, wallet_id, 0x55, 0x56).await;
-    sqlx::query(
-        "UPDATE cw_core.poe_record SET status = 'submitted', current_attempt_id = NULL \
-         WHERE id = $1",
-    )
-    .bind(record_id)
-    .execute(&db.pool)
-    .await
-    .expect("orphan the record");
-    age_attempt(&db.pool, orphan, Duration::from_secs(120)).await;
-
-    let handler = ChainRecoverHandler::new(db.pool.clone(), config());
-    let _ = handler.run_once().await.expect("sweep runs");
-
-    // The orphan is NOT re-adopted while a live sibling exists; the pointer stays NULL.
-    let (_status, current) = read_record(&db.pool, record_id).await;
-    assert_eq!(
-        current, None,
-        "the sweep does not re-adopt an orphan that has a live non-terminal sibling"
-    );
-}
-
-#[tokio::test]
-async fn an_orphaned_recorded_replacement_behind_its_own_superseded_original_is_re_adopted() {
-    // A cancelling replacement records, superseding its original (original ->
-    // superseded, superseded_by = replacement), but the rollback then cleared the
-    // record's pointer and the replacement never reached the wire. The replacement is
-    // an orphan that sits BEHIND its own superseded original. The orphan guard must NOT
-    // count that superseded original as a competing sibling (it is this replacement's
-    // own cancelled predecessor), or the charged record would strand permanently.
-    let db = TestDb::fresh().await.expect("test database");
-    register_submit_policy(&db.pool).await;
-
-    let operator_id = seed_operator(&db.pool).await;
-    let wallet_id = seed_wallet(&db.pool, operator_id).await;
-    let record_id = seed_record(&db.pool, operator_id).await;
-
-    // The original publish; supersede it FIRST so the recorded replacement can coexist
-    // under the one-active index.
-    let original = seed_recorded_attempt(&db.pool, record_id, wallet_id, 0x61, 0x62).await;
-    let original_tx_hash = [0x61u8; 32];
-    sqlx::query("UPDATE cw_core.chain_attempt SET status = 'superseded' WHERE id = $1")
+async fn a_record_whose_replacement_was_never_made_returns_to_its_original() {
+    for status in ["recorded", "stuck"] {
+        let db = TestDb::fresh().await.expect("test database");
+        register_submit_policy(&db.pool).await;
+        let operator_id = seed_operator(&db.pool).await;
+        let wallet_id = seed_wallet(&db.pool, operator_id).await;
+        let record_id = seed_record(&db.pool, operator_id).await;
+        let original = seed_recorded_attempt(&db.pool, record_id, wallet_id, 0x51, 0x52).await;
+        age_attempt(&db.pool, original, Duration::from_secs(1800)).await;
+        sqlx::query(
+            "UPDATE cw_core.chain_attempt SET status = $2, \
+                 mempool_entered_at = CASE WHEN $2 = 'stuck' THEN created_at END \
+             WHERE id = $1",
+        )
         .bind(original)
+        .bind(status)
         .execute(&db.pool)
         .await
-        .expect("supersede the original");
-    // The recorded replacement that supersedes it: its replaces_tx_hash names the
-    // original's tx hash. (A distinct input marker keeps the seeded wallet_utxo rows
-    // unique; the sweep does not re-validate input intersection, only re-points and
-    // re-enqueues.)
-    let replacement =
-        seed_recorded_replacement(&db.pool, record_id, wallet_id, 0x63, 0x64, original_tx_hash)
-            .await;
-    sqlx::query("UPDATE cw_core.chain_attempt SET superseded_by = $2 WHERE id = $1")
-        .bind(original)
-        .bind(replacement)
-        .execute(&db.pool)
-        .await
-        .expect("link superseded_by to the replacement");
-    // The rollback cleared the record's pointer; the replacement never broadcast.
-    sqlx::query(
-        "UPDATE cw_core.poe_record SET status = 'submitted', current_attempt_id = NULL \
-         WHERE id = $1",
-    )
-    .bind(record_id)
-    .execute(&db.pool)
-    .await
-    .expect("orphan the record");
-    age_attempt(&db.pool, replacement, Duration::from_secs(120)).await;
+        .expect("set status");
+        let enqueued = ReplaceOutcome::Enqueued { record_id };
+        assert_eq!(replace(&db.pool, operator_id, original).await, enqueued);
+        let handler = ChainRecoverHandler::new(db.pool.clone(), config());
 
-    let handler = ChainRecoverHandler::new(db.pool.clone(), config());
-    let summary = handler.run_once().await.expect("sweep runs");
+        handler.run_once().await.expect("sweep runs");
+        assert_eq!(
+            read_record(&db.pool, record_id).await.1,
+            None,
+            "{status}: the submit job is still to make the replacement"
+        );
 
-    assert_eq!(
-        summary.re_enqueued, 1,
-        "the orphaned replacement behind its own superseded original is re-enqueued"
-    );
-    assert_eq!(count_submit_jobs(&db.pool, record_id).await, 1);
-    // The record is re-pointed at the REPLACEMENT (not the superseded original) so the
-    // resume preamble re-broadcasts the cancelling replacement.
-    let (status, current) = read_record(&db.pool, record_id).await;
-    assert_eq!(status, "submitted");
-    assert_eq!(
-        current,
-        Some(replacement),
-        "the replacement is re-adopted as the record's current attempt"
-    );
-    assert_eq!(count_refunds(&db.pool, record_id).await, 0);
+        finish_submit_jobs(&db.pool, "failed").await;
+        handler.run_once().await.expect("sweep runs");
+        let (record_status, riding) = read_record(&db.pool, record_id).await;
+        assert_eq!(record_status, "submitted", "{status}");
+        assert_eq!(riding, Some(original), "{status}");
+        assert_eq!(count_refunds(&db.pool, record_id).await, 0, "{status}");
+        assert_eq!(
+            utxo_state(&db.pool, wallet_id, 0x52).await,
+            Some("pending_spent".to_string()),
+            "{status}"
+        );
+        assert_eq!(
+            replace(&db.pool, operator_id, original).await,
+            enqueued,
+            "{status}: and it can be replaced again"
+        );
+    }
 }
 
+/// The original can be settled at the moment its record is to be given back. The one that
+/// settles it has it locked and goes on to its record, so the sweep, which holds the record,
+/// must not wait for it.
 #[tokio::test]
-async fn an_orphaned_replacement_with_an_unrelated_superseded_sibling_is_not_re_adopted() {
-    // The carve-out exempts ONLY the replacement's OWN superseded predecessor. A
-    // DIFFERENT superseded sibling (one this replacement did not supersede — an
-    // unrelated chain) is still a competing live sibling and must keep blocking
-    // re-adoption, so the guard does not over-loosen. (An active-broadcaster competitor
-    // cannot coexist with a recorded orphan under the one-active index, so the realistic
-    // competing sibling is a superseded one from another chain.)
+async fn an_original_that_is_being_settled_does_not_take_its_record_back() {
     let db = TestDb::fresh().await.expect("test database");
     register_submit_policy(&db.pool).await;
-
     let operator_id = seed_operator(&db.pool).await;
     let wallet_id = seed_wallet(&db.pool, operator_id).await;
     let record_id = seed_record(&db.pool, operator_id).await;
+    let original = seed_recorded_attempt(&db.pool, record_id, wallet_id, 0x55, 0x56).await;
+    age_attempt(&db.pool, original, Duration::from_secs(1800)).await;
+    replace(&db.pool, operator_id, original).await;
+    finish_submit_jobs(&db.pool, "failed").await;
 
-    // Only ONE recorded/broadcast/stuck attempt may exist per record (the one-active
-    // index), so every sibling is superseded before the next recorded row is inserted.
-    // This replacement's own superseded predecessor.
+    let mut settling = db.pool.begin().await.expect("begin");
+    sqlx::query("UPDATE cw_core.chain_attempt SET status = 'stuck' WHERE id = $1")
+        .bind(original)
+        .execute(&mut *settling)
+        .await
+        .expect("settle the original");
+    gateway_core::events::append_subject_event(
+        &mut settling,
+        "chain_attempt",
+        &original.to_string(),
+        "attempt_abandoned",
+        &serde_json::json!({}),
+    )
+    .await
+    .expect("tell of it");
+    let handler = ChainRecoverHandler::new(db.pool.clone(), config());
+    tokio::time::timeout(Duration::from_secs(10), handler.run_once())
+        .await
+        .expect("the sweep waits for nobody")
+        .expect("sweep runs");
+    assert_eq!(read_record(&db.pool, record_id).await.1, None);
+    settling.rollback().await.expect("nothing came of it");
+
+    handler.run_once().await.expect("sweep runs");
+    assert_eq!(read_record(&db.pool, record_id).await.1, Some(original));
+}
+
+/// A replacement that finds no wallet is not waited for without end: nobody sends the
+/// original again meanwhile. Past the limit the original has its record back and is sent,
+/// and the operator is told.
+#[tokio::test]
+async fn a_replacement_that_waits_too_long_is_given_up() {
+    let db = TestDb::fresh().await.expect("test database");
+    register_submit_policy(&db.pool).await;
+    let operator_id = seed_operator(&db.pool).await;
+    let wallet_id = seed_wallet(&db.pool, operator_id).await;
+    let record_id = seed_record(&db.pool, operator_id).await;
+    let original = seed_recorded_attempt(&db.pool, record_id, wallet_id, 0x53, 0x54).await;
+    age_attempt(&db.pool, original, Duration::from_secs(1800)).await;
+    assert_eq!(
+        replace(&db.pool, operator_id, original).await,
+        ReplaceOutcome::Enqueued { record_id }
+    );
+    sqlx::query("UPDATE cw_core.job SET deadline = deadline - $1::interval")
+        .bind(WALLET_WAIT_LIMIT)
+        .execute(&db.pool)
+        .await
+        .expect("let the time pass");
+
+    let queues = [SUBMIT_QUEUE.to_string()];
+    let runnable = claim_batch(&db.pool, "worker", &queues, 1)
+        .await
+        .expect("claim");
+    assert!(runnable.is_empty(), "the replacement is no longer tried");
+    let summary = ChainRecoverHandler::new(db.pool.clone(), config())
+        .run_once()
+        .await
+        .expect("sweep runs");
+    assert_eq!(read_record(&db.pool, record_id).await.1, Some(original));
+    assert_eq!(summary.re_enqueued, 1, "the original is sent again");
+    assert_eq!(
+        count_attempt_events(&db.pool, original, REPLACEMENT_FAILED_EVENT).await,
+        1
+    );
+}
+
+/// The attempts a record has been through do not keep it from its live one: the second
+/// replacement of a record always has two superseded transactions behind it.
+#[tokio::test]
+async fn a_record_returns_to_its_live_attempt_past_every_superseded_one() {
+    let db = TestDb::fresh().await.expect("test database");
+    register_submit_policy(&db.pool).await;
+    let operator_id = seed_operator(&db.pool).await;
+    let wallet_id = seed_wallet(&db.pool, operator_id).await;
+    let record_id = seed_record(&db.pool, operator_id).await;
     let original = seed_recorded_attempt(&db.pool, record_id, wallet_id, 0x81, 0x82).await;
-    let original_tx_hash = [0x81u8; 32];
-    sqlx::query("UPDATE cw_core.chain_attempt SET status = 'superseded' WHERE id = $1")
-        .bind(original)
-        .execute(&db.pool)
-        .await
-        .expect("supersede the original");
-    // An UNRELATED superseded chain (superseded by some other attempt, NOT this
-    // replacement): a genuine competing live sibling that must still block re-adoption.
-    let unrelated = seed_recorded_attempt(&db.pool, record_id, wallet_id, 0x84, 0x85).await;
-    sqlx::query("UPDATE cw_core.chain_attempt SET status = 'superseded' WHERE id = $1")
-        .bind(unrelated)
-        .execute(&db.pool)
-        .await
-        .expect("supersede the unrelated sibling");
-    let other = seed_recorded_attempt(&db.pool, record_id, wallet_id, 0x86, 0x87).await;
-    sqlx::query("UPDATE cw_core.chain_attempt SET status = 'superseded' WHERE id = $1")
-        .bind(other)
-        .execute(&db.pool)
-        .await
-        .expect("supersede the other attempt");
-    // Link the unrelated sibling's superseded_by at `other` (NOT this replacement), so
-    // it is a competing live sibling from a different chain.
-    sqlx::query("UPDATE cw_core.chain_attempt SET superseded_by = $2 WHERE id = $1")
-        .bind(unrelated)
-        .bind(other)
-        .execute(&db.pool)
-        .await
-        .expect("link the unrelated chain");
-    // Now the replacement is the only recorded row; record it and link the original.
-    // A distinct input marker keeps the seeded wallet_utxo rows unique.
-    let replacement =
-        seed_recorded_replacement(&db.pool, record_id, wallet_id, 0x83, 0x88, original_tx_hash)
-            .await;
-    sqlx::query("UPDATE cw_core.chain_attempt SET superseded_by = $2 WHERE id = $1")
-        .bind(original)
-        .bind(replacement)
-        .execute(&db.pool)
-        .await
-        .expect("link the original to the replacement");
+    supersede(&db.pool, original).await;
+    let first =
+        seed_recorded_replacement(&db.pool, record_id, wallet_id, 0x83, 0x84, [0x81; 32]).await;
+    supersede(&db.pool, first).await;
+    let second =
+        seed_recorded_replacement(&db.pool, record_id, wallet_id, 0x85, 0x86, [0x83; 32]).await;
     sqlx::query(
         "UPDATE cw_core.poe_record SET status = 'submitted', current_attempt_id = NULL \
          WHERE id = $1",
@@ -947,18 +909,163 @@ async fn an_orphaned_replacement_with_an_unrelated_superseded_sibling_is_not_re_
     .bind(record_id)
     .execute(&db.pool)
     .await
-    .expect("orphan the record pointer");
-    age_attempt(&db.pool, replacement, Duration::from_secs(120)).await;
+    .expect("take the record off its attempt");
+    age_attempt(&db.pool, second, Duration::from_secs(120)).await;
+
+    let summary = ChainRecoverHandler::new(db.pool.clone(), config())
+        .run_once()
+        .await
+        .expect("sweep runs");
+    assert_eq!(read_record(&db.pool, record_id).await.1, Some(second));
+    assert_eq!(summary.re_enqueued, 1, "and it is sent again");
+}
+
+/// Mempools forget transactions, so one that a node took and that has not landed is sent
+/// again now and then. One that is on chain, or was sent a moment ago, is not.
+#[tokio::test]
+async fn a_transaction_that_does_not_land_is_sent_again() {
+    let db = TestDb::fresh().await.expect("test database");
+    register_submit_policy(&db.pool).await;
+    let operator_id = seed_operator(&db.pool).await;
+    let wallet_id = seed_wallet(&db.pool, operator_id).await;
+    let mut attempts = Vec::new();
+    for (marker, status, block_height) in [
+        (0xA0, "broadcast", None),
+        (0xA2, "stuck", None),
+        (0xA4, "broadcast", Some(100_i64)),
+    ] {
+        let record_id = seed_record(&db.pool, operator_id).await;
+        let attempt_id =
+            seed_recorded_attempt(&db.pool, record_id, wallet_id, marker, marker + 1).await;
+        attempts.push((attempt_id, status, block_height));
+    }
+    let split = seed_recorded_split_attempt(&db.pool, wallet_id, 0xA6, 0xA7).await;
+    attempts.push((split, "stuck", None));
+    for (attempt_id, status, block_height) in attempts {
+        sqlx::query(
+            "UPDATE cw_core.chain_attempt \
+             SET status = $2, block_height = $3, mempool_entered_at = now() WHERE id = $1",
+        )
+        .bind(attempt_id)
+        .bind(status)
+        .bind(block_height)
+        .execute(&db.pool)
+        .await
+        .expect("put on the wire");
+        age_attempt(&db.pool, attempt_id, RESEND_AFTER / 2).await;
+    }
+    let handler = ChainRecoverHandler::new(db.pool.clone(), config());
+
+    let summary = handler.run_once().await.expect("sweep runs");
+    assert_eq!(summary.re_enqueued, 0, "sent a moment ago");
+
+    sqlx::query("UPDATE cw_core.chain_attempt SET updated_at = updated_at - $1::interval")
+        .bind(format!("{} seconds", RESEND_AFTER.as_secs()))
+        .execute(&db.pool)
+        .await
+        .expect("wait");
+    let summary = handler.run_once().await.expect("sweep runs");
+    assert_eq!(summary.re_enqueued, 3, "all but the one on chain");
+    assert_eq!(count_split_resume_jobs(&db.pool, split).await, 1);
+}
+
+/// The older a transaction that does not land, the longer it is left alone between two sends,
+/// up to an hour. It is never given up.
+#[tokio::test]
+async fn an_old_transaction_is_sent_again_less_often() {
+    let db = TestDb::fresh().await.expect("test database");
+    register_submit_policy(&db.pool).await;
+    let operator_id = seed_operator(&db.pool).await;
+    let wallet_id = seed_wallet(&db.pool, operator_id).await;
+    let handler = ChainRecoverHandler::new(db.pool.clone(), config());
+    let hour = Duration::from_secs(3600);
+    for (marker, age, pause) in [
+        (0xA0, hour, Duration::from_secs(6 * 60)),
+        (0xA2, 5 * hour, hour / 2),
+        (0xA4, 1000 * hour, hour),
+    ] {
+        let attempt = seed_recorded_split_attempt(&db.pool, wallet_id, marker, marker + 1).await;
+        for (quiet, expected) in [(pause * 9 / 10, 0), (pause * 11 / 10, 1)] {
+            age_attempt(&db.pool, attempt, age).await;
+            sqlx::query(
+                "UPDATE cw_core.chain_attempt \
+                    SET updated_at = now() - make_interval(secs => $2) WHERE id = $1",
+            )
+            .bind(attempt)
+            .bind(quiet.as_secs_f64())
+            .execute(&db.pool)
+            .await
+            .expect("last sent");
+            let summary = handler.run_once().await.expect("sweep runs");
+            assert_eq!(
+                summary.re_enqueued, expected,
+                "{age:?} old, quiet for {quiet:?}"
+            );
+        }
+        finish_submit_jobs(&db.pool, "failed").await;
+    }
+}
+
+/// Attempts that cannot be sent do not keep the others waiting, however many they are.
+#[tokio::test]
+async fn attempts_that_keep_failing_do_not_starve_the_rest() {
+    let db = TestDb::fresh().await.expect("test database");
+    register_submit_policy(&db.pool).await;
+    let operator_id = seed_operator(&db.pool).await;
+    let wallet_id = seed_wallet(&db.pool, operator_id).await;
+    sqlx::query(
+        "INSERT INTO cw_core.chain_attempt \
+           (id, kind, wallet_id, tx_hash, signed_tx, fee_lovelace, spent_inputs, \
+            produced_outputs, status, created_at, updated_at) \
+         SELECT gen_random_uuid(), 'split', $1, sha256(n::text::bytea), '\\x00', 1, '[]', '[]', \
+                'recorded', now() - interval '1 day', now() - interval '1 day' \
+         FROM generate_series(1, $2) n",
+    )
+    .bind(wallet_id)
+    .bind(RECOVER_BATCH_LIMIT)
+    .execute(&db.pool)
+    .await
+    .expect("seed a full batch");
+    let latest = seed_recorded_split_attempt(&db.pool, wallet_id, 0xB1, 0xB2).await;
+    age_attempt(&db.pool, latest, Duration::from_secs(3600)).await;
+    let handler = ChainRecoverHandler::new(db.pool.clone(), config());
+
+    for _ in 0..2 {
+        handler.run_once().await.expect("sweep runs");
+        finish_submit_jobs(&db.pool, "failed").await;
+    }
+    assert_eq!(count_split_resume_jobs(&db.pool, latest).await, 1);
+}
+
+/// A submit job that has not run yet, or runs now, is not doubled by the sweep.
+#[tokio::test]
+async fn an_attempt_a_submit_job_is_seeing_to_is_left_to_it() {
+    let db = TestDb::fresh().await.expect("test database");
+    register_submit_policy(&db.pool).await;
+    let operator_id = seed_operator(&db.pool).await;
+    let wallet_id = seed_wallet(&db.pool, operator_id).await;
+    let record_id = seed_record(&db.pool, operator_id).await;
+    let publish = seed_recorded_attempt(&db.pool, record_id, wallet_id, 0x91, 0x92).await;
+    let split = seed_recorded_split_attempt(&db.pool, wallet_id, 0x93, 0x94).await;
+    for attempt in [publish, split] {
+        age_attempt(&db.pool, attempt, Duration::from_secs(120)).await;
+    }
+    for payload in [
+        serde_json::json!({ "request_id": "req", "record_id": record_id }),
+        serde_json::json!({ "split_attempt_id": split }),
+    ] {
+        enqueue(&db.pool, SUBMIT_QUEUE, &payload, EnqueueOptions::default())
+            .await
+            .expect("enqueue");
+    }
 
     let handler = ChainRecoverHandler::new(db.pool.clone(), config());
-    let _ = handler.run_once().await.expect("sweep runs");
+    let summary = handler.run_once().await.expect("sweep runs");
+    assert_eq!(summary.re_enqueued, 0);
 
-    // The replacement is NOT re-adopted while an unrelated superseded sibling exists.
-    let (_status, current) = read_record(&db.pool, record_id).await;
-    assert_eq!(
-        current, None,
-        "an orphaned replacement is not re-adopted while an unrelated superseded sibling exists"
-    );
+    finish_submit_jobs(&db.pool, "completed").await;
+    let summary = handler.run_once().await.expect("sweep runs");
+    assert_eq!(summary.re_enqueued, 2);
 }
 
 #[tokio::test]
@@ -980,6 +1087,80 @@ async fn a_fresh_split_within_the_grace_is_left_alone() {
         "a fresh split within the grace is left alone"
     );
     assert_eq!(count_split_resume_jobs(&db.pool, attempt_id).await, 0);
+}
+
+/// A paid record whose submit job died on its last attempt, before any transaction was
+/// recorded, leaves nothing for the rest of the recovery to hold on to.
+#[tokio::test]
+async fn a_record_whose_submit_job_died_is_enqueued_again_or_refunded() {
+    let db = TestDb::fresh().await.expect("test database");
+    register_submit_policy(&db.pool).await;
+    let operator_id = seed_operator(&db.pool).await;
+    let wallet_id = seed_wallet(&db.pool, operator_id).await;
+    let handler = ChainRecoverHandler::new(db.pool.clone(), config());
+    let end_jobs = |state: &'static str| {
+        sqlx::query("UPDATE cw_core.job SET state = $1, finished_at = now()")
+            .bind(state)
+            .execute(&db.pool)
+    };
+    let set_age = |minutes: i32| {
+        sqlx::query("UPDATE cw_core.poe_record SET created_at = now() - make_interval(mins => $1)")
+            .bind(minutes)
+            .execute(&db.pool)
+    };
+    // Riding a recorded transaction, which may be on the wire.
+    let riding = seed_record(&db.pool, operator_id).await;
+    seed_recorded_attempt(&db.pool, riding, wallet_id, 0x31, 0x32).await;
+    let stranded = seed_record(&db.pool, operator_id).await;
+
+    set_age(5).await.expect("age the records");
+    for _ in 0..2 {
+        handler.run_once().await.expect("sweep");
+    }
+    assert_eq!(count_submit_jobs(&db.pool, stranded).await, 1);
+    assert_eq!(read_record(&db.pool, stranded).await.0, "submitting");
+
+    end_jobs("failed").await.expect("the job dies again");
+    set_age(61).await.expect("age the records");
+    for _ in 0..2 {
+        handler.run_once().await.expect("sweep");
+    }
+    assert_eq!(count_submit_jobs(&db.pool, stranded).await, 1);
+    assert_eq!(read_record(&db.pool, stranded).await.0, "permanent_failure");
+    assert_eq!(count_refunds(&db.pool, stranded).await, 1);
+    assert_eq!(read_record(&db.pool, riding).await.0, "submitting");
+    assert_eq!(count_refunds(&db.pool, riding).await, 0);
+}
+
+/// Publishes nobody can send are the operator's to know about, once per episode.
+#[tokio::test]
+async fn publishes_waiting_too_long_alert_the_operator_once() {
+    let db = TestDb::fresh().await.expect("test database");
+    let operator_id = seed_operator(&db.pool).await;
+    for _ in 0..3 {
+        seed_record(&db.pool, operator_id).await;
+    }
+    let handler = ChainRecoverHandler::new(db.pool.clone(), config());
+    let set_age = |minutes: i32| {
+        sqlx::query("UPDATE cw_core.poe_record SET created_at = now() - make_interval(mins => $1)")
+            .bind(minutes)
+            .execute(&db.pool)
+    };
+
+    set_age(5).await.expect("age the records");
+    assert_eq!(handler.run_once().await.expect("sweep").alerted, 0);
+    set_age(11).await.expect("age the records");
+    assert_eq!(handler.run_once().await.expect("sweep").alerted, 1);
+    assert_eq!(handler.run_once().await.expect("sweep").alerted, 0);
+
+    let alerts: Vec<(String, serde_json::Value)> = sqlx::query_as(
+        "SELECT subject_id, payload->'records' FROM cw_core.subject_event WHERE event_type = $1",
+    )
+    .bind(CHAIN_PUBLISH_WAITING_EVENT)
+    .fetch_all(&db.pool)
+    .await
+    .expect("read alerts");
+    assert_eq!(alerts, [(operator_id.to_string(), serde_json::json!(3))]);
 }
 
 // ---------------------------------------------------------------------------

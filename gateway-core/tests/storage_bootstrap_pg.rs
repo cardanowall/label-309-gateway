@@ -32,11 +32,12 @@ use gateway_core::api::state::{
     UploadSigning,
 };
 use gateway_core::storage::{
-    affords, bootstrap_service_source, reconcile_source, ActiveFundingSource, AffordVerdict,
-    AuthorizedFunding, FundTxAck, FundTxRegistrar, ReconcileConfig, StorageBackend,
-    StorageBackendExt, StorageError, StorageReceipt, WincBalance, WincBalanceProvider,
+    bootstrap_service_source, credit_covers, reconcile_source, ArweaveNodeClient,
+    AuthorizedFunding, CreditCost, CreditCover, CreditRemote, FundTxAck, FundTxRegistrar,
+    ReconcileConfig, ReconciledSource, StorageBackend, StorageBackendExt, StorageError,
+    StoragePrice, StorageReceipt, WincBalance, WincBalanceProvider,
 };
-use gateway_core::testsupport::TestDb;
+use gateway_core::testsupport::{staging_area, TestDb};
 use gateway_core::wallet::config::Network;
 use gateway_core::wallet::keyring::{arweave_address, unlock, UnlockedKeyring};
 use rust_decimal::Decimal;
@@ -126,7 +127,6 @@ impl PricingSource for TestPricing {
 /// would.
 struct StubWincProvider {
     winc: Decimal,
-    fundable_bytes: Option<i64>,
 }
 
 impl WincBalanceProvider for StubWincProvider {
@@ -137,7 +137,7 @@ impl WincBalanceProvider for StubWincProvider {
     {
         let balance = WincBalance {
             winc: self.winc,
-            fundable_bytes: self.fundable_bytes,
+            price: StoragePrice::per_gib(Decimal::from(StoragePrice::UNIT_BYTES)).expect("a price"),
         };
         Box::pin(async move { Ok(balance) })
     }
@@ -243,15 +243,15 @@ impl FundTxRegistrar for NoTopUpRegistrar {
 /// Drive one reconcile pass over the bootstrapped source through a stub provider,
 /// stamping its believed winc balance the way the serving runtime's reconcile loop
 /// would on its first pass.
-async fn first_reconcile(pool: &sqlx::PgPool, source_id: Uuid, winc: i64, fundable_bytes: i64) {
+async fn first_reconcile(pool: &sqlx::PgPool, source_id: Uuid, winc: i64) {
     let provider = StubWincProvider {
         winc: Decimal::from(winc),
-        fundable_bytes: Some(fundable_bytes),
     };
-    let source = ActiveFundingSource {
+    let source = ReconciledSource {
         id: source_id,
         arweave_address: fixture_arweave_address(),
         backend: BACKEND.to_string(),
+        active: true,
     };
     let config = ReconcileConfig {
         winc_safety_floor: Decimal::ZERO,
@@ -260,8 +260,11 @@ async fn first_reconcile(pool: &sqlx::PgPool, source_id: Uuid, winc: i64, fundab
     let mut summary = gateway_core::storage::ReconcileSummary::default();
     reconcile_source(
         pool,
-        &provider,
-        &NoTopUpRegistrar,
+        &CreditRemote {
+            balances: &provider,
+            payments: &NoTopUpRegistrar,
+            node: &ArweaveNodeClient::new("http://node.invalid").expect("node client"),
+        },
         &source,
         "first-tick",
         &config,
@@ -294,6 +297,17 @@ impl StorageBackendExt for MockBackend {
         BACKEND
     }
 
+    async fn credit_cost(
+        &self,
+        _funding: &AuthorizedFunding,
+        sizes: &[u64],
+    ) -> Result<CreditCost, StorageError> {
+        Ok(CreditCost {
+            winc: Decimal::from(sizes.iter().sum::<u64>()),
+            floor: None,
+        })
+    }
+
     async fn upload(
         &self,
         _funding: &AuthorizedFunding,
@@ -308,6 +322,7 @@ impl StorageBackendExt for MockBackend {
             data_item_id,
             raw_receipt: serde_json::json!({ "backend": "mock" }),
             root_tx_id: None,
+            winc: None,
         })
     }
 }
@@ -323,8 +338,7 @@ fn state_with(pool: sqlx::PgPool, backend: Arc<dyn StorageBackend>) -> TestState
     let durable = tempfile::tempdir().expect("durable dir");
     let signing = UploadSigning::new(
         unlocked_keyring(),
-        durable.path().to_path_buf(),
-        Duration::from_secs(30),
+        staging_area(durable.path()),
         Duration::from_secs(60),
     );
     let storage = StorageState::new(backend).with_signing(signing);
@@ -482,25 +496,24 @@ async fn bootstrap_then_first_reconcile_makes_a_paid_upload_charge_exactly_once(
         "exactly one live service grant backs the backend"
     );
 
-    // Before the first reconcile the source is unfunded: affords refuses, so an
-    // upload could not proceed. This is the "explicit unknown/unfunded" state.
+    // Before the first reconcile nobody knows what the source covers.
     let funding = AuthorizedFunding::for_tests(outcome.source_id, address.clone());
     assert_eq!(
-        affords(&db.pool, funding.funding_source_id(), 1, Decimal::ZERO)
+        credit_covers(&db.pool, funding.funding_source_id(), &[1], Decimal::ZERO)
             .await
-            .expect("affords reads cached credit"),
-        AffordVerdict::Unfunded,
-        "a never-reconciled source is unfunded until the first reconcile stamps it"
+            .expect("read the cached credit"),
+        CreditCover::Unknown,
+        "nobody has asked the provider yet"
     );
 
     // Step 2: the first reconcile stamps the believed winc balance from the provider.
-    first_reconcile(&db.pool, outcome.source_id, 1_000_000, 1_000_000_000).await;
+    first_reconcile(&db.pool, outcome.source_id, 1_000_000).await;
     assert_eq!(
-        affords(&db.pool, funding.funding_source_id(), 1, Decimal::ZERO)
+        credit_covers(&db.pool, funding.funding_source_id(), &[1], Decimal::ZERO)
             .await
-            .expect("affords reads cached credit"),
-        AffordVerdict::Affordable,
-        "after the first reconcile the source affords the chargeable byte"
+            .expect("read the cached credit"),
+        CreditCover::Enough { cost: Decimal::ONE },
+        "after the first reconcile the source covers the chargeable byte"
     );
 
     // Step 3: an upload through the real route now works, end to end, with no extra

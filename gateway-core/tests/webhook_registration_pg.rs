@@ -103,7 +103,8 @@ async fn secret_is_shown_once_and_encrypted_at_rest() {
 
     let created = create_endpoint(&pool, &w, &new_endpoint(account_id))
         .await
-        .expect("create endpoint");
+        .expect("create endpoint")
+        .expect("below the limit");
 
     // The create response carries the plaintext secret exactly once.
     assert!(
@@ -182,7 +183,8 @@ async fn endpoints_are_owner_scoped() {
 
     let created = create_endpoint(&pool, &w, &new_endpoint(account_a))
         .await
-        .expect("create for account A");
+        .expect("create for account A")
+        .expect("below the limit");
 
     // Account B cannot see account A's endpoint by id or in its list.
     assert!(
@@ -214,7 +216,8 @@ async fn lifecycle_pause_reactivate_and_soft_delete() {
     let account_id = seed_account(&pool, operator_id).await;
     let created = create_endpoint(&pool, &w, &new_endpoint(account_id))
         .await
-        .expect("create");
+        .expect("create")
+        .expect("below the limit");
 
     // Pause: the read reflects the paused status, the row is retained.
     let change = patch_endpoint(
@@ -296,7 +299,8 @@ async fn patch_replaces_filter_url_and_label() {
     let account_id = seed_account(&pool, operator_id).await;
     let created = create_endpoint(&pool, &w, &new_endpoint(account_id))
         .await
-        .expect("create");
+        .expect("create")
+        .expect("below the limit");
 
     let change = patch_endpoint(
         &pool,
@@ -372,7 +376,8 @@ async fn registration_cutoff_excludes_already_fanned_events() {
     // the un-fanned set the fan-out reader drains.
     let created = create_endpoint(&pool, &w, &new_endpoint(account_id))
         .await
-        .expect("create endpoint after A");
+        .expect("create endpoint after A")
+        .expect("below the limit");
 
     // The owner resolves to this account, so the endpoint WOULD match an event for
     // it — the only reason A is not delivered is the presence-based cutoff (A was
@@ -665,6 +670,49 @@ async fn http_create_requires_the_write_scope() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(body["code"], json!("insufficient-scope"));
+}
+
+/// An owner has room for so many subscriptions, however many are asked for at once, and a
+/// deleted one makes room again. What one may hold is bounded too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn http_subscriptions_are_bounded_in_number_and_size() {
+    let db = TestDb::fresh().await.expect("test database");
+    let pool = db.pool.clone();
+    let st = state_with_webhook(pool.clone());
+    let operator_id = seed_operator(&pool, "op").await;
+    let account_id = seed_account(&pool, operator_id).await;
+    let secret = issue_key(&pool, account_id, &["webhooks:read", "webhooks:write"]).await;
+    let url = "https://127.0.0.1/ingest";
+    let create = |body: Value| call(&st, post_json("/api/v1/webhooks", &secret, body));
+
+    let events = ["poe_status_changed", "balance_changed", "balance_changed"];
+    let (status, first) = create(json!({ "url": url, "enabled_events": events })).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let filter = json!(["balance_changed", "poe_status_changed"]);
+    assert_eq!(first["enabled_events"], filter);
+    let first = format!("/api/v1/webhooks/{}", first["id"].as_str().expect("id"));
+
+    let long_url = format!("{url}/{}", "x".repeat(2048));
+    for (field, value) in [("url", long_url), ("label", "x".repeat(201))] {
+        let mut body = json!({ "url": url });
+        body[field] = json!(value);
+        for request in [
+            post_json("/api/v1/webhooks", &secret, body.clone()),
+            patch_json(&first, &secret, body),
+        ] {
+            let (status, problem) = call(&st, request).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(problem["errors"][0]["field"], json!(field));
+        }
+    }
+
+    let many = futures_util::future::join_all((0..24).map(|_| create(json!({ "url": url })))).await;
+    let created = many.iter().filter(|(s, _)| *s == StatusCode::CREATED);
+    assert_eq!(created.count(), 19);
+    let refused = many.iter().find(|(s, _)| *s == StatusCode::CONFLICT);
+    assert_eq!(refused.expect("refused").1["code"], "too-many-webhooks");
+    call(&st, delete_auth(&first, &secret)).await;
+    assert_eq!(create(json!({ "url": url })).await.0, StatusCode::CREATED);
 }
 
 /// An unknown event-filter name is rejected at create with 422

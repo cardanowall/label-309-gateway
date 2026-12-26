@@ -13,7 +13,9 @@
 
 use std::path::Path;
 
-use crate::storage::backend::{DataItemStatus, StorageBackendExt, StorageError, StorageReceipt};
+use crate::storage::backend::{
+    CreditCost, DataItemStatus, StorageBackendExt, StorageError, StorageReceipt,
+};
 use crate::storage::funding::AuthorizedFunding;
 
 /// The direct-Arweave fallback backend.
@@ -39,9 +41,13 @@ impl StorageBackendExt for DirectArweaveBackend {
         "direct-arweave"
     }
 
-    async fn affords(&self, _funding: &AuthorizedFunding, _bytes: u64) -> Result<(), StorageError> {
+    async fn credit_cost(
+        &self,
+        _funding: &AuthorizedFunding,
+        _sizes: &[u64],
+    ) -> Result<CreditCost, StorageError> {
         // The backend cannot store anything until its full-transaction signer
-        // lands, so it affords nothing. The quote and upload routes surface this
+        // lands, so nothing is covered. The quote and upload routes surface this
         // as a service-unavailable refusal up front rather than failing mid-upload.
         Err(StorageError::Misconfigured(
             "the direct-Arweave backend's full-transaction signer is not yet implemented; \

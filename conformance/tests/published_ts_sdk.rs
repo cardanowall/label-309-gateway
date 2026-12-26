@@ -1,12 +1,12 @@
 //! Conformance: drive the PUBLISHED TypeScript SDK against a booted gateway.
 //!
 //! Boots the in-repo gateway, seeds a tenant directly, then runs the Node driver
-//! (`tools/sdk-ts-flows.mjs`) as a subprocess with the seeded base URL + API key
-//! in the environment. The driver pins `@cardanowall/sdk-ts@0.8.0` as a normal
-//! npm dependency, so a wire-shape regression surfaces as a deserialize failure
-//! in the real published TS client. The Rust side only orchestrates; every
-//! wire-contract assertion lives in the Node driver against the published
-//! deserializers.
+//! (`tools/sdk-ts-flows.mjs`) as a subprocess with the data-plane base URL + API
+//! key in the environment. The driver pins the published `@cardanowall/sdk-ts`
+//! release named in `tools/package.json` as a normal npm dependency, so a
+//! wire-shape regression surfaces as a deserialize failure in the real published
+//! TS client. The Rust side only orchestrates; every wire-contract assertion
+//! lives in the Node driver against the published deserializers.
 //!
 //! Gated behind the `live` feature. Skips (passing trivially) when `node` or
 //! `npm` are not on PATH, so a Rust-only environment never fails this leg.
@@ -72,13 +72,16 @@ async fn published_ts_sdk_quote_publish_dedup_balance_flow() {
         .await
         .expect("seed a tenant");
 
-    // Run the Node driver against the booted gateway. The api key is passed via the
-    // environment (never an argv, never logged); the driver asserts the full
-    // quote/publish/dedup/balance contract through the published deserializers.
+    // Run the Node driver against the booted gateway. The published SDK carries
+    // the API version in its configured base URL and appends only bare resource
+    // suffixes, so the driver is handed the data-plane base (host + `/api/v1`),
+    // never the bare host. The api key is passed via the environment (never an
+    // argv, never logged); the driver asserts the full quote/publish/dedup/balance
+    // contract through the published deserializers.
     let output = tokio::process::Command::new("node")
         .arg("sdk-ts-flows.mjs")
         .current_dir(&dir)
-        .env("GATEWAY_BASE_URL", &gw.base_url)
+        .env("GATEWAY_BASE_URL", gw.data_plane_base_url())
         .env("GATEWAY_CONFORMANCE_API_KEY", &tenant.api_key)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

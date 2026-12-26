@@ -1,11 +1,10 @@
 //! The live price oracles the FX refresh loop reads.
 //!
-//! Every feed is reached through the engine's single hardened egress
-//! ([`cardanowall::verifier::fetch::fetch_outbound`]) so there is no second
-//! outbound HTTP path to audit: the same deny-host short circuit, protocol/method
-//! allowlist, and body cap that guard chain and storage traffic guard these calls
-//! too. The SDK transport is blocking, so each call runs on a blocking task, the
-//! same way webhook delivery drives it.
+//! Every feed is read by one function (`read_feed`): a loopback address is
+//! refused, a redirect is not followed, the whole call has one time limit, and
+//! the body goes through the same capped reader as every other answer of a
+//! provider. Nothing is retried here, the refresh loop comes back on its own
+//! cadence.
 //!
 //! Two kinds of feed:
 //!
@@ -22,12 +21,12 @@
 //! - **Per-byte storage price**, read from **Turbo** `/v1/price/bytes/{n}` (the
 //!   primary) and the **Arweave gateway** `/price/{n}` (the fallback).
 
-use cardanowall::verifier::fetch::{
-    fetch_outbound, FetchOutboundOptions, HttpMethod, HttpPurpose, OutboundError, RetryConfig,
-    WrapFetchOutboundConfig, DENY_HOSTS_DEFAULT,
-};
+use std::time::Duration;
+
+use cardanowall::verifier::fetch::{denied_host_of, DENY_HOSTS_DEFAULT};
 use zeroize::Zeroizing;
 
+use crate::http::{read_capped_bytes, JSON_BODY_CEILING};
 use crate::pricing::units::decimal_usd_to_micros;
 use crate::Error;
 
@@ -154,20 +153,43 @@ impl std::fmt::Display for PriceProviderError {
     }
 }
 
-/// The deny-host + single-attempt egress policy every oracle call rides.
+/// How long a feed may take for its whole answer.
+const FEED_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Read one feed: the status and the whole body of its answer.
 ///
-/// The canonical deny-host list rejects the operator's own host and loopback (the
-/// service-independence guard); a single attempt avoids burning the per-minute
-/// price-API budget twice under pressure, the same posture the worker's port uses
-/// (the cron retries the whole tick on its own cadence).
-fn egress_config() -> WrapFetchOutboundConfig {
-    WrapFetchOutboundConfig {
-        deny_hosts: DENY_HOSTS_DEFAULT.iter().map(|s| s.to_string()).collect(),
-        retry: RetryConfig {
-            retries: 0,
-            ..RetryConfig::default()
-        },
+/// The addresses of two feeds are operator configuration. One that points back
+/// at this machine is refused: a price must come from outside of the deployment
+/// that charges by it.
+async fn read_feed(
+    url: &str,
+    headers: &[(&str, &str)],
+) -> std::result::Result<(u16, Vec<u8>), String> {
+    if let Some(host) = denied_host_of(url, &DENY_HOSTS_DEFAULT) {
+        return Err(format!("{host} is this machine, not a price feed"));
     }
+    get(url, headers).await
+}
+
+/// One `GET` without redirects and with one attempt: a second one would burn
+/// the allowance of a feed that is already refusing. A redirect is an answer
+/// like any other, so the key of a feed is never sent to where it points.
+async fn get(url: &str, headers: &[(&str, &str)]) -> std::result::Result<(u16, Vec<u8>), String> {
+    let client = reqwest::Client::builder()
+        .timeout(FEED_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut request = client.get(url);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let response = request.send().await.map_err(|e| e.to_string())?;
+    let status = response.status().as_u16();
+    let body = read_capped_bytes(response, JSON_BODY_CEILING)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok((status, body))
 }
 
 /// Whether a status + body looks like an exhausted-quota signal.
@@ -192,24 +214,6 @@ fn body_signals_quota(status: u16, body: &str) -> bool {
         || lower.contains("quota exceeded")
         || lower.contains("exceeded the rate limit")
         || lower.contains("you've reached")
-}
-
-/// Run a blocking egress fetch on the runtime's blocking pool. The SDK transport
-/// is blocking, so it must not run on an async worker thread.
-async fn blocking_fetch(
-    url: String,
-    opts: FetchOutboundOptions,
-) -> std::result::Result<(u16, Vec<u8>), OutboundError> {
-    tokio::task::spawn_blocking(move || {
-        let mut audit = Vec::new();
-        fetch_outbound(&url, &opts, &mut audit, &egress_config())
-            .map(|result| (result.status, result.bytes))
-    })
-    .await
-    .map_err(|e| OutboundError::Transport {
-        url: String::new(),
-        message: format!("blocking fetch task panicked: {e}"),
-    })?
 }
 
 /// A coin-price source the FX refresh chain reads ADA/USD + AR/USD from.
@@ -268,21 +272,16 @@ pub async fn fetch_coingecko_prices(
     let (base_url, auth_header) = config.tier.gateway();
     let url = format!("{base_url}/simple/price?ids=cardano,arweave&vs_currencies=usd");
 
-    let mut opts = FetchOutboundOptions::new(HttpMethod::Get, HttpPurpose::Https);
-    opts.headers
-        .push(("accept".to_string(), "application/json".to_string()));
+    let mut headers = vec![("accept", "application/json")];
     if !config.api_key.is_empty() {
-        // The header list is the send path: it needs an owned plain String the
-        // HTTP client consumes, so this is the one place the key intentionally
+        // The HTTP client copies the value: this is the one place the key
         // leaves its zeroizing wrapper.
-        opts.headers
-            .push((auth_header.to_string(), config.api_key.as_str().to_string()));
+        headers.push((auth_header, config.api_key.as_str()));
     }
 
-    let (status, bytes) = match blocking_fetch(url, opts).await {
-        Ok(pair) => pair,
-        Err(e) => return Err(PriceProviderError::Failed(e.to_string())),
-    };
+    let (status, bytes) = read_feed(&url, &headers)
+        .await
+        .map_err(PriceProviderError::Failed)?;
 
     // A quota signal can arrive as a non-200 OR as an HTTP-200 error envelope —
     // CoinGecko's free tier returns `{"status":{"error_code":10006,…}}` with a 200
@@ -343,14 +342,9 @@ pub async fn fetch_coinpaprika_prices() -> std::result::Result<CoinPrices, Price
 /// Read one coin's USD spot price from CoinPaprika.
 async fn fetch_coinpaprika_usd(coin_id: &str) -> std::result::Result<f64, PriceProviderError> {
     let url = format!("{COINPAPRIKA_BASE_URL}/tickers/{coin_id}?quotes=USD");
-    let mut opts = FetchOutboundOptions::new(HttpMethod::Get, HttpPurpose::Https);
-    opts.headers
-        .push(("accept".to_string(), "application/json".to_string()));
-
-    let (status, bytes) = match blocking_fetch(url, opts).await {
-        Ok(pair) => pair,
-        Err(e) => return Err(PriceProviderError::Failed(e.to_string())),
-    };
+    let (status, bytes) = read_feed(&url, &[("accept", "application/json")])
+        .await
+        .map_err(PriceProviderError::Failed)?;
 
     if status != 200 {
         return Err(provider_error(
@@ -411,11 +405,7 @@ pub async fn fetch_turbo_winc(payment_url: &str, sample_bytes: u64) -> crate::Re
         "{}/v1/price/bytes/{sample_bytes}",
         payment_url.trim_end_matches('/')
     );
-    let mut opts = FetchOutboundOptions::new(HttpMethod::Get, HttpPurpose::Https);
-    opts.headers
-        .push(("accept".to_string(), "application/json".to_string()));
-
-    let (status, bytes) = blocking_fetch(url, opts)
+    let (status, bytes) = read_feed(&url, &[("accept", "application/json")])
         .await
         .map_err(|e| Error::Config(format!("Turbo price fetch failed: {e}")))?;
     if status != 200 {
@@ -443,11 +433,7 @@ pub async fn fetch_arweave_native_winston(
     sample_bytes: u64,
 ) -> crate::Result<u128> {
     let url = format!("{}/price/{sample_bytes}", gateway_url.trim_end_matches('/'));
-    let mut opts = FetchOutboundOptions::new(HttpMethod::Get, HttpPurpose::Arweave);
-    opts.headers
-        .push(("accept".to_string(), "text/plain".to_string()));
-
-    let (status, bytes) = blocking_fetch(url, opts)
+    let (status, bytes) = read_feed(&url, &[("accept", "text/plain")])
         .await
         .map_err(|e| Error::Config(format!("Arweave price fetch failed: {e}")))?;
     if status != 200 {
@@ -581,6 +567,46 @@ mod tests {
         let body = br#"{"id":"ar-arweave","symbol":"AR","quotes":{"USD":{"price":1.9734}}}"#;
         let raw: CoinPaprikaTicker = serde_json::from_slice(body).unwrap();
         assert_eq!(raw.quotes.unwrap().usd.unwrap().price, Some(1.9734));
+    }
+
+    #[tokio::test]
+    async fn a_feed_that_redirects_is_not_followed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let elsewhere = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let feed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/price", feed.local_addr().unwrap());
+        let target = elsewhere.local_addr().unwrap();
+        let answering = tokio::spawn(async move {
+            let (mut socket, _) = feed.accept().await.unwrap();
+            let mut request = [0u8; 2048];
+            let read = socket.read(&mut request).await.unwrap();
+            let answer = format!(
+                "HTTP/1.1 302 Found\r\nlocation: http://{target}/\r\ncontent-length: 0\r\n\r\n"
+            );
+            socket.write_all(answer.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&request[..read]).into_owned()
+        });
+
+        let (status, body) = get(&url, &[("x-key", "secret")]).await.unwrap();
+        assert_eq!((status, body.len()), (302, 0));
+        assert!(answering.await.unwrap().contains("x-key: secret"));
+        let second = tokio::time::timeout(Duration::from_millis(50), elsewhere.accept()).await;
+        assert!(second.is_err(), "the key would have gone to another host");
+    }
+
+    #[tokio::test]
+    async fn an_address_of_this_machine_is_no_feed() {
+        for own in [
+            "http://localhost:1984",
+            "http://127.0.0.1:1",
+            "http://[::1]:1",
+        ] {
+            let error = fetch_turbo_winc(own, SAMPLE_BYTES).await.unwrap_err();
+            assert!(error.to_string().contains("is this machine"), "{error}");
+            assert!(fetch_arweave_native_winston(own, SAMPLE_BYTES)
+                .await
+                .is_err());
+        }
     }
 
     #[test]

@@ -3,23 +3,23 @@
 //! Storing content beyond the free window is priced and funded out of an operator's
 //! storage funding source. The quote route checks at QUOTE time (not mid-publish)
 //! that the caller is entitled to draw a source for the configured backend AND that
-//! the BACKEND can fund the chargeable bytes — the same `affords` seam the upload
+//! the BACKEND can fund the content — the same `credit_cost` seam the upload
 //! routes consult, so a quote and the upload it precedes can never disagree. For
 //! the Turbo backend that answer is its cached winc balance; for a backend with no
-//! funding ceiling (the dev emulator) the trait default always affords. These
+//! prepaid credit (the dev emulator) the trait default covers everything. These
 //! suites drive the real axum router in-process and pin that behaviour against a
 //! real Postgres:
 //!
 //!   - free-window content (`chargeable == 0`) never touches the funding path and
 //!     quotes with no grant and no credit;
 //!   - over-the-window content with NO entitling grant is a `402 no-funding-grant`;
-//!   - on the Turbo backend, over-the-window content whose source has no cached
-//!     balance, a balance at or below the safety floor, or a provider capacity
-//!     below the chargeable bytes is a `402 insufficient-storage-credit`;
+//!   - on the Turbo backend, over-the-window content whose source has a balance that
+//!     would fall below the safety floor is a `402 insufficient-storage-credit`, and
+//!     one whose balance nobody has read yet a `503`;
 //!   - on the Turbo backend, over-the-window content drawn against a funded source
 //!     above the floor quotes, and the wire total still sums its breakdown
 //!     (`network + storage + service`);
-//!   - on a default-affords backend, over-the-window content quotes with no credit
+//!   - on a backend without prepaid credit, over-the-window content quotes with no credit
 //!     row at all — and even with a negative materialized balance left by past
 //!     charges (such a backend has no winc economy to reconcile).
 //!
@@ -67,14 +67,14 @@ const KEY_PREFIX: &str = "tk_live_";
 /// price makes the storage component (and the chargeable-bytes branch) real.
 const AR_USD_PER_BYTE_FEMTO: i64 = 2_000_000_000;
 
-/// A backend whose `affords` is the trait default (always Ok): the dev/emulator
+/// A backend whose `credit_cost` is the trait default (nothing): the dev/emulator
 /// family, where the provider mints balance freely and no winc economy exists.
 /// The quote route must take its affordability answer from the backend — the
 /// same seam the upload routes consult — so this backend quotes over-window
 /// content even though its funding source can never carry a reconciled credit.
-struct AlwaysAffordsBackend;
+struct CreditFreeBackend;
 
-impl StorageBackendExt for AlwaysAffordsBackend {
+impl StorageBackendExt for CreditFreeBackend {
     fn name(&self) -> &'static str {
         "arlocal"
     }
@@ -147,7 +147,6 @@ fn state(pool: sqlx::PgPool, winc_safety_floor: i64) -> AppState {
     let backend = TurboBackend::new(
         pool.clone(),
         "http://turbo.invalid",
-        "http://gateway.invalid",
         Decimal::from(winc_safety_floor),
         std::time::Duration::from_secs(300),
     );
@@ -221,6 +220,7 @@ async fn register_source(pool: &sqlx::PgPool, owner: Uuid, seed: u8) -> Uuid {
 /// Append a believed-credit delta so the source's materialized `storage_credit`
 /// balance carries `winc`. A positive `refund` delta is the simplest way to stamp a
 /// believed balance without driving the reconcile loop; the trigger materializes it.
+/// Storing a byte costs one winc.
 async fn fund_source(pool: &sqlx::PgPool, source: Uuid, winc: i64) {
     insert_credit_entry(
         pool,
@@ -233,6 +233,10 @@ async fn fund_source(pool: &sqlx::PgPool, source: Uuid, winc: i64) {
     )
     .await
     .expect("seed credit balance");
+    sqlx::query("UPDATE cw_core.storage_credit SET winc_per_gib = 1073741824")
+        .execute(pool)
+        .await
+        .expect("seed the price");
 }
 
 /// Issue an api key for an account with the `poe:create` scope, returning the bearer
@@ -351,7 +355,7 @@ async fn over_window_with_no_grant_is_refused_no_funding_grant() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn over_window_granted_but_no_cached_balance_is_insufficient_storage_credit() {
+async fn over_window_granted_but_no_cached_balance_is_unavailable_for_now() {
     let db = TestDb::fresh().await.expect("db");
     let st = state(db.pool.clone(), 0);
     let t = seed_tenant(&db.pool).await;
@@ -362,15 +366,15 @@ async fn over_window_granted_but_no_cached_balance_is_insufficient_storage_credi
         .await
         .expect("issue grant");
 
-    // The grant entitles the account, but the source has no reconciled credit row
-    // yet: unknown is treated as unfunded, so the quote is refused.
+    // The grant entitles the account, but the first reconcile has not read what the source
+    // has. That passes by itself, and says nothing about the content or the money.
     let (status, body) = quote_for(&st, &secret, FREE_WINDOW + 1_000).await;
     assert_eq!(
         status,
-        StatusCode::PAYMENT_REQUIRED,
-        "an unreconciled source is unfunded: {body}"
+        StatusCode::SERVICE_UNAVAILABLE,
+        "an unreconciled source cannot be judged: {body}"
     );
-    assert_eq!(body["code"], json!("insufficient-storage-credit"));
+    assert_eq!(body["code"], json!("service-unavailable"));
 }
 
 #[tokio::test]
@@ -395,6 +399,27 @@ async fn over_window_granted_with_balance_at_or_below_floor_is_insufficient_stor
         StatusCode::PAYMENT_REQUIRED,
         "a balance at the floor does not afford: {body}"
     );
+    assert_eq!(body["code"], json!("insufficient-storage-credit"));
+}
+
+/// A balance above the floor is not enough: it has to pay for the whole file, which the
+/// provider charges for beyond the free window, and leave the floor.
+#[tokio::test]
+async fn content_the_balance_does_not_pay_for_is_insufficient_storage_credit() {
+    let db = TestDb::fresh().await.expect("db");
+    let st = state(db.pool.clone(), 10_000);
+    let t = seed_tenant(&db.pool).await;
+    let secret = issue_key(&db.pool, t.account_id).await;
+    let source = register_source(&db.pool, t.operator_id, 0x07).await;
+    issue_grant(&db.pool, t.operator_id, source, StorageGrantScope::Service)
+        .await
+        .expect("issue grant");
+    fund_source(&db.pool, source, 5_000_000).await;
+
+    let (status, body) = quote_for(&st, &secret, 4_990_000).await;
+    assert_eq!(status, StatusCode::OK, "body = {body}");
+    let (status, body) = quote_for(&st, &secret, 4_990_001).await;
+    assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "body = {body}");
     assert_eq!(body["code"], json!("insufficient-storage-credit"));
 }
 
@@ -459,7 +484,7 @@ async fn over_window_granted_and_funded_quotes_and_total_sums_the_breakdown() {
 
 // ---------------------------------------------------------------------------
 // (e) Affordability is the BACKEND's answer, not a winc-cache read. A backend
-//     whose `affords` is the trait default (the dev/emulator family: the provider
+//     whose `credit_cost` is the trait default (the dev/emulator family: the provider
 //     mints balance freely, no winc economy exists, the reconcile loop never
 //     stamps a credit) must quote over-window content — with no credit row at
 //     all, and even with a negative materialized balance left by past charges.
@@ -468,9 +493,9 @@ async fn over_window_granted_and_funded_quotes_and_total_sums_the_breakdown() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn over_window_on_default_affords_backend_quotes_with_no_credit_row() {
+async fn over_window_without_prepaid_credit_quotes_with_no_credit_row() {
     let db = TestDb::fresh().await.expect("db");
-    let st = state_with_backend(db.pool.clone(), Arc::new(AlwaysAffordsBackend));
+    let st = state_with_backend(db.pool.clone(), Arc::new(CreditFreeBackend));
     let t = seed_tenant(&db.pool).await;
     let secret = issue_key(&db.pool, t.account_id).await;
 
@@ -486,7 +511,7 @@ async fn over_window_on_default_affords_backend_quotes_with_no_credit_row() {
     assert_eq!(
         status,
         StatusCode::OK,
-        "a default-affords backend quotes over the window with zero credit: {body}"
+        "a backend without prepaid credit quotes over the window with zero credit: {body}"
     );
     assert_ne!(
         body["breakdown"]["storage_usd_micros"],
@@ -496,9 +521,9 @@ async fn over_window_on_default_affords_backend_quotes_with_no_credit_row() {
 }
 
 #[tokio::test]
-async fn over_window_on_default_affords_backend_quotes_despite_negative_balance() {
+async fn over_window_without_prepaid_credit_quotes_despite_negative_balance() {
     let db = TestDb::fresh().await.expect("db");
-    let st = state_with_backend(db.pool.clone(), Arc::new(AlwaysAffordsBackend));
+    let st = state_with_backend(db.pool.clone(), Arc::new(CreditFreeBackend));
     let t = seed_tenant(&db.pool).await;
     let secret = issue_key(&db.pool, t.account_id).await;
 
@@ -525,7 +550,7 @@ async fn over_window_on_default_affords_backend_quotes_despite_negative_balance(
     assert_eq!(
         status,
         StatusCode::OK,
-        "a default-affords backend quotes despite a negative materialized balance: {body}"
+        "a backend without prepaid credit quotes despite a negative materialized balance: {body}"
     );
 }
 

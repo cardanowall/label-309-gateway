@@ -28,6 +28,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::api::control::credential::generate_secret;
+use crate::page::{Listed, Page};
 use crate::wallet::keyring::UnlockedKeyring;
 use crate::webhook::secret::{fingerprint, SecretWrap};
 use crate::{Error, Result};
@@ -293,7 +294,12 @@ macro_rules! owner_match {
 /// defeat. Vendor-neutral (`whsec_`, the de-facto webhook-secret convention).
 const SECRET_PREFIX: &str = "whsec_";
 
-/// Create a subscription pinned to the input's owner scope.
+/// How many subscriptions an account, or an operator, may have. Each one gets its own copy of
+/// every event.
+pub const MAX_ENDPOINTS_PER_OWNER: i64 = 20;
+
+/// Create a subscription pinned to the input's owner scope, or `None` when the owner has
+/// [`MAX_ENDPOINTS_PER_OWNER`] of them.
 ///
 /// Mints a signing secret, seals it under `wrap`, stores the ciphertext plus its
 /// fingerprint and the `wrap_key_id`, and returns the plaintext exactly once. The
@@ -305,11 +311,38 @@ const SECRET_PREFIX: &str = "whsec_";
 /// `webhook_endpoint` check constraint enforces exactly one is set). The caller has
 /// already validated the URL (SSRF guard) and the `enabled_events` vocabulary, so
 /// this never re-parses them.
-pub async fn create_endpoint(
-    pool: &sqlx::PgPool,
+pub async fn create_endpoint<'a, A>(
+    executor: A,
     wrap: &SecretWrap,
     input: &NewEndpoint,
-) -> Result<CreatedEndpoint> {
+) -> Result<Option<CreatedEndpoint>>
+where
+    A: sqlx::Acquire<'a, Database = sqlx::Postgres>,
+{
+    let mut tx = executor.begin().await?;
+    // Two registrations of one owner count one after the other.
+    sqlx::query(match input.scope {
+        EndpointScope::Account(_) => "SELECT 1 FROM cw_api.account WHERE id = $1 FOR NO KEY UPDATE",
+        EndpointScope::Operator(_) => {
+            "SELECT 1 FROM cw_core.operator WHERE id = $1 FOR NO KEY UPDATE"
+        }
+    })
+    .bind(input.scope.owner_id())
+    .execute(&mut *tx)
+    .await?;
+    let existing: i64 = sqlx::query_scalar(concat!(
+        "SELECT count(*) FROM cw_core.webhook_endpoint WHERE ",
+        owner_match!(""),
+        " AND deleted_at IS NULL"
+    ))
+    .bind(input.scope.kind())
+    .bind(input.scope.owner_id())
+    .fetch_one(&mut *tx)
+    .await?;
+    if existing >= MAX_ENDPOINTS_PER_OWNER {
+        return Ok(None);
+    }
+
     let secret = generate_secret(SECRET_PREFIX);
     let secret_enc = wrap.seal(&secret)?;
     let secret_fp = fingerprint(&secret);
@@ -340,10 +373,11 @@ pub async fn create_endpoint(
     .bind(wrap.wrap_key_id())
     .bind(&input.enabled_events)
     .bind(input.label.as_deref())
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
+    tx.commit().await?;
 
-    Ok(CreatedEndpoint {
+    Ok(Some(CreatedEndpoint {
         id,
         secret,
         url: input.url.clone(),
@@ -351,7 +385,7 @@ pub async fn create_endpoint(
         status: EndpointStatus::Active,
         label: input.label.clone(),
         created_at,
-    })
+    }))
 }
 
 /// List the subscriptions under an owner scope, newest first.
@@ -441,20 +475,20 @@ pub enum EndpointChange {
 
 /// Apply a PATCH to a subscription owned by `scope`.
 ///
-/// Pinned to the owning account or operator. Re-activating a previously `disabled`
-/// (or `paused`) endpoint resets `consecutive_failures` to 0 so a fixed endpoint
-/// starts its failure budget fresh. Only the columns named in the patch move;
-/// `updated_at` is always bumped on a matched row.
+/// Pinned to the owning account or operator. Activating an endpoint, or giving it another
+/// URL, forgets the failures so far: a fixed endpoint is sent to at once and starts its
+/// failure budget fresh. With another URL a worker that is sending loses its lease too, so
+/// what the old one still answers is no longer the endpoint's. The lease itself runs out by
+/// the clock: it counts against the owner for as long as that send may take. Otherwise only the columns named in the patch move; `updated_at` is
+/// always bumped on a matched row.
 pub async fn patch_endpoint(
-    pool: &sqlx::PgPool,
+    executor: impl sqlx::PgExecutor<'_>,
     scope: EndpointScope,
     id: Uuid,
     patch: &EndpointPatch,
 ) -> Result<EndpointChange> {
-    // A re-activation resets the auto-disable accumulator; any other status (or no
-    // status change) leaves the accumulator alone. Expressed as a CASE so the
-    // single UPDATE stays one statement and one round trip.
-    let reset_failures = matches!(patch.status, Some(EndpointStatus::Active));
+    let activated = matches!(patch.status, Some(EndpointStatus::Active));
+    let fresh_start = activated || patch.url.is_some();
 
     let affected = sqlx::query(concat!(
         "UPDATE cw_core.webhook_endpoint SET \
@@ -462,8 +496,14 @@ pub async fn patch_endpoint(
              enabled_events = coalesce($5, enabled_events), \
              url = coalesce($6, url), \
              label = CASE WHEN $7 THEN $8 ELSE label END, \
-             consecutive_failures = CASE WHEN $9 THEN 0 ELSE consecutive_failures END, \
              disabled_reason = CASE WHEN $9 THEN NULL ELSE disabled_reason END, \
+             consecutive_failures = CASE WHEN $10 THEN 0 ELSE consecutive_failures END, \
+             failed_sends = CASE WHEN $10 THEN 0 ELSE failed_sends END, \
+             failing_since = CASE WHEN $10 THEN NULL ELSE failing_since END, \
+             unsigned_since = CASE WHEN $10 THEN NULL ELSE unsigned_since END, \
+             next_send_at = CASE WHEN $10 THEN NULL ELSE next_send_at END, \
+             claim_token = CASE WHEN claim_token IS NOT NULL AND $6 <> url \
+                                THEN gen_random_uuid() ELSE claim_token END, \
              updated_at = now() \
          WHERE ",
         owner_match!(""),
@@ -478,8 +518,9 @@ pub async fn patch_endpoint(
     // $7 = label provided?  $8 = the new label value (NULL clears it).
     .bind(patch.label.is_some())
     .bind(patch.label.clone().flatten())
-    .bind(reset_failures)
-    .execute(pool)
+    .bind(activated)
+    .bind(fresh_start)
+    .execute(executor)
     .await?
     .rows_affected();
 
@@ -570,11 +611,35 @@ impl From<DeliveryRow> for DeliveryView {
     }
 }
 
-/// List the deliveries of a subscription owned by `scope`, newest first.
+/// Where a delivery stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeliveryState {
+    /// It waits for its first attempt or the next one.
+    Pending,
+    /// The receiver has taken it.
+    Delivered,
+    /// Its attempts are used up. It can be sent again by hand.
+    Failed,
+}
+
+impl DeliveryState {
+    /// The stored token.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Delivered => "delivered",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// List the deliveries of a subscription owned by `scope`, newest first: those in one
+/// state, or all of them.
 ///
-/// This is the dead-letter view: an exhausted delivery is a `failed` row, and the
-/// list carries every state (`pending`, `delivered`, `failed`) so a subscriber sees
-/// both what is in flight and what was dropped.
+/// This is the dead-letter view: an exhausted delivery is a `failed` row, next to what is in
+/// flight (`pending`) and what has arrived (`delivered`).
 ///
 /// Returns `None` when the endpoint does not exist, is soft-deleted, or belongs to
 /// another owner, shaped identically to any other not-found so a caller cannot probe
@@ -584,8 +649,9 @@ pub async fn list_deliveries(
     pool: &sqlx::PgPool,
     scope: EndpointScope,
     endpoint_id: Uuid,
-    limit: i64,
-) -> Result<Option<Vec<DeliveryView>>> {
+    state: Option<DeliveryState>,
+    page: Page,
+) -> Result<Option<Listed<DeliveryView>>> {
     if !endpoint_belongs_to_scope(pool, scope, endpoint_id).await? {
         return Ok(None);
     }
@@ -594,15 +660,19 @@ pub async fn list_deliveries(
                 attempts, max_attempts, next_attempt_at, delivered_at, last_status, last_error, \
                 created_at \
          FROM cw_core.webhook_delivery \
-         WHERE endpoint_id = $1 \
-         ORDER BY created_at DESC \
+         WHERE endpoint_id = $1 AND ($3::text IS NULL OR state = $3) \
+           AND ($4::uuid IS NULL OR id < $4) \
+         ORDER BY id DESC \
          LIMIT $2",
     )
     .bind(endpoint_id)
-    .bind(limit)
+    .bind(page.probe())
+    .bind(state.map(DeliveryState::as_str))
+    .bind(page.after)
     .fetch_all(pool)
     .await?;
-    Ok(Some(rows.into_iter().map(DeliveryView::from).collect()))
+    let rows = rows.into_iter().map(DeliveryView::from).collect();
+    Ok(Some(page.cut(rows, |delivery: &DeliveryView| delivery.id)))
 }
 
 /// The outcome of a manual redrive request.
@@ -631,13 +701,17 @@ pub enum RedriveOutcome {
 /// Note that re-arming alone is not enough to deliver if the endpoint itself is
 /// `disabled`; a subscriber re-enables the endpoint (a PATCH to `active`, which
 /// also resets the auto-disable accumulator) and then redrives.
-pub async fn retry_delivery(
-    pool: &sqlx::PgPool,
+pub async fn retry_delivery<'a, A>(
+    executor: A,
     scope: EndpointScope,
     endpoint_id: Uuid,
     delivery_id: Uuid,
-) -> Result<RedriveOutcome> {
-    if !endpoint_belongs_to_scope(pool, scope, endpoint_id).await? {
+) -> Result<RedriveOutcome>
+where
+    A: sqlx::Acquire<'a, Database = sqlx::Postgres>,
+{
+    let mut tx = executor.begin().await?;
+    if !endpoint_belongs_to_scope(&mut *tx, scope, endpoint_id).await? {
         return Ok(RedriveOutcome::NotFound);
     }
 
@@ -647,17 +721,23 @@ pub async fn retry_delivery(
     // distinguishes NotFound from NotFailed.
     let affected = sqlx::query(
         "UPDATE cw_core.webhook_delivery \
-         SET state = 'pending', next_attempt_at = now(), last_error = NULL, \
-             claim_token = NULL, claim_expires_at = NULL \
+         SET state = 'pending', next_attempt_at = now(), last_error = NULL \
          WHERE id = $1 AND endpoint_id = $2 AND state = 'failed'",
     )
     .bind(delivery_id)
     .bind(endpoint_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
 
     if affected == 1 {
+        // Whoever asks for a redelivery wants it now, and not when the endpoint is due for
+        // its next probe.
+        sqlx::query("UPDATE cw_core.webhook_endpoint SET next_send_at = NULL WHERE id = $1")
+            .bind(endpoint_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         return Ok(RedriveOutcome::Redriven);
     }
 
@@ -670,7 +750,7 @@ pub async fn retry_delivery(
     )
     .bind(delivery_id)
     .bind(endpoint_id)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
 
     Ok(if exists {
@@ -773,12 +853,16 @@ impl std::fmt::Debug for RotatedSecret {
 /// already open simply re-mints the successor (the prior un-committed successor is
 /// replaced), which is the natural retry if the plaintext was lost before it was
 /// deployed.
-pub async fn rotate_secret(
-    pool: &sqlx::PgPool,
+pub async fn rotate_secret<'a, A>(
+    executor: A,
     resolver: &impl WrapKeyResolver,
     scope: EndpointScope,
     endpoint_id: Uuid,
-) -> Result<Option<RotatedSecret>> {
+) -> Result<Option<RotatedSecret>>
+where
+    A: sqlx::Acquire<'a, Database = sqlx::Postgres>,
+{
+    let mut tx = executor.begin().await?;
     // Read the row's recorded wrap key (and active fingerprint) under the ownership
     // gate first: a foreign, soft-deleted, or absent endpoint is reported absent here,
     // identically to any other not-found, so a caller cannot probe another tenant's
@@ -792,7 +876,7 @@ pub async fn rotate_secret(
     .bind(scope.kind())
     .bind(scope.owner_id())
     .bind(endpoint_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
 
     let Some((wrap_key_id, secret_fp)) = row else {
@@ -824,9 +908,10 @@ pub async fn rotate_secret(
     .bind(endpoint_id)
     .bind(&secret_next_enc)
     .bind(&secret_next_fp)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
+    tx.commit().await?;
 
     Ok((updated == 1).then_some(RotatedSecret {
         id: endpoint_id,
@@ -849,7 +934,7 @@ pub async fn rotate_secret(
 /// successor to promote), so a redundant commit is a no-op rather than clearing the
 /// only secret.
 pub async fn commit_rotation(
-    pool: &sqlx::PgPool,
+    executor: impl sqlx::PgExecutor<'_>,
     scope: EndpointScope,
     endpoint_id: Uuid,
 ) -> Result<EndpointChange> {
@@ -864,7 +949,7 @@ pub async fn commit_rotation(
     .bind(scope.kind())
     .bind(scope.owner_id())
     .bind(endpoint_id)
-    .execute(pool)
+    .execute(executor)
     .await?
     .rows_affected();
 
@@ -881,7 +966,7 @@ pub async fn commit_rotation(
 /// soft-deleted, or absent endpoint reads as not owned, so a caller cannot reach
 /// another tenant's deliveries or redrive them.
 async fn endpoint_belongs_to_scope(
-    pool: &sqlx::PgPool,
+    executor: impl sqlx::PgExecutor<'_>,
     scope: EndpointScope,
     endpoint_id: Uuid,
 ) -> Result<bool> {
@@ -894,7 +979,7 @@ async fn endpoint_belongs_to_scope(
     .bind(scope.kind())
     .bind(scope.owner_id())
     .bind(endpoint_id)
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await?;
     Ok(owned)
 }
@@ -915,16 +1000,17 @@ async fn endpoint_belongs_to_scope(
 /// from the claim, excluded from the terminal-state retention prune, pinning its
 /// outbox row forever. Flipping such rows to `failed` here keeps the pending
 /// working set truthful (and the claim frontier small) and lets the retention
-/// sweep reclaim them like any other terminal row. A delivery worker holding a
-/// POST lease on one of these rows loses the terminal CAS (`state = 'pending'`
-/// no longer matches), which is the same lost-ownership no-op a lapsed lease
-/// produces.
-pub async fn soft_delete_endpoint(
-    pool: &sqlx::PgPool,
+/// sweep reclaim them like any other terminal row. What a delivery worker is sending
+/// at that moment is not recorded any more.
+pub async fn soft_delete_endpoint<'a, A>(
+    executor: A,
     scope: EndpointScope,
     id: Uuid,
-) -> Result<EndpointChange> {
-    let mut tx = pool.begin().await?;
+) -> Result<EndpointChange>
+where
+    A: sqlx::Acquire<'a, Database = sqlx::Postgres>,
+{
+    let mut tx = executor.begin().await?;
 
     let affected = sqlx::query(concat!(
         "UPDATE cw_core.webhook_endpoint SET deleted_at = now(), updated_at = now() \
@@ -946,8 +1032,7 @@ pub async fn soft_delete_endpoint(
 
     sqlx::query(
         "UPDATE cw_core.webhook_delivery \
-         SET state = 'failed', last_error = 'endpoint deleted', \
-             claim_token = NULL, claim_expires_at = NULL \
+         SET state = 'failed', last_error = 'endpoint deleted' \
          WHERE endpoint_id = $1 AND state = 'pending'",
     )
     .bind(id)

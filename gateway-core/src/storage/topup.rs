@@ -14,11 +14,16 @@
 //!
 //! The transfer is signed once; its id (`SHA-256(signature)`) and complete
 //! broadcastable JSON are persisted BEFORE any byte reaches the network. From
-//! then on every step is forward-recoverable against that row: a broadcast or
-//! registration that fails (or a process that dies between steps) is retried by
-//! re-broadcasting the byte-identical persisted transaction and re-registering
-//! the same id — never by re-signing, which would mint a second transaction and
-//! move the funds twice ([`register_topup`] is that retry).
+//! then on every step is forward-recoverable against that row: [`settle_topups`]
+//! runs with every pass of the credit reconcile loop and takes each unfinished row
+//! as far as the network and the payment service allow, until the credit has landed
+//! or the transfer can no longer be mined. It broadcasts the byte-identical
+//! persisted transaction and registers the same id, and never signs again, which
+//! would mint a second transaction and move the funds twice. [`advance_topup`] is
+//! the same step on the operator's request.
+//!
+//! A row changes only from the state the step has read, so of two that work on the
+//! same top-up the late one changes nothing.
 //!
 //! # The credit lands minutes later, and must be journalled
 //!
@@ -30,9 +35,7 @@
 //! appends the positive `topup` entry to the believed-balance winc journal.
 //! Without that journal row every legitimate top-up would surface as
 //! unexplained drift when the reconcile loop next compared the live balance
-//! against the believed one. [`absorb_credited_topups`] is the reconcile
-//! loop's hook: it polls a source's `registered` rows so a landed credit is
-//! absorbed into the believed balance BEFORE the drift comparison runs.
+//! against the believed one, which is why the loop settles the top-ups first.
 //!
 //! # Idempotent create
 //!
@@ -40,12 +43,11 @@
 //! PSS signature is randomised, so a client that retries the same logical
 //! top-up would mint a fresh transaction under a fresh id and the funds would
 //! move twice. Every create therefore carries a caller-supplied idempotency
-//! key, unique per initiating operator. [`execute_topup`] looks the key up
-//! BEFORE signing and replays the existing conversion (converging it forward,
-//! exactly as [`register_topup`] would) when one exists; a concurrent
-//! duplicate loses the `(operator, key)` unique-insert race and replays the
-//! winner. Reusing a key with different parameters is refused — that signals a
-//! caller bug, not a benign retry.
+//! key, unique per initiating operator. [`start_topup`] looks the key up
+//! BEFORE signing and answers with the conversion it named already, when there is
+//! one; a concurrent duplicate finds the winner when it records its own transfer
+//! ([`SignedTopUp::record`]), which nothing has sent. Reusing a key with different
+//! parameters is refused — that signals a caller bug, not a benign retry.
 //!
 //! # Who may top up
 //!
@@ -58,6 +60,7 @@ use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use uuid::Uuid;
 
+use crate::page::{Listed, Page};
 use crate::storage::backend::StorageError;
 use crate::storage::credit::{insert_credit_entry, CreditEntry, CreditKind};
 use crate::storage::funding::AuthorizedFunding;
@@ -68,6 +71,10 @@ use crate::{Error, Result};
 /// The provider token rail a gateway top-up funds with. The deposit-address
 /// lookup and the fund-transaction registration are both keyed on it.
 const TOKEN: &str = "arweave";
+
+/// The age at which a transfer the network does not know is given up on. It names one of
+/// the last fifty blocks, some two hours, and no later block may take it.
+const TRANSFER_LIFETIME: chrono::TimeDelta = chrono::TimeDelta::hours(24);
 
 /// A top-up's lifecycle status. The wire spelling matches the
 /// `storage_topup.status` CHECK constraint exactly.
@@ -87,6 +94,10 @@ pub enum TopUpStatus {
     /// Terminal: the payment service reported the credit landed and the
     /// believed-balance `topup` journal row was appended.
     Credited,
+    /// Neither the network nor the payment service vouches for the transfer, and it is too old
+    /// to be mined. The balance of the wallet says whether the funds are still there; another
+    /// top-up takes a new key.
+    Expired,
 }
 
 impl TopUpStatus {
@@ -99,6 +110,7 @@ impl TopUpStatus {
             TopUpStatus::SubmitFailed => "submit_failed",
             TopUpStatus::Registered => "registered",
             TopUpStatus::Credited => "credited",
+            TopUpStatus::Expired => "expired",
         }
     }
 
@@ -110,6 +122,7 @@ impl TopUpStatus {
             "submit_failed" => Ok(TopUpStatus::SubmitFailed),
             "registered" => Ok(TopUpStatus::Registered),
             "credited" => Ok(TopUpStatus::Credited),
+            "expired" => Ok(TopUpStatus::Expired),
             other => Err(Error::Config(format!("unknown top-up status {other:?}"))),
         }
     }
@@ -148,20 +161,26 @@ pub struct TopUpRecord {
     pub updated_at: DateTime<Utc>,
 }
 
-/// The outcome of one execute/retry pass, carrying the row's final projection.
-///
-/// The pass itself never returns `Err` for a provider-side failure — the failure
-/// is recorded ON the row (that is the whole point of the journal) and the
-/// caller reports the row's real state. An `Err` means the engine itself failed
-/// (the database was unreachable, the keyring holds no signer).
-#[derive(Debug, Clone)]
-pub struct TopUpExecuteOutcome {
-    /// The row after the pass.
-    pub record: TopUpRecord,
-    /// Whether this pass signed the transfer. `false` on an idempotent replay
-    /// (the key matched an existing conversion) and on a register retry, both
-    /// of which only converge an existing row forward.
-    pub created: bool,
+/// Where a request for a top-up stands before anything is recorded for it.
+#[derive(Debug)]
+pub enum TopUpStart {
+    /// The idempotency key named this top-up before.
+    Known(TopUpRecord),
+    /// A transfer signed for a new one.
+    Signed(SignedTopUp),
+}
+
+/// A transfer that is signed and neither recorded nor sent. Dropping it moves no funds.
+#[derive(Debug)]
+pub struct SignedTopUp {
+    funding_source_id: Uuid,
+    operator_id: Uuid,
+    amount: Decimal,
+    fee: Decimal,
+    target: String,
+    tx_id: String,
+    tx_json: serde_json::Value,
+    idempotency_key: String,
 }
 
 /// The Turbo payment-service client for the token-funding rail: deposit-address
@@ -247,9 +266,9 @@ impl TurboPaymentClient {
     /// 200 body carries the verdict under ONE of three nested keys —
     /// `creditedTransaction` (already credited), `pendingTransaction` (accepted,
     /// credits at confirmation depth), or `failedTransaction` (examined and
-    /// rejected) — each with a `winstonCreditAmount`. A freshly broadcast
-    /// transfer the service cannot see yet typically comes back as a non-2xx,
-    /// which surfaces as [`StorageError::Unavailable`] and is retried later.
+    /// rejected) — each with a `winstonCreditAmount`. A transfer the service does
+    /// not find comes back as a 404; any other non-2xx surfaces as
+    /// [`StorageError::Unavailable`] and is retried later.
     pub async fn submit_fund_transaction(
         &self,
         tx_id: &str,
@@ -272,34 +291,21 @@ impl TurboPaymentClient {
             crate::http::read_capped_json(response, crate::http::JSON_BODY_CEILING)
                 .await
                 .unwrap_or(serde_json::Value::Null);
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(FundTxAck::Unknown);
+        }
         if !status.is_success() {
             return Err(StorageError::Unavailable(format!(
                 "fund-transaction registration returned {status}: {}",
                 body.to_string().chars().take(512).collect::<String>()
             )));
         }
-        if let Some(t) = body.get("creditedTransaction") {
-            return Ok(FundTxAck::Accepted {
-                winc: winc_of(t),
-                credited: true,
-            });
-        }
-        if let Some(t) = body.get("pendingTransaction") {
-            return Ok(FundTxAck::Accepted {
-                winc: winc_of(t),
-                credited: false,
-            });
-        }
-        if body.get("failedTransaction").is_some() {
-            return Ok(FundTxAck::Failed {
-                detail: "the payment service examined the transaction and reports it failed"
-                    .to_string(),
-            });
-        }
-        Err(StorageError::Unavailable(format!(
-            "fund-transaction registration returned an unrecognised body: {}",
-            body.to_string().chars().take(512).collect::<String>()
-        )))
+        verdict(&body).ok_or_else(|| {
+            StorageError::Unavailable(format!(
+                "fund-transaction registration returned an unrecognised body: {}",
+                body.to_string().chars().take(512).collect::<String>()
+            ))
+        })
     }
 }
 
@@ -315,17 +321,15 @@ pub enum FundTxAck {
         credited: bool,
     },
     /// The service examined the transaction and reports it failed. Not an
-    /// acceptance; retryable (a later look may resolve differently only if the
-    /// verdict was premature, so the failure detail is recorded on the row).
-    Failed {
-        /// The human-readable verdict recorded on the journal row.
-        detail: String,
-    },
+    /// acceptance: what became of the transfer is for the network to say.
+    Failed,
+    /// The service does not find the transaction, as is usual right after the broadcast.
+    Unknown,
 }
 
 /// The seam the register/poll step registers a fund transaction through.
 ///
-/// The reconcile loop's [`absorb_credited_topups`] polls `registered` rows on
+/// The reconcile loop's [`settle_topups`] polls unfinished rows on
 /// every pass, so — like the winc-balance read behind
 /// [`super::WincBalanceProvider`] — the call must be stubbable without a live
 /// payment service. [`TurboPaymentClient`] is the production implementation;
@@ -361,8 +365,31 @@ impl FundTxRegistrar for TurboPaymentClient {
     }
 }
 
+/// Read the verdict out of the answer to a registration: the one key that holds a transaction.
+/// An answer with two of them says nothing.
+fn verdict(body: &serde_json::Value) -> Option<FundTxAck> {
+    let under = |key| {
+        let transaction = body.get(key).and_then(serde_json::Value::as_object);
+        transaction.filter(|fields| !fields.is_empty())
+    };
+    let accepted = |transaction, credited| FundTxAck::Accepted {
+        winc: winc_of(transaction),
+        credited,
+    };
+    match (
+        under("creditedTransaction"),
+        under("pendingTransaction"),
+        under("failedTransaction"),
+    ) {
+        (Some(transaction), None, None) => Some(accepted(transaction, true)),
+        (None, Some(transaction), None) => Some(accepted(transaction, false)),
+        (None, None, Some(_)) => Some(FundTxAck::Failed),
+        _ => None,
+    }
+}
+
 /// Pull the `winstonCreditAmount` decimal string off a verdict object.
-fn winc_of(verdict: &serde_json::Value) -> Option<Decimal> {
+fn winc_of(verdict: &serde_json::Map<String, serde_json::Value>) -> Option<Decimal> {
     verdict.get("winstonCreditAmount").and_then(|v| match v {
         serde_json::Value::String(s) => s.trim().parse::<Decimal>().ok(),
         serde_json::Value::Number(n) => n.to_string().parse::<Decimal>().ok(),
@@ -375,40 +402,30 @@ fn winc_of(verdict: &serde_json::Value) -> Option<Decimal> {
 /// schema CHECK mirrors it.
 pub const MAX_IDEMPOTENCY_KEY_LEN: usize = 200;
 
-/// Execute a top-up end to end, idempotently on `(operator, idempotency_key)`:
-/// quote, sign, persist, broadcast, register — or replay the conversion the
-/// same key already created.
+/// Start a top-up, idempotently on `(operator, idempotency_key)`: quote and sign its
+/// transfer, or find the conversion the same key created before.
 ///
 /// `funding` is the owner-minted capability for the source being funded;
 /// `ar_amount_winston` the winston to convert; `idempotency_key` the caller's
 /// name for this logical conversion (required: the transfer is irreversible,
 /// so an unnamed create could never be retried safely). The pass:
 ///
-///   1. replays an existing `(operator, key)` conversion when one exists:
-///      verifies the request names the same source and amount (a mismatch is
-///      an [`Error::Config`] — the key was reused for a DIFFERENT top-up),
-///      converges a not-yet-registered row forward exactly as
-///      [`register_topup`] would, and returns it with `created: false` —
-///      never signing a second transfer,
+///   1. answers with an existing `(operator, key)` conversion when there is one,
+///      never signing a second transfer. A request that names a different source
+///      or amount under that key is an [`Error::Config`],
 ///   2. resolves the signer through the capability (the physical key gate),
 ///   3. resolves the provider deposit wallet, the transfer anchor, and the
 ///      node-quoted fee,
 ///   4. refuses (an [`Error::Config`], surfaced as a validation problem) when
 ///      the wallet's live AR balance cannot cover `amount + fee`, BEFORE
 ///      signing, so an unaffordable conversion never leaves a journal row,
-///   5. signs the transfer and persists the row in `signed` state — from here
-///      the operation is durable and forward-recoverable. A concurrent
-///      same-key duplicate loses the unique-insert race here; the loser's
-///      signed-but-never-persisted transaction is discarded unbroadcast (no
-///      funds moved) and the winner is replayed instead,
-///   6. broadcasts and registers, advancing the row through
-///      `submitted`/`registered` (and to `credited` when the provider already
-///      reports the credit landed) and recording any failure on the row.
+///   5. signs the transfer.
 ///
-/// Provider failures after step 5 are NOT an `Err`: the returned record carries
-/// the real state and the failure detail, and [`register_topup`] retries it.
+/// Nothing is written. The caller records the transfer with [`SignedTopUp::record`], in one
+/// transaction with whatever else it writes down about it, and only then sends it with
+/// [`advance_topup`].
 #[allow(clippy::too_many_arguments)]
-pub async fn execute_topup(
+pub async fn start_topup(
     pool: &sqlx::PgPool,
     keyring: &UnlockedKeyring,
     node: &ArweaveNodeClient,
@@ -417,7 +434,7 @@ pub async fn execute_topup(
     operator_id: Uuid,
     ar_amount_winston: u128,
     idempotency_key: &str,
-) -> Result<TopUpExecuteOutcome> {
+) -> Result<TopUpStart> {
     if ar_amount_winston == 0 {
         return Err(Error::Config("the top-up amount must be nonzero".into()));
     }
@@ -429,10 +446,9 @@ pub async fn execute_topup(
     }
     let amount = winston_decimal(ar_amount_winston)?;
 
-    // Replay before any external effect: a retry of an already-journalled
-    // conversion must return that conversion, not sign a new one.
-    if let Some(existing) = load_topup_by_key(pool, operator_id, idempotency_key).await? {
-        return replay_topup(pool, node, payment, funding, existing, amount).await;
+    let source_id = funding.funding_source_id();
+    if let Some(known) = find_topup(pool, operator_id, idempotency_key, source_id, amount).await? {
+        return Ok(TopUpStart::Known(known));
     }
 
     let signer = keyring.arweave_signer_for(funding).ok_or_else(|| {
@@ -474,320 +490,318 @@ pub async fn execute_topup(
         )));
     }
 
-    // Sign once. The id and the broadcastable JSON are now fixed; persist them
-    // BEFORE broadcasting so a crash at any later point recovers forward.
     let tx = signer.sign_transfer_tx_v2(&target, ar_amount_winston, &anchor, fee)?;
-    let tx_id = tx.id_b64url();
-    let tx_json = tx.to_json();
-
-    let topup_id = Uuid::now_v7();
-    let fee_decimal = winston_decimal(u128::from(fee))?;
-    let inserted = sqlx::query(
-        "INSERT INTO cw_core.storage_topup \
-           (id, funding_source_id, initiated_by_operator, ar_amount_winston, fee_winston, \
-            target_address, tx_id, tx_json, status, idempotency_key) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'signed', $9)",
-    )
-    .bind(topup_id)
-    .bind(funding.funding_source_id())
-    .bind(operator_id)
-    .bind(amount)
-    .bind(fee_decimal)
-    .bind(&target)
-    .bind(&tx_id)
-    .bind(&tx_json)
-    .bind(idempotency_key)
-    .execute(pool)
-    .await;
-    if let Err(e) = inserted {
-        // A concurrent same-key duplicate persisted its row between the replay
-        // lookup and this insert. The transaction signed above was never
-        // persisted or broadcast, so no funds moved; discard it and replay the
-        // winner rather than journalling a second transfer.
-        if unique_violation_on(&e, "storage_topup_operator_idempotency_key") {
-            let winner = load_topup_by_key(pool, operator_id, idempotency_key)
-                .await?
-                .ok_or_else(|| {
-                    Error::Config("the duplicate top-up row vanished after its insert won".into())
-                })?;
-            return replay_topup(pool, node, payment, funding, winner, amount).await;
-        }
-        return Err(e.into());
-    }
-
-    // Broadcast + register, advancing the durable row. Failures land on the row.
-    advance_topup(pool, node, payment, topup_id).await?;
-
-    let record = load_topup(pool, topup_id)
-        .await?
-        .ok_or_else(|| Error::Config("the top-up row vanished after insert".into()))?;
-    Ok(TopUpExecuteOutcome {
-        record,
-        created: true,
-    })
+    Ok(TopUpStart::Signed(SignedTopUp {
+        funding_source_id: source_id,
+        operator_id,
+        amount,
+        fee: winston_decimal(u128::from(fee))?,
+        target,
+        tx_id: tx.id_b64url(),
+        tx_json: tx.to_json(),
+        idempotency_key: idempotency_key.to_string(),
+    }))
 }
 
-/// Return an existing conversion as the outcome of a same-key create retry:
-/// verify the retry names the same source and amount, converge the row forward
-/// when its credit has not yet landed (the same no-re-sign advance
-/// [`register_topup`] runs), and return its current state.
+impl SignedTopUp {
+    /// Record the transfer in `signed` state, and report whether this call did it.
+    ///
+    /// Its id and the bytes that will be sent are fixed from here on, so a crash at any later
+    /// point is recovered forward. `false` comes with the top-up that a concurrent request
+    /// under the same key recorded first: this transfer is then dropped unsent.
+    pub async fn record(self, conn: &mut sqlx::PgConnection) -> Result<(TopUpRecord, bool)> {
+        let recorded = sqlx::query(
+            "INSERT INTO cw_core.storage_topup \
+               (id, funding_source_id, initiated_by_operator, ar_amount_winston, fee_winston, \
+                target_address, tx_id, tx_json, status, idempotency_key) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'signed', $9) \
+             ON CONFLICT (initiated_by_operator, idempotency_key) \
+                 WHERE idempotency_key IS NOT NULL \
+             DO NOTHING",
+        )
+        .bind(Uuid::now_v7())
+        .bind(self.funding_source_id)
+        .bind(self.operator_id)
+        .bind(self.amount)
+        .bind(self.fee)
+        .bind(&self.target)
+        .bind(&self.tx_id)
+        .bind(&self.tx_json)
+        .bind(&self.idempotency_key)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected()
+            == 1;
+        let topup = find_topup(
+            conn,
+            self.operator_id,
+            &self.idempotency_key,
+            self.funding_source_id,
+            self.amount,
+        )
+        .await?
+        .ok_or_else(|| Error::Config("the top-up row vanished after its insert".into()))?;
+        Ok((topup, recorded))
+    }
+}
+
+/// Find the conversion an operator's idempotency key names already.
 ///
 /// A parameter mismatch is refused rather than replayed: the same key naming a
 /// different source or amount is a caller bug, and silently returning the old
 /// conversion would hide it.
-async fn replay_topup(
-    pool: &sqlx::PgPool,
-    node: &ArweaveNodeClient,
-    payment: &TurboPaymentClient,
-    funding: &AuthorizedFunding,
-    existing: TopUpRecord,
-    amount: Decimal,
-) -> Result<TopUpExecuteOutcome> {
-    if existing.funding_source_id != funding.funding_source_id()
-        || existing.ar_amount_winston != amount
-    {
-        return Err(Error::Config(format!(
-            "this idempotency key already names a different conversion \
-             ({} winston from source {}); use a new key for a new top-up",
-            existing.ar_amount_winston, existing.funding_source_id
-        )));
-    }
-    if existing.status != TopUpStatus::Credited {
-        advance_topup(pool, node, payment, existing.id).await?;
-    }
-    let record = load_topup(pool, existing.id)
-        .await?
-        .ok_or_else(|| Error::Config("the top-up row vanished during replay".into()))?;
-    Ok(TopUpExecuteOutcome {
-        record,
-        created: false,
-    })
-}
-
-/// Whether an insert failed on the named unique constraint (vs any other
-/// database error, which the caller propagates).
-fn unique_violation_on(e: &sqlx::Error, constraint: &str) -> bool {
-    matches!(e, sqlx::Error::Database(db) if db.constraint() == Some(constraint))
-}
-
-/// Retry an unfinished top-up: re-broadcast the persisted transaction when its
-/// broadcast is not yet confirmed, then re-register/poll the id with the
-/// payment service. A `registered` row is still advanced — its credit lands at
-/// confirmation depth, so the poll is what discovers the transition to
-/// `credited`. A no-op only for an already-`credited` (terminal) row.
-///
-/// Owner-scoped: the row must belong to a source `operator_id` owns. Returns
-/// `Ok(None)` for a missing or foreign top-up (no cross-tenant existence
-/// oracle).
-pub async fn register_topup(
-    pool: &sqlx::PgPool,
-    node: &ArweaveNodeClient,
-    payment: &TurboPaymentClient,
+async fn find_topup(
+    executor: impl sqlx::PgExecutor<'_>,
     operator_id: Uuid,
-    topup_id: Uuid,
-) -> Result<Option<TopUpExecuteOutcome>> {
-    let Some(record) = load_topup_for_operator(pool, operator_id, topup_id).await? else {
-        return Ok(None);
-    };
-    if record.status != TopUpStatus::Credited {
-        advance_topup(pool, node, payment, topup_id).await?;
+    idempotency_key: &str,
+    funding_source_id: Uuid,
+    amount: Decimal,
+) -> Result<Option<TopUpRecord>> {
+    let known = load_topup_by_key(executor, operator_id, idempotency_key).await?;
+    if let Some(known) = &known {
+        if known.funding_source_id != funding_source_id || known.ar_amount_winston != amount {
+            return Err(Error::Config(format!(
+                "this idempotency key already names a different conversion \
+                 ({} winston from source {}); use a new key for a new top-up",
+                known.ar_amount_winston, known.funding_source_id
+            )));
+        }
     }
-    let record = load_topup(pool, topup_id)
-        .await?
-        .ok_or_else(|| Error::Config("the top-up row vanished during retry".into()))?;
-    Ok(Some(TopUpExecuteOutcome {
-        record,
-        created: false,
-    }))
+    Ok(known)
 }
 
-/// Drive one persisted top-up as far forward as the providers allow: broadcast
-/// the persisted transaction unless already `submitted`, then run the
-/// register/poll step. Provider failures are recorded on the row, never
-/// returned as `Err`. A `credited` row is terminal and left untouched.
-async fn advance_topup<R: FundTxRegistrar>(
+/// Take a recorded top-up as far forward as the providers allow now instead of with the next
+/// pass of the reconcile loop, look at an `expired` one again, and answer with where it
+/// stands. A no-op for a `credited` one.
+///
+/// A provider failure is not an `Err`: the returned record carries the real state and the
+/// failure detail, and [`settle_topups`] takes it from there.
+pub async fn advance_topup(
+    pool: &sqlx::PgPool,
+    node: &ArweaveNodeClient,
+    payment: &TurboPaymentClient,
+    topup: TopUpRecord,
+) -> Result<TopUpRecord> {
+    if topup.status == TopUpStatus::Credited {
+        return Ok(topup);
+    }
+    advance_step(pool, node, payment, topup.id).await?;
+    load_topup(pool, topup.id)
+        .await?
+        .ok_or_else(|| Error::Config("the top-up row vanished while it was taken forward".into()))
+}
+
+/// What a step needs to know of a top-up.
+#[derive(sqlx::FromRow)]
+struct Unfinished {
+    id: Uuid,
+    funding_source_id: Uuid,
+    status: String,
+    tx_id: String,
+    tx_json: serde_json::Value,
+    created_at: DateTime<Utc>,
+}
+
+/// Drive one persisted top-up as far forward as the providers allow: see to it that the
+/// network has the transfer, then register it with the payment service. Provider failures are
+/// recorded on the row, never returned as `Err`. A `credited` row is left untouched.
+async fn advance_step<R: FundTxRegistrar>(
     pool: &sqlx::PgPool,
     node: &ArweaveNodeClient,
     registrar: &R,
     topup_id: Uuid,
-) -> Result<()> {
-    let (status_raw, funding_source_id, tx_id, tx_json): (String, Uuid, String, serde_json::Value) =
-        sqlx::query_as(
-            "SELECT status, funding_source_id, tx_id, tx_json \
-         FROM cw_core.storage_topup WHERE id = $1",
-        )
-        .bind(topup_id)
-        .fetch_one(pool)
-        .await?;
-    let status = TopUpStatus::parse(&status_raw)?;
-    if status == TopUpStatus::Credited {
-        return Ok(());
-    }
-
-    // Broadcast (or re-broadcast) the byte-identical persisted transaction. A
-    // node that already holds it accepts the duplicate under the same id, so the
-    // retry is idempotent; only a definite refusal records a failure.
-    if matches!(status, TopUpStatus::Signed | TopUpStatus::SubmitFailed) {
-        match node.submit_tx(&tx_json).await {
-            Ok(()) => set_status(pool, topup_id, TopUpStatus::Submitted, None).await?,
-            Err(e) => {
-                set_status(
-                    pool,
-                    topup_id,
-                    TopUpStatus::SubmitFailed,
-                    Some(&e.to_string()),
-                )
-                .await?;
-                return Ok(());
-            }
+) -> Result<TopUpStatus> {
+    let row: Unfinished = sqlx::query_as(
+        "SELECT id, funding_source_id, status, tx_id, tx_json, created_at \
+           FROM cw_core.storage_topup WHERE id = $1",
+    )
+    .bind(topup_id)
+    .fetch_one(pool)
+    .await?;
+    let status = TopUpStatus::parse(&row.status)?;
+    match status {
+        TopUpStatus::Credited => return Ok(status),
+        // The payment service has seen the transfer.
+        TopUpStatus::Registered => {
+            return register_step(pool, registrar, &row, status, Network::HasIt).await
         }
+        _ => {}
     }
-
-    register_step(pool, registrar, topup_id, funding_source_id, &tx_id).await?;
-    Ok(())
+    // The network is asked first: a node refuses a transfer that is already in a block.
+    let (next, error) = match node.knows_tx(&row.tx_id).await {
+        // It stays over until the payment service says otherwise.
+        Ok(true) if status == TopUpStatus::Expired => {
+            return register_step(pool, registrar, &row, status, Network::HasIt).await
+        }
+        Ok(true) => (TopUpStatus::Submitted, None),
+        Ok(false) if row.created_at + TRANSFER_LIFETIME < Utc::now() => {
+            return register_step(pool, registrar, &row, status, Network::LostIt).await
+        }
+        // Without an answer the bytes may have arrived, and then the network knows them the
+        // next time.
+        Ok(false) => match node.submit_tx(&row.tx_json).await {
+            Ok(()) => (TopUpStatus::Submitted, None),
+            Err(e) => (TopUpStatus::SubmitFailed, Some(e.to_string())),
+        },
+        Err(e) => (status, Some(e.to_string())),
+    };
+    let settled = move_to(pool, row.id, status, next, error.as_deref()).await?;
+    if settled != TopUpStatus::Submitted {
+        return Ok(settled);
+    }
+    register_step(pool, registrar, &row, settled, Network::HasIt).await
 }
 
-/// What one register/poll step resolved to.
+/// What the network has said of a transfer that is about to be registered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RegisterStepOutcome {
-    /// The provider reported the credit landed: the row is `credited` and the
-    /// believed-balance `topup` journal row was appended.
-    Credited,
-    /// The provider accepted the registration; the credit is still pending
-    /// confirmation depth, so the row is (or stays) `registered`.
-    Registered,
-    /// A failed verdict or an unreachable/unaware service: the detail is
-    /// recorded on the row and a later poll retries.
-    Unresolved,
+enum Network {
+    /// It has the transfer.
+    HasIt,
+    /// It does not know the transfer, which is too old to be mined any more.
+    LostIt,
 }
 
 /// Register (or re-poll) one top-up's fund transaction with the payment
 /// service and settle the verdict onto the row. Idempotent: the registration
-/// converges on the same verdict at the provider, every row write is guarded
-/// against regressing the terminal `credited` state, and the journal append is
-/// keyed on the top-up id.
+/// converges on the same verdict at the provider, and the journal append is
+/// keyed on the top-up id. Returns the state the row is in afterwards.
 ///
 /// A pending acceptance sets `registered`; a landed credit transitions the row
 /// to `credited` AND appends the positive `topup` journal row to the believed
 /// winc balance in ONE transaction, so the top-up row and the journal can
-/// never disagree about whether the credit was absorbed. A failed verdict or
-/// an unreachable service records the detail and leaves the status alone,
-/// retryable — a freshly broadcast transfer is often not yet visible to the
-/// payment service.
+/// never disagree about whether the credit was absorbed. An unreachable service leaves
+/// the row where it is, as does one that cannot see a freshly broadcast transfer yet.
+///
+/// One the network has lost expires only if the payment service, which follows the chain on
+/// its own, does not vouch for it either: a node's index may lag or be incomplete, and an
+/// operator who is told that the transfer is over makes another.
 async fn register_step<R: FundTxRegistrar>(
     pool: &sqlx::PgPool,
     registrar: &R,
-    topup_id: Uuid,
-    funding_source_id: Uuid,
-    tx_id: &str,
-) -> Result<RegisterStepOutcome> {
-    match registrar.submit_fund_transaction(tx_id).await {
-        Ok(FundTxAck::Accepted {
-            winc,
-            credited: true,
-        }) => {
-            // One transaction marks the row credited and journals the credit
-            // into the believed balance: a crash between the two would leave
-            // either a landed credit the drift alert misreads as unexplained
-            // (journal row missing) or a journal row no top-up corroborates.
-            let mut txn = pool.begin().await?;
-            // Guarded transition: only the poll that moves the row INTO
-            // `credited` journals; a replayed poll affects zero rows and
-            // appends nothing.
-            let credited_winc: Option<Option<Decimal>> = sqlx::query_scalar(
-                "UPDATE cw_core.storage_topup \
-                 SET status = 'credited', \
-                     registered_winc = COALESCE($2, registered_winc), \
-                     credited_at = now(), last_error = NULL, updated_at = now() \
-                 WHERE id = $1 AND status <> 'credited' \
-                 RETURNING registered_winc",
-            )
-            .bind(topup_id)
-            .bind(winc)
-            .fetch_optional(&mut *txn)
-            .await?;
-            if let Some(credited_winc) = credited_winc {
-                // The journalled delta is the credited winstonCreditAmount,
-                // falling back to the amount an earlier acceptance recorded.
-                // When neither is known the row is still marked credited but
-                // no journal row is appended: inventing a delta would corrupt
-                // the believed balance, while the missing movement is exactly
-                // what the next `reconcile` row absorbs.
-                if let Some(delta) = credited_winc.filter(|w| *w > Decimal::ZERO) {
-                    insert_credit_entry(
-                        &mut *txn,
-                        &CreditEntry {
-                            funding_source_id,
-                            kind: CreditKind::Topup,
-                            winc_delta: delta,
-                            r#ref: Some(topup_id.to_string()),
-                        },
-                    )
-                    .await?;
-                }
-            }
-            txn.commit().await?;
-            Ok(RegisterStepOutcome::Credited)
+    row: &Unfinished,
+    status: TopUpStatus,
+    network: Network,
+) -> Result<TopUpStatus> {
+    let (winc, credited) = match registrar.submit_fund_transaction(&row.tx_id).await {
+        Ok(FundTxAck::Accepted { winc, credited }) => (winc, credited),
+        Ok(FundTxAck::Failed | FundTxAck::Unknown) if network == Network::LostIt => {
+            let gone = "neither the network nor the payment service vouches for the transfer, \
+                        and it is too old to be mined; check the balance of the wallet before \
+                        making another";
+            return move_to(pool, row.id, status, TopUpStatus::Expired, Some(gone)).await;
         }
-        Ok(FundTxAck::Accepted {
-            winc,
-            credited: false,
-        }) => {
-            sqlx::query(
-                "UPDATE cw_core.storage_topup \
-                 SET status = 'registered', registered_winc = $2, last_error = NULL, \
-                     updated_at = now() \
-                 WHERE id = $1 AND status <> 'credited'",
-            )
-            .bind(topup_id)
-            .bind(winc)
-            .execute(pool)
-            .await?;
-            Ok(RegisterStepOutcome::Registered)
+        // Also when the service had accepted it: the next step asks the network what became of
+        // the transfer.
+        Ok(ack @ (FundTxAck::Failed | FundTxAck::Unknown)) => {
+            let error = if ack == FundTxAck::Failed {
+                "the payment service reports the transfer as failed"
+            } else {
+                "the payment service does not see the transfer"
+            };
+            return move_to(pool, row.id, status, TopUpStatus::Submitted, Some(error)).await;
         }
-        Ok(FundTxAck::Failed { detail }) => {
-            record_register_failure(pool, topup_id, &detail).await?;
-            Ok(RegisterStepOutcome::Unresolved)
-        }
-        Err(e) => {
-            record_register_failure(pool, topup_id, &e.to_string()).await?;
-            Ok(RegisterStepOutcome::Unresolved)
-        }
+        Err(e) => return move_to(pool, row.id, status, status, Some(&e.to_string())).await,
+    };
+    let next = if credited {
+        TopUpStatus::Credited
+    } else {
+        TopUpStatus::Registered
+    };
+    // One transaction marks the row credited and journals the credit
+    // into the believed balance: a crash between the two would leave
+    // either a landed credit the drift alert misreads as unexplained
+    // (journal row missing) or a journal row no top-up corroborates.
+    let mut txn = pool.begin().await?;
+    let moved: Option<(Option<Decimal>, bool)> = sqlx::query_as(
+        "UPDATE cw_core.storage_topup \
+            SET status = $3, registered_winc = COALESCE($4, registered_winc), \
+                credited_at = CASE WHEN $3 = 'credited' THEN now() END, \
+                last_error = NULL, updated_at = now() \
+          WHERE id = $1 AND status = $2 \
+          RETURNING registered_winc, given_up_at IS NOT NULL",
+    )
+    .bind(row.id)
+    .bind(status.as_str())
+    .bind(next.as_str())
+    .bind(winc)
+    .fetch_optional(&mut *txn)
+    .await?;
+    let Some((winc, given_up)) = moved else {
+        txn.rollback().await?;
+        return current_status(pool, row.id).await;
+    };
+    // When neither this verdict nor an earlier one named the amount, no journal row is
+    // appended: inventing a delta would corrupt the believed balance, while the missing
+    // movement is exactly what the next `reconcile` row absorbs. The credit of a transfer that
+    // had been given up on, whatever has been heard of it since, may be in such a row already.
+    let journalled = credited && !given_up;
+    if let Some(winc_delta) = winc.filter(|winc| journalled && *winc > Decimal::ZERO) {
+        let credit = CreditEntry {
+            funding_source_id: row.funding_source_id,
+            kind: CreditKind::Topup,
+            winc_delta,
+            r#ref: Some(row.id.to_string()),
+        };
+        insert_credit_entry(&mut *txn, &credit).await?;
     }
+    txn.commit().await?;
+    Ok(next)
 }
 
-/// Record a registration failure detail on the row without touching its
-/// status (a `credited` row is terminal and keeps its clean state).
-async fn record_register_failure(pool: &sqlx::PgPool, topup_id: Uuid, detail: &str) -> Result<()> {
-    sqlx::query(
+/// Move a top-up from the state a step has read it in, and record what went wrong with it.
+/// Returns the state it is in afterwards, which is another one when somebody else has moved it
+/// in the meantime.
+async fn move_to(
+    pool: &sqlx::PgPool,
+    topup_id: Uuid,
+    from: TopUpStatus,
+    to: TopUpStatus,
+    error: Option<&str>,
+) -> Result<TopUpStatus> {
+    let moved = sqlx::query(
         "UPDATE cw_core.storage_topup \
-         SET last_error = $2, updated_at = now() \
-         WHERE id = $1 AND status <> 'credited'",
+            SET status = $3, last_error = $4, updated_at = now(), \
+                given_up_at = coalesce(given_up_at, CASE WHEN $3 = 'expired' THEN now() END) \
+          WHERE id = $1 AND status = $2",
     )
     .bind(topup_id)
-    .bind(detail)
+    .bind(from.as_str())
+    .bind(to.as_str())
+    .bind(error)
     .execute(pool)
     .await?;
-    Ok(())
+    if moved.rows_affected() == 0 {
+        return current_status(pool, topup_id).await;
+    }
+    Ok(to)
 }
 
-/// Poll every `registered` top-up for one funding source and settle any whose
-/// provider credit has landed, returning how many became `credited` (each
-/// appending its believed-balance `topup` journal row as it transitioned).
+async fn current_status(pool: &sqlx::PgPool, topup_id: Uuid) -> Result<TopUpStatus> {
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM cw_core.storage_topup WHERE id = $1")
+            .bind(topup_id)
+            .fetch_one(pool)
+            .await?;
+    TopUpStatus::parse(&status)
+}
+
+/// Take every unfinished top-up of a funding source as far forward as it goes, and return how
+/// many became `credited` (each appending its believed-balance `topup` journal row as it
+/// transitioned).
 ///
 /// The reconcile loop calls this BEFORE comparing the live balance against the
 /// believed one, so a landed top-up is absorbed into the believed balance
-/// instead of surfacing as unexplained drift. Poll failures follow the
-/// [`register_topup`] discipline — recorded on the row's `last_error`, never
-/// returned as `Err` — so one flaky poll cannot abort a reconcile pass.
-pub async fn absorb_credited_topups<R: FundTxRegistrar>(
+/// instead of surfacing as unexplained drift. A failure of a provider is recorded on the
+/// row's `last_error` and never returned as `Err`, so one flaky poll cannot abort a pass.
+pub async fn settle_topups<R: FundTxRegistrar>(
     pool: &sqlx::PgPool,
+    node: &ArweaveNodeClient,
     registrar: &R,
     funding_source_id: Uuid,
 ) -> Result<usize> {
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT id, tx_id FROM cw_core.storage_topup \
-         WHERE funding_source_id = $1 AND status = 'registered' \
+    let unfinished: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM cw_core.storage_topup \
+         WHERE funding_source_id = $1 AND status NOT IN ('credited', 'expired') \
          ORDER BY id",
     )
     .bind(funding_source_id)
@@ -795,34 +809,20 @@ pub async fn absorb_credited_topups<R: FundTxRegistrar>(
     .await?;
 
     let mut credited = 0;
-    for (topup_id, tx_id) in rows {
-        if register_step(pool, registrar, topup_id, funding_source_id, &tx_id).await?
-            == RegisterStepOutcome::Credited
-        {
-            credited += 1;
+    for topup_id in unfinished {
+        match advance_step(pool, node, registrar, topup_id).await? {
+            TopUpStatus::Credited => credited += 1,
+            TopUpStatus::Expired => {
+                tracing::warn!(
+                    %topup_id,
+                    "a storage top-up expired: neither the network nor the payment service \
+                     knows its transfer"
+                );
+            }
+            _ => {}
         }
     }
     Ok(credited)
-}
-
-/// Stamp a top-up's status and failure detail.
-async fn set_status(
-    pool: &sqlx::PgPool,
-    topup_id: Uuid,
-    status: TopUpStatus,
-    error: Option<&str>,
-) -> Result<()> {
-    sqlx::query(
-        "UPDATE cw_core.storage_topup \
-         SET status = $2, last_error = $3, updated_at = now() \
-         WHERE id = $1",
-    )
-    .bind(topup_id)
-    .bind(status.as_str())
-    .bind(error)
-    .execute(pool)
-    .await?;
-    Ok(())
 }
 
 /// Load one top-up by id.
@@ -841,7 +841,7 @@ async fn load_topup(pool: &sqlx::PgPool, topup_id: Uuid) -> Result<Option<TopUpR
 
 /// Load the top-up an operator's idempotency key names, when one exists.
 async fn load_topup_by_key(
-    pool: &sqlx::PgPool,
+    executor: impl sqlx::PgExecutor<'_>,
     operator_id: Uuid,
     idempotency_key: &str,
 ) -> Result<Option<TopUpRecord>> {
@@ -854,7 +854,7 @@ async fn load_topup_by_key(
     )
     .bind(operator_id)
     .bind(idempotency_key)
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await?;
     row.map(TopUpRow::into_record).transpose()
 }
@@ -886,23 +886,28 @@ pub async fn load_topup_for_operator(
 pub async fn list_operator_topups(
     pool: &sqlx::PgPool,
     operator_id: Uuid,
-    limit: i64,
-) -> Result<Vec<TopUpRecord>> {
+    page: Page,
+) -> Result<Listed<TopUpRecord>> {
     let rows: Vec<TopUpRow> = sqlx::query_as(
         "SELECT t.id, t.funding_source_id, t.ar_amount_winston, t.fee_winston, \
                 t.target_address, t.tx_id, t.idempotency_key, t.status, t.last_error, \
                 t.registered_winc, t.credited_at, t.created_at, t.updated_at \
          FROM cw_core.storage_topup t \
          JOIN cw_core.storage_funding_source s ON s.id = t.funding_source_id \
-         WHERE s.owner_operator_id = $1 \
+         WHERE s.owner_operator_id = $1 AND ($3::uuid IS NULL OR t.id < $3) \
          ORDER BY t.id DESC \
          LIMIT $2",
     )
     .bind(operator_id)
-    .bind(limit)
+    .bind(page.probe())
+    .bind(page.after)
     .fetch_all(pool)
     .await?;
-    rows.into_iter().map(TopUpRow::into_record).collect()
+    let rows = rows
+        .into_iter()
+        .map(TopUpRow::into_record)
+        .collect::<Result<_>>()?;
+    Ok(page.cut(rows, |topup: &TopUpRecord| topup.id))
 }
 
 /// Render a winston amount as the `numeric` value the journal stores. Winston
@@ -965,6 +970,7 @@ mod tests {
             TopUpStatus::SubmitFailed,
             TopUpStatus::Registered,
             TopUpStatus::Credited,
+            TopUpStatus::Expired,
         ] {
             assert_eq!(
                 TopUpStatus::parse(status.as_str()).expect("round-trips"),
@@ -972,6 +978,39 @@ mod tests {
             );
         }
         assert!(TopUpStatus::parse("bogus").is_err());
+    }
+
+    /// A key without a value says nothing: a transfer that is still pending is not credited
+    /// because the answer also names the key of a credited one.
+    #[test]
+    fn the_verdict_is_the_key_that_holds_a_value() {
+        let transfer = serde_json::json!({ "winstonCreditAmount": "7" });
+        let accepted = |credited| FundTxAck::Accepted {
+            winc: Some(Decimal::from(7)),
+            credited,
+        };
+        for (body, expected) in [
+            (
+                serde_json::json!({ "creditedTransaction": null, "pendingTransaction": transfer }),
+                Some(accepted(false)),
+            ),
+            (
+                serde_json::json!({ "creditedTransaction": transfer, "pendingTransaction": null }),
+                Some(accepted(true)),
+            ),
+            (serde_json::json!({ "creditedTransaction": null }), None),
+            (serde_json::json!({ "creditedTransaction": {} }), None),
+            (
+                serde_json::json!({ "creditedTransaction": false, "failedTransaction": "" }),
+                None,
+            ),
+            (
+                serde_json::json!({ "creditedTransaction": transfer, "failedTransaction": transfer }),
+                None,
+            ),
+        ] {
+            assert_eq!(verdict(&body), expected, "{body}");
+        }
     }
 
     #[test]

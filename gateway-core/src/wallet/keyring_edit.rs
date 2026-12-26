@@ -158,7 +158,7 @@ impl KeyringEditor {
     /// derived enterprise address in the summary.
     pub fn generate_cardano(&mut self, label: &str, network: Network) -> Result<EntrySummary> {
         let mut seed = Zeroizing::new([0u8; 32]);
-        getrandom::getrandom(seed.as_mut_slice())
+        getrandom::fill(seed.as_mut_slice())
             .map_err(|_| Error::Config("reading the OS random source failed".to_string()))?;
         let hrp = bech32::Hrp::parse(SIGNING_KEY_HRP).expect("the signing-key HRP is valid");
         let secret = Zeroizing::new(

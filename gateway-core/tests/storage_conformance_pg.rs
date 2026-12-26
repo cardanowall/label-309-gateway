@@ -57,13 +57,14 @@ use gateway_core::storage::{
     insert_credit_entry, AuthorizedFunding, CreditEntry, CreditKind, StorageBackendExt,
     StorageError, StorageReceipt,
 };
-use gateway_core::testsupport::TestDb;
+use gateway_core::testsupport::{staging_area, TestDb};
 use gateway_core::wallet::config::Network;
 use gateway_core::wallet::keyring::{arweave_address, unlock, UnlockedKeyring};
 use rust_decimal::Decimal;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -229,7 +230,9 @@ async fn fund_credit(pool: &sqlx::PgPool, source: Uuid, winc: i64, fundable_byte
     .await
     .expect("seed winc balance");
     sqlx::query(
-        "UPDATE cw_core.storage_credit SET fundable_bytes = $2 WHERE funding_source_id = $1",
+        "UPDATE cw_core.storage_credit \
+            SET winc_per_gib = ceil(winc_balance * 1073741824 / $2::bigint) \
+          WHERE funding_source_id = $1",
     )
     .bind(source)
     .bind(fundable_bytes)
@@ -301,8 +304,7 @@ fn state_with(
     let durable = tempfile::tempdir().expect("durable dir");
     let signing = UploadSigning::new(
         unlocked_keyring(),
-        durable.path().to_path_buf(),
-        Duration::from_secs(30),
+        staging_area(durable.path()),
         Duration::from_secs(lease_secs),
     );
     let storage = StorageState::new(backend).with_signing(signing);
@@ -422,30 +424,35 @@ fn distinct_paid_part(field: &str, bytes: usize, tag: u8) -> Part {
 }
 
 // ---------------------------------------------------------------------------
-// A recording mock backend that counts uploads and can stall, so a test can prove
+// A recording mock backend that counts uploads and can hold them, so a test can prove
 // the single-POST contract holds under genuine request overlap.
 // ---------------------------------------------------------------------------
 
 struct MockBackend {
     uploads: AtomicUsize,
-    /// When set, every upload sleeps this long before returning, so two concurrent
+    /// When set, an upload returns only when the test lets it, so two concurrent
     /// requests for the same logical upload genuinely overlap on the live attempt.
-    delay: Option<Duration>,
+    held: Option<Semaphore>,
 }
 
 impl MockBackend {
     fn new() -> Self {
         Self {
             uploads: AtomicUsize::new(0),
-            delay: None,
+            held: None,
         }
     }
 
-    fn slow(delay: Duration) -> Self {
+    fn holding() -> Self {
         Self {
             uploads: AtomicUsize::new(0),
-            delay: Some(delay),
+            held: Some(Semaphore::new(0)),
         }
+    }
+
+    /// Let every upload return, those that wait and those to come.
+    fn let_go(&self) {
+        self.held.as_ref().expect("a holding backend").close();
     }
 
     fn upload_count(&self) -> usize {
@@ -466,8 +473,9 @@ impl StorageBackendExt for MockBackend {
         _staged_path: &Path,
     ) -> Result<StorageReceipt, StorageError> {
         self.uploads.fetch_add(1, Ordering::SeqCst);
-        if let Some(delay) = self.delay {
-            tokio::time::sleep(delay).await;
+        if let Some(held) = &self.held {
+            // Nobody ever gives a permit: this ends when the semaphore is closed.
+            let _ = held.acquire().await;
         }
         let data_item_id = envelope.id_b64url.clone();
         Ok(StorageReceipt {
@@ -475,6 +483,7 @@ impl StorageBackendExt for MockBackend {
             data_item_id,
             raw_receipt: serde_json::json!({ "backend": "mock" }),
             root_tx_id: None,
+            winc: None,
         })
     }
 }
@@ -529,28 +538,28 @@ async fn two_concurrent_uploads_of_one_logical_upload_charge_and_post_once() {
     fund_balance(&db.pool, account_id, 10_000_000).await;
     let key = issue_key(&db.pool, account_id, &["poe:create"]).await;
 
-    // The backend stalls each POST so the two requests are guaranteed to overlap on
+    // The backend holds each POST so the two requests are guaranteed to overlap on
     // the one live attempt: whichever wins the live partial-unique holds the slot
     // open while the other arrives and must ATTACH rather than mint a second attempt.
-    let backend = Arc::new(MockBackend::slow(Duration::from_millis(300)));
+    let backend = Arc::new(MockBackend::holding());
     let ts = state_with(db.pool.clone(), backend.clone(), 60);
     let addr = serve(ts.state.clone()).await;
 
     // Identical bytes over the free window: the same (account_id, backend, sha256)
     // logical upload from two requests.
     let bytes = FREE_WINDOW + 1;
-    let (r1, r2) = tokio::join!(
-        {
-            let key = key.clone();
-            async move { post_uploads(addr, &key, &[paid_part("file_0", bytes)]).await }
-        },
-        {
-            let key = key.clone();
-            async move { post_uploads(addr, &key, &[paid_part("file_0", bytes)]).await }
-        },
-    );
-    let (s1, j1) = r1;
-    let (s2, j2) = r2;
+    let upload = || {
+        let key = key.clone();
+        Box::pin(async move { post_uploads(addr, &key, &[paid_part("file_0", bytes)]).await })
+    };
+    // The one that attached answers first, while the other is still held.
+    let both = futures_util::future::select(upload(), upload());
+    let ((s1, j1), held) = tokio::time::timeout(Duration::from_secs(30), both)
+        .await
+        .expect("one request attaches and does not wait for the provider")
+        .factor_first();
+    backend.let_go();
+    let (s2, j2) = held.await;
     assert_eq!(s1, 200, "first concurrent upload returns 200, body = {j1}");
     assert_eq!(s2, 200, "second concurrent upload returns 200, body = {j2}");
 
@@ -693,27 +702,30 @@ async fn an_attached_client_resolves_the_outcome_by_polling_alone() {
     fund_credit(&db.pool, source, 1_000_000, 1_000_000_000).await;
     fund_balance(&db.pool, account_id, 10_000_000).await;
     let key = issue_key(&db.pool, account_id, &["poe:create"]).await;
-    // A stalled backend so the first request is in flight while the second attaches
-    // and reads `accepted` rather than a receipt.
-    let backend = Arc::new(MockBackend::slow(Duration::from_millis(400)));
+    // The first request is held in flight while the second attaches and reads `accepted`
+    // rather than a receipt.
+    let backend = Arc::new(MockBackend::holding());
     let ts = state_with(db.pool.clone(), backend.clone(), 60);
     let addr = serve(ts.state.clone()).await;
 
     let bytes = FREE_WINDOW + 1;
     let key_clone = key.clone();
     let addr_clone = addr;
-    // Fire the first (winning) upload in the background; it stalls in the provider.
+    // Fire the first (winning) upload in the background; it is held in the provider.
     let winner = tokio::spawn(async move {
         post_uploads(addr_clone, &key_clone, &[paid_part("file_0", bytes)]).await
     });
 
-    // Give the winner time to reserve the live attempt before the attacher arrives.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The winner has reserved the live attempt when it reaches the provider.
+    while backend.upload_count() == 0 {
+        assert!(!winner.is_finished(), "the winner asks the provider");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let (s2, attach) = post_uploads(addr, &key, &[paid_part("file_0", bytes)]).await;
     assert_eq!(s2, 200, "the attacher returns 200, body = {attach}");
 
     // The attacher got an `accepted` shape pointing at the live attempt id (the
-    // winner is still stalled in the provider). The attacher holds ONLY the attempt
+    // winner is still held in the provider). The attacher holds ONLY the attempt
     // id and NEVER subscribes to SSE.
     let attempt_id = attach["uploads"][0]["attempt_id"]
         .as_str()
@@ -726,8 +738,9 @@ async fn an_attached_client_resolves_the_outcome_by_polling_alone() {
 
     // Poll, with no event stream at all, until the attempt reaches its terminal
     // state. The poll route alone is the authoritative outcome read.
+    backend.let_go();
     let mut terminal: Option<Value> = None;
-    for _ in 0..50 {
+    for _ in 0..200 {
         let (s, body) = get_attempt(addr, &key, &attempt_id).await;
         assert_eq!(s, 200, "the poll succeeds, body = {body}");
         match body["state"].as_str() {

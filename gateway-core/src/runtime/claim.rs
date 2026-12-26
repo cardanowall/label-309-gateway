@@ -92,6 +92,14 @@ fn job_from_row(row: &sqlx::postgres::PgRow) -> Result<Job> {
 /// with a `deadline_exceeded` error, rather than handed to a handler. The claim
 /// statement allocates one fresh token; the returned rows are post-deadline
 /// triage so the caller only ever sees runnable jobs.
+///
+/// A claimed job without a payload has its handler see to whatever there is, and so answers
+/// every [wake](super::enqueue::wake) of its queue that has been committed by now. Those are
+/// deleted, so that a burst of them takes one run. A run that is put off till later is not one
+/// of them: somebody wants the handler to look again then.
+///
+/// All of it is one transaction. An error therefore claims nothing: no job has spent an
+/// attempt on a claim that never reached a handler.
 pub async fn claim_batch(
     pool: &sqlx::PgPool,
     worker_id: &str,
@@ -106,6 +114,7 @@ pub async fn claim_batch(
     reap_exhausted(pool, queues).await?;
 
     let token = Uuid::now_v7();
+    let mut tx = pool.begin().await?;
 
     let sql = format!(
         "UPDATE cw_core.job SET \
@@ -131,7 +140,7 @@ pub async fn claim_batch(
         .bind(worker_id)
         .bind(queues)
         .bind(limit)
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
         .await?;
 
     let now = Utc::now();
@@ -141,16 +150,33 @@ pub async fn claim_batch(
         let claim_token = ClaimToken(token);
 
         // The deadline is the primary lifetime bound: a job that is already past
-        // its deadline at claim time is failed rather than dispatched. The claim
-        // already counted the attempt; the fenced fail-with-deadline write
-        // moves it straight to terminal.
+        // its deadline at claim time is failed rather than dispatched.
         if job.deadline.is_some_and(|d| d <= now) {
-            fail_deadline(pool, job.id, claim_token).await?;
+            fail_deadline(&mut tx, job.id).await?;
             continue;
         }
 
         claimed.push((job, claim_token));
     }
+    let seen_to: Vec<&str> = claimed
+        .iter()
+        .filter(|(job, _)| job.payload.is_null())
+        .map(|(job, _)| job.queue.as_str())
+        .collect();
+    if !seen_to.is_empty() {
+        // One that is locked is being claimed elsewhere or has just been answered.
+        sqlx::query(
+            "DELETE FROM cw_core.job WHERE id IN ( \
+                SELECT id FROM cw_core.job \
+                WHERE state = 'available' AND run_at <= now() AND queue = ANY($1) \
+                  AND payload = 'null'::jsonb AND singleton_key IS NULL \
+                FOR UPDATE SKIP LOCKED)",
+        )
+        .bind(seen_to)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
 
     Ok(claimed)
 }
@@ -350,28 +376,17 @@ pub async fn defer(
     fenced(affected, job_id)
 }
 
-/// Fail a held job for breaching its deadline at claim time.
-///
-/// Fenced on `(id, token, running)` so a concurrently reclaimed job is not
-/// clobbered. Records the reserved `deadline_exceeded` error.
-async fn fail_deadline(pool: &sqlx::PgPool, job_id: Uuid, token: ClaimToken) -> Result<()> {
-    let affected = sqlx::query(
-        "UPDATE cw_core.job SET state = 'failed', finished_at = now(), last_error = $3 \
-         WHERE id = $1 AND claim_token = $2 AND state = 'running'",
+/// Fail a job for breaching its deadline, in the transaction that claims it. Records the
+/// reserved `deadline_exceeded` error.
+async fn fail_deadline(conn: &mut sqlx::PgConnection, job_id: Uuid) -> Result<()> {
+    sqlx::query(
+        "UPDATE cw_core.job SET state = 'failed', finished_at = now(), last_error = $2 \
+         WHERE id = $1",
     )
     .bind(job_id)
-    .bind(token.0)
     .bind(sqlx::types::Json(JobError::deadline_exceeded()))
-    .execute(pool)
-    .await?
-    .rows_affected();
-
-    // A zero-row update here means the job was reclaimed between the claim and
-    // this triage write; the new owner will re-triage its own deadline. Treat
-    // it as a benign lost-ownership rather than an error.
-    if affected == 0 {
-        tracing::debug!(job = %job_id, "deadline-failed job was reclaimed before triage");
-    }
+    .execute(conn)
+    .await?;
     Ok(())
 }
 

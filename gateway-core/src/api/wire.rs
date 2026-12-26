@@ -73,7 +73,7 @@ impl WireStatus {
 /// inline at each route.
 ///
 /// The set spans both planes: an account-scoped subscription will only ever
-/// *match* the account-visible subset (the operator-only refund names never reach
+/// *match* the account-visible subset (the operator-only names never reach
 /// an account), but the filter validation accepts any published name so a
 /// subscriber gets a clear "unknown event" rejection rather than a silent
 /// never-matches filter.
@@ -83,7 +83,9 @@ pub const WIRE_EVENT_NAMES: &[&str] = &[
     "balance_changed",
     "storage_upload_failed",
     "poe_refund_intent",
-    "storage_refund_intent",
+    "storage_credit_low",
+    "storage_credit_drift",
+    "storage_upload_stuck",
     // Emitted when the delivery worker auto-disables a flapping endpoint, so an
     // owner that subscribes to its own administrative events is told the moment a
     // sibling endpoint goes dark.
@@ -322,7 +324,9 @@ mod tests {
 
     #[test]
     fn projects_an_open_record_to_core() {
-        use cardanowall::poe_standard::{encode_poe_record, ItemEntry, PoeRecord};
+        use cardanowall::poe_standard::{
+            encode_poe_record, EncodeRecordOptions, ItemEntry, PoeRecord,
+        };
         let record = PoeRecord {
             v: 1,
             items: Some(vec![ItemEntry {
@@ -332,7 +336,7 @@ mod tests {
             }]),
             ..PoeRecord::default()
         };
-        let bytes = encode_poe_record(&record).expect("encode");
+        let bytes = encode_poe_record(&record, &EncodeRecordOptions::default()).expect("encode");
         let proj = project_record(&bytes).expect("project");
         assert_eq!(proj.items_count, 1);
         assert!(!proj.signed);
@@ -351,7 +355,9 @@ mod tests {
 
     #[test]
     fn projects_uris_as_plain_strings() {
-        use cardanowall::poe_standard::{encode_poe_record, ItemEntry, PoeRecord};
+        use cardanowall::poe_standard::{
+            encode_poe_record, EncodeRecordOptions, ItemEntry, PoeRecord,
+        };
         // A valid ar:// URI is `ar://` + a 43-char base64url id; each record URI
         // is a single text string on the wire and projects verbatim.
         let full = "ar://abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ".to_string();
@@ -364,7 +370,7 @@ mod tests {
             }]),
             ..PoeRecord::default()
         };
-        let bytes = encode_poe_record(&record).expect("encode");
+        let bytes = encode_poe_record(&record, &EncodeRecordOptions::default()).expect("encode");
         let proj = project_record(&bytes).expect("project");
         assert_eq!(proj.items[0]["uris"], serde_json::json!([full]));
     }
@@ -372,8 +378,8 @@ mod tests {
     #[test]
     fn projects_a_passphrase_envelope_as_scheme_2_with_its_kdf_block() {
         use cardanowall::poe_standard::{
-            encode_poe_record, EncScheme1, EncryptionEnvelope, ItemEntry, PassphraseBlock,
-            PoeRecord,
+            encode_poe_record, EncScheme1, EncodeRecordOptions, EncryptionEnvelope, ItemEntry,
+            PassphraseBlock, PoeRecord,
         };
         // Both sealed paths are `scheme: 1` on the wire; the projection reads
         // the envelope's shape, so a passphrase envelope is the gateway's
@@ -403,7 +409,7 @@ mod tests {
             }]),
             ..PoeRecord::default()
         };
-        let bytes = encode_poe_record(&record).expect("encode");
+        let bytes = encode_poe_record(&record, &EncodeRecordOptions::default()).expect("encode");
         let proj = project_record(&bytes).expect("project");
         assert!(proj.sealed);
         assert_eq!(proj.scheme, 2);
@@ -423,7 +429,7 @@ mod tests {
     fn projects_an_unsupported_suite_envelope_as_sealed_with_opaque_enc() {
         use cardanowall::cbor::CborValue;
         use cardanowall::poe_standard::{
-            encode_poe_record, EncryptionEnvelope, ItemEntry, PoeRecord,
+            encode_poe_record, EncodeRecordOptions, EncryptionEnvelope, ItemEntry, PoeRecord,
         };
         // An envelope under an unsupported scheme passes the public validator as
         // opaque. The record is sealed (never `core`), and the `enc` projection
@@ -450,7 +456,7 @@ mod tests {
             }]),
             ..PoeRecord::default()
         };
-        let bytes = encode_poe_record(&record).expect("encode");
+        let bytes = encode_poe_record(&record, &EncodeRecordOptions::default()).expect("encode");
         let proj = project_record(&bytes).expect("project");
         assert!(proj.sealed);
         assert_eq!(proj.scheme, 1, "opaque sealed indexes as the sealed value");

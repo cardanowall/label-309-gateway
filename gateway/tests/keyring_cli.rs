@@ -288,15 +288,11 @@ fn the_cli_builds_a_keyring_the_serve_loader_opens() {
         wrap_key_id
     );
 
-    // remove deletes exactly the addressed entry.
-    let stdout = expect_ok(
-        run_keyring(
-            &["remove", "--path", path_str, "--address", &expected_address],
-            &pass_env,
-            None,
-        ),
-        "remove",
-    );
+    // remove deletes exactly the addressed entry, and only for a confirmation.
+    let remove = ["remove", "--path", path_str, "--address", &expected_address];
+    expect_err(run_keyring(&remove, &pass_env, None), "unconfirmed remove");
+    let confirmed = [&remove[..], &["--yes"]].concat();
+    let stdout = expect_ok(run_keyring(&confirmed, &pass_env, None), "remove");
     assert_eq!(field(&stdout, "entries"), "3");
     let unlocked = unlock_file(&path, "correct horse battery").expect("still opens");
     assert_eq!(
@@ -408,6 +404,50 @@ fn a_wrong_passphrase_is_refused() {
         stderr.contains("decryption failed"),
         "the opaque decrypt error surfaces, got: {stderr}"
     );
+}
+
+/// Every address that was printed is in the keyring, however many commands ran at a time.
+#[test]
+fn keys_that_are_added_at_the_same_time_are_all_kept() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("keyring.age");
+    let path = path.to_str().expect("utf-8 path");
+    let pass_env = [("GATEWAY_KEYRING_PASSPHRASE", "correct horse battery")];
+    expect_ok(
+        run_keyring(&["init", "--path", path], &pass_env, None),
+        "init",
+    );
+
+    let mut added: Vec<String> = std::thread::scope(|scope| {
+        let commands: Vec<_> = ["a", "b", "c", "d"]
+            .map(|label| {
+                scope.spawn(move || {
+                    let add = [
+                        "add-cardano",
+                        "--path",
+                        path,
+                        "--network",
+                        "preprod",
+                        "--label",
+                        label,
+                    ];
+                    let stdout = expect_ok(run_keyring(&add, &pass_env, None), "add-cardano");
+                    field(&stdout, "address")
+                })
+            })
+            .into_iter()
+            .collect();
+        commands
+            .into_iter()
+            .map(|c| c.join().expect("add"))
+            .collect()
+    });
+
+    let unlocked = unlock_file(Path::new(path), "correct horse battery").expect("opens");
+    let mut kept: Vec<String> = unlocked.wallets().into_iter().map(|w| w.address).collect();
+    added.sort();
+    kept.sort();
+    assert_eq!(kept, added);
 }
 
 /// `remove` demands exactly one stable-identity selector.

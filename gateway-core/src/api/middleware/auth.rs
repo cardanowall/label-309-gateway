@@ -24,6 +24,8 @@ const KEY_LOOKUP_BYTES: usize = 8;
 pub struct Viewer {
     /// The api-key row id (the rate-limit subject and audit handle).
     pub key_id: Uuid,
+    /// The operator that owns the account.
+    pub operator_id: Uuid,
     /// The account the key belongs to.
     pub account_id: Uuid,
     /// The scopes the key was granted.
@@ -68,9 +70,12 @@ pub async fn resolve_bearer(
     // collide, so several rows may come back; the full-hash compare below picks
     // the one (if any) whose secret actually matches.
     let candidates: Vec<KeyRow> = sqlx::query_as(
-        "SELECT id, account_id, prefix, key_hash_sha256, scopes, rate_limit_per_min \
-         FROM cw_core.api_key \
-         WHERE key_lookup = $1 AND revoked_at IS NULL",
+        "SELECT k.id, d.operator_id, k.account_id, k.prefix, k.key_hash_sha256, k.scopes, \
+                k.rate_limit_per_min, \
+                k.last_used_at IS NULL OR k.last_used_at < now() - interval '1 hour' AS untouched \
+         FROM cw_core.api_key k \
+         JOIN cw_core.account_detail d ON d.account_id = k.account_id \
+         WHERE k.key_lookup = $1 AND k.revoked_at IS NULL",
     )
     .bind(lookup)
     .fetch_all(pool)
@@ -85,8 +90,15 @@ pub async fn resolve_bearer(
             // (The hash already proves identity; this guards a row whose prefix was
             // edited out of band.)
             if secret.starts_with(&row.prefix) {
+                // Told to the hour, so that a busy key does not cost a write per request.
+                if row.untouched {
+                    if let Err(e) = touch_last_used(pool, row.id).await {
+                        tracing::warn!(key_id = %row.id, error = %e, "the use of a key went unrecorded");
+                    }
+                }
                 return Ok(Ok(Viewer {
                     key_id: row.id,
+                    operator_id: row.operator_id,
                     account_id: row.account_id,
                     scopes: row.scopes,
                     rate_limit_per_min: row.rate_limit_per_min,
@@ -98,9 +110,8 @@ pub async fn resolve_bearer(
     Ok(Err(AuthFailure::Unknown))
 }
 
-/// Best-effort bump of a key's `last_used_at`. Fire-and-forget: a failure here
-/// never affects the request, so the caller may ignore the result.
-pub async fn touch_last_used(pool: &sqlx::PgPool, key_id: Uuid) -> Result<()> {
+/// Record that a key is in use, which is how an operator tells a live key from a dead one.
+async fn touch_last_used(pool: &sqlx::PgPool, key_id: Uuid) -> Result<()> {
     sqlx::query("UPDATE cw_core.api_key SET last_used_at = now() WHERE id = $1")
         .bind(key_id)
         .execute(pool)
@@ -130,11 +141,13 @@ pub fn bearer_token(authorization: &str) -> Option<&str> {
 #[derive(sqlx::FromRow)]
 struct KeyRow {
     id: Uuid,
+    operator_id: Uuid,
     account_id: Uuid,
     prefix: String,
     key_hash_sha256: Vec<u8>,
     scopes: Vec<String>,
     rate_limit_per_min: Option<i32>,
+    untouched: bool,
 }
 
 /// Compute the `(lookup_prefix, full_hash)` an issuer stores for a secret.

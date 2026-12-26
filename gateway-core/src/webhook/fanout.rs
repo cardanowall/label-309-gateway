@@ -1,13 +1,14 @@
 //! The set-drain fan-out reader over `delivery_outbox`.
 //!
-//! The reader claims outbox rows whose `fanned_out_at IS NULL` as a *set*. Order
-//! within a pass does not affect completeness: every un-fanned row is visited on
-//! some pass and stamped exactly once. The claim takes a `FOR UPDATE SKIP LOCKED`
-//! row lock inside the caller's transaction, so concurrent passes get disjoint
-//! batches and never double-process a row; the lock is held until the caller
-//! commits, which is also when [`stamp_fanned_out`] takes effect. There is no
-//! cursor and no high-water: the presence of `fanned_out_at IS NULL` is the
-//! entire fan-out state.
+//! The reader claims outbox rows whose `fanned_out_at IS NULL` as a *set*, in the
+//! order they were appended: every un-fanned row is visited on some pass and
+//! stamped exactly once, and never before an earlier event of its subject, which
+//! the delivery stage could not know to wait for. The claim takes a `FOR UPDATE`
+//! row lock inside the caller's transaction, so a concurrent pass waits for the
+//! batch and goes on behind it; the lock is held until the caller commits, which
+//! is also when [`stamp_fanned_out`] takes effect. There is no cursor and no
+//! high-water: the presence of `fanned_out_at IS NULL` is the entire fan-out
+//! state.
 //!
 //! # Crash safety
 //!
@@ -44,23 +45,23 @@ pub struct ClaimedOutboxRow {
     pub event_type: String,
     /// The event payload, reused to build the wire envelope.
     pub payload: Value,
-    /// When the event was appended (oldest-first fairness ordering).
+    /// When the event was appended (the order of the fan-out).
     pub created_at: DateTime<Utc>,
 }
 
 /// Claim up to `limit` un-fanned outbox rows for fan-out within the caller's
 /// transaction.
 ///
-/// Selects rows with `fanned_out_at IS NULL`, oldest first for fairness, taking a
-/// `FOR UPDATE SKIP LOCKED` lock so a concurrent claim gets a disjoint set and no
-/// row is processed twice. The lock is held until the caller commits or rolls
+/// Selects rows with `fanned_out_at IS NULL` in the order they were appended,
+/// taking a `FOR UPDATE` lock. The lock is held until the caller commits or rolls
 /// back. A claimed row is *not* yet stamped: the caller explodes it into delivery
 /// rows and calls [`stamp_fanned_out`] in the same transaction, so a crash before
 /// commit leaves the row un-fanned and re-claimable.
 ///
-/// The drain order is irrelevant to completeness (every un-fanned row is visited
-/// on some pass), so `ORDER BY created_at` is fairness only, not a correctness
-/// requirement.
+/// A delivery waits for the earlier ones of its subject only once they exist, so a
+/// batch must not run ahead of an earlier event: within a subject `created_at`
+/// grows with the sequence, and a concurrent claim waits for this one instead of
+/// skipping what it has locked.
 pub async fn claim_unfanned(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     limit: i64,
@@ -70,9 +71,9 @@ pub async fn claim_unfanned(
         SELECT id, subject_kind, subject_id, subject_seq, event_type, payload, created_at
         FROM cw_core.delivery_outbox
         WHERE fanned_out_at IS NULL
-        ORDER BY created_at
+        ORDER BY created_at, subject_seq
         LIMIT $1
-        FOR UPDATE SKIP LOCKED
+        FOR UPDATE
         "#,
     )
     .bind(limit)

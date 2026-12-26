@@ -149,6 +149,39 @@ impl UploadSessionLimits {
     }
 }
 
+/// The default ceiling on what one account may have on the staging disk: 64 GiB, six
+/// files of the default per-file ceiling at once.
+pub const DEFAULT_MAX_STAGED_BYTES_PER_ACCOUNT: u64 = 64 * 1024 * 1024 * 1024;
+
+/// The default reserve kept free on the staging disk: 5 GiB, room for a database on the
+/// same disk and for the uploads already under way when the reserve is reached.
+pub const DEFAULT_MIN_FREE_DISK_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+/// The default silence after which an upload's connection is given up: two minutes
+/// without a single byte.
+pub const DEFAULT_UPLOAD_IDLE_TIMEOUT_SECS: u64 = 120;
+
+/// The limits on the staging disk, which every account shares and nobody has paid for
+/// yet when their bytes land on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StagingLimits {
+    /// New bytes are refused while they would leave less than this free on the disk.
+    pub min_free_disk_bytes: u64,
+    /// The most one account may have in its open upload sessions, counted by the sizes
+    /// they declared; and, separately, in the single-call uploads one process is
+    /// receiving.
+    pub max_bytes_per_account: u64,
+}
+
+impl Default for StagingLimits {
+    fn default() -> Self {
+        Self {
+            min_free_disk_bytes: DEFAULT_MIN_FREE_DISK_BYTES,
+            max_bytes_per_account: DEFAULT_MAX_STAGED_BYTES_PER_ACCOUNT,
+        }
+    }
+}
+
 /// The configurable upload ceilings for one `/poe/uploads` call.
 ///
 /// Each is a DoS backstop the operator may tune; the defaults match the wire

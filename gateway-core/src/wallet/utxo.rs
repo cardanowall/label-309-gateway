@@ -47,15 +47,19 @@
 //! claim could double-spend it. The `restore_state` column carries that rollback
 //! target: `claim_replacement` records the prior spent state into it, and [`release`]
 //! and [`reap_expired_leases`] roll a lease back to `COALESCE(restore_state,
-//! 'available')`. An ordinary [`claim`]/[`claim_source`] lease has no
+//! 'available')`. An ordinary [`claim`]/[`claim_sources`] lease has no
 //! `restore_state` and so rolls back to `available` as before. Only the
 //! chain-truth-proven [`restore_inputs_in_tx`] returns a spent input to `available`,
 //! and [`apply_submit_in_tx`] clears `restore_state` on a recorded spend.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::config::{LovelaceBand, WalletConfig, MAX_CANONICAL_OUTPUT_INDEX};
+use crate::chain::egress::ProviderEgress;
 use crate::{Error, Result};
 
 /// A UTxO's lifecycle state.
@@ -70,6 +74,9 @@ pub enum UtxoState {
     PendingSpent,
     /// The spend confirmed; the row is terminal.
     ConfirmedSpent,
+    /// The node refused a transaction spending it. Offered to nobody until the chain
+    /// says whether it is spent.
+    Quarantined,
 }
 
 /// Where a tracked UTxO came from (the row's `source` column).
@@ -83,7 +90,7 @@ pub enum UtxoOrigin {
 }
 
 /// An on-chain UTxO reference: the origin transaction id and output index.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UtxoRef {
     /// 32-byte origin transaction id.
     pub tx_hash: [u8; 32],
@@ -102,7 +109,7 @@ pub struct WalletUtxo {
     pub lovelace: u64,
     /// Lifecycle state.
     pub state: UtxoState,
-    /// Whether the output is canonical (pure-ADA, low index, value in band).
+    /// Whether the output is canonical (plain, low index, value in band).
     pub canonical: bool,
     /// Whether unconfirmed change may be chained on (false unless policy opts in).
     pub spendable_unconfirmed: bool,
@@ -121,9 +128,12 @@ pub struct ObservedUtxo {
     pub utxo: UtxoRef,
     /// Lovelace the output holds.
     pub lovelace: u64,
-    /// Whether the output is pure ADA (no native tokens). A token-bearing output
-    /// is never canonical regardless of its index or value.
-    pub pure_ada: bool,
+    /// Whether the source showed that the output carries nothing but ADA: no native
+    /// tokens, which the builder would have to return in the change, and no reference
+    /// script, which the ledger charges for. Anyone can send such an output to the
+    /// wallet's address, and a transaction spending it is refused by the node, so an
+    /// output is plain only on evidence: one the source said nothing about is not.
+    pub plain: bool,
 }
 
 /// A successful lease over one canonical UTxO.
@@ -145,30 +155,195 @@ pub struct UtxoLease {
     pub expires_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// Whether an observed output is canonical under a band: pure ADA, output index
-/// below the cap, and value inside the band.
+/// Whether an observed output is canonical under a band: plain, output index below
+/// the cap, and value inside the band.
 ///
 /// Canonicality is computed once at ingest and stored, because it is the
 /// predicate the quote depends on: a canonical UTxO has a fixed CBOR width, so a
 /// one-input transaction over any canonical UTxO charges the same fee.
 #[must_use]
 pub fn is_canonical(observed: &ObservedUtxo, band: &LovelaceBand) -> bool {
-    observed.pure_ada
+    observed.plain
         && observed.utxo.output_index < MAX_CANONICAL_OUTPUT_INDEX
         && band.contains(observed.lovelace)
 }
 
-/// Ingest a chain snapshot for a wallet, reconciling it with local state.
+/// Bring a wallet's tracked outputs in line with the chain, returning what the chain
+/// lists at its address.
 ///
-/// Inserts newly observed outputs (computing `canonical` per [`is_canonical`])
-/// and marks `available` rows that were known to be on chain but have vanished
-/// from it as `confirmed_spent`. It MUST NOT resurrect a `pending_spent` row from
-/// a stale chain read that still lists the input (the local pending state is
-/// authoritative until a confirmation supersedes it), it leaves a live in-flight
-/// lease untouched, and it MUST NOT tombstone a locally recorded change/minted
-/// output that has not confirmed yet: such a row was never on chain, so its
-/// absence from a snapshot is expected, not evidence of a spend. Returns how
-/// many rows were inserted.
+/// A listing alone moves no output out of the pool or back into it: a provider behind
+/// the tip, or one that has just rolled back a block, lists too little or too much. An
+/// output whose local state disagrees with the listing is asked about by name, and
+/// only the answer moves it. One the chain does not know stays where it is: a provider
+/// that is behind knows too little about every output at once. If the output really is
+/// gone (its block was rolled back), the first transaction to spend it is refused, and
+/// it then stays quarantined for as long as the chain does not know it. The caller
+/// holds the wallet's advisory lock.
+pub async fn reconcile_with_chain<U: UtxoSource>(
+    pool: &sqlx::PgPool,
+    wallet_id: Uuid,
+    address: &str,
+    source: &U,
+    config: &WalletConfig,
+) -> Result<Vec<ObservedUtxo>> {
+    let listed = source.address_utxos(address).await?;
+    let disputed = disputed_outputs(pool, wallet_id, &listed).await?;
+    if !disputed.is_empty() {
+        let mut spent = source.spent_status(&disputed).await?;
+        // Only what was asked about is settled, whatever else the answer names.
+        spent.retain(|output, _| disputed.contains(output));
+        settle_disputed(pool, wallet_id, &spent).await?;
+    }
+    ingest_snapshot(pool, wallet_id, &listed, config).await?;
+    Ok(listed)
+}
+
+/// Holds for an attempt `a` that is not dead, has the output of the `wallet_utxo` row `u`
+/// among its inputs, and is not a split that has left them to others.
+const SPENDS_IT: &str = "a.wallet_id = u.wallet_id AND a.status <> 'abandoned' \
+       AND NOT (a.kind = 'split' AND a.status = 'superseded') \
+       AND a.spent_inputs @> jsonb_build_array(jsonb_build_object( \
+             'tx_hash', encode(u.tx_hash, 'hex'), 'index', u.output_index))";
+
+/// Holds for an attempt `a` whose word on its inputs stands against the chain's: one that
+/// settled over a day ago is past any delay of the provider's, and a chain that still has
+/// an output it is said to have spent is right.
+const RECENT: &str = "(a.status <> 'confirmed' OR a.updated_at > now() - interval '1 day')";
+
+/// Holds for an idle `wallet_utxo` row `u` whose output has been on chain: one a
+/// listing showed, or change whose transaction has confirmed. Change that has not
+/// landed yet is unknown to the chain, which says nothing about it.
+const IDLE_ON_CHAIN: &str =
+    "u.state = 'available' AND (u.source = 'snapshot' OR u.spendable_unconfirmed)";
+
+/// The tracked outputs whose state only the chain can settle: spendable ones a listing
+/// of the address lacks, retired ones it still has although this wallet did not spend
+/// them, and quarantined ones. An output a live lease or an unconfirmed transaction of
+/// ours holds is not in dispute.
+async fn disputed_outputs(
+    pool: &sqlx::PgPool,
+    wallet_id: Uuid,
+    listed: &[ObservedUtxo],
+) -> Result<Vec<UtxoRef>> {
+    let (hashes, indexes) = ref_columns(listed.iter().map(|output| &output.utxo))?;
+    let sql = format!(
+        "WITH listed AS ( \
+             SELECT * FROM unnest($2::bytea[], $3::int[]) AS l(tx_hash, output_index) \
+         ) \
+         SELECT u.tx_hash, u.output_index FROM cw_core.wallet_utxo u \
+         WHERE u.wallet_id = $1 AND {IDLE_ON_CHAIN} \
+           AND (u.tx_hash, u.output_index) NOT IN (SELECT tx_hash, output_index FROM listed) \
+         UNION ALL \
+         SELECT u.tx_hash, u.output_index FROM cw_core.wallet_utxo u \
+         WHERE u.wallet_id = $1 AND u.state = 'quarantined' \
+         UNION ALL \
+         SELECT u.tx_hash, u.output_index \
+         FROM listed JOIN cw_core.wallet_utxo u USING (tx_hash, output_index) \
+         WHERE u.wallet_id = $1 AND u.state = 'confirmed_spent' \
+           AND NOT EXISTS (SELECT 1 FROM cw_core.chain_attempt a WHERE {SPENDS_IT} AND {RECENT})"
+    );
+    let rows: Vec<(Vec<u8>, i32)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(wallet_id)
+        .bind(&hashes)
+        .bind(&indexes)
+        .fetch_all(pool)
+        .await?;
+    rows.iter()
+        .map(|(tx_hash, output_index)| {
+            Ok(UtxoRef {
+                tx_hash: tx_hash_from_bytes(tx_hash)?,
+                output_index: i32_to_output_index(*output_index)?,
+            })
+        })
+        .collect()
+}
+
+/// How long an output stays quarantined before "unspent" returns it to the pool. The
+/// chain also answers "unspent" while the spend that got it refused is still waiting in
+/// a mempool or has not been indexed yet; both settle within a few blocks.
+const QUARANTINE_HOLD: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Apply what the chain answered about disputed outputs: retire the spent ones, and
+/// return the unspent ones to the pool.
+///
+/// A settled attempt that lists an unspent one among its inputs is wrong about it, and the
+/// input is struck from the attempt. Left there, it would pass for proof that whichever
+/// transaction spends the output next conflicts with a settled one.
+async fn settle_disputed(
+    pool: &sqlx::PgPool,
+    wallet_id: Uuid,
+    spent: &HashMap<UtxoRef, bool>,
+) -> Result<()> {
+    let spendable = format!("({IDLE_ON_CHAIN} OR u.state = 'quarantined')");
+    let withheld = format!(
+        "((u.state = 'confirmed_spent' \
+           AND NOT EXISTS (SELECT 1 FROM cw_core.chain_attempt a WHERE {SPENDS_IT} AND {RECENT})) \
+          OR (u.state = 'quarantined' AND u.updated_at < now() - make_interval(secs => {})))",
+        QUARANTINE_HOLD.as_secs()
+    );
+    let mut tx = pool.begin().await?;
+    for (is_spent, state, only) in [
+        (true, UtxoState::ConfirmedSpent, spendable),
+        (false, UtxoState::Available, withheld),
+    ] {
+        let outputs = spent.iter().filter(|(_, spent)| **spent == is_spent);
+        let (hashes, indexes) = ref_columns(outputs.map(|(output, _)| output))?;
+        let sql = format!(
+            "UPDATE cw_core.wallet_utxo u SET state = $4, updated_at = now() \
+             FROM unnest($2::bytea[], $3::int[]) AS l(tx_hash, output_index) \
+             WHERE u.wallet_id = $1 AND u.tx_hash = l.tx_hash \
+               AND u.output_index = l.output_index AND {only}"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(wallet_id)
+            .bind(&hashes)
+            .bind(&indexes)
+            .bind(state)
+            .execute(&mut *tx)
+            .await?;
+        if state == UtxoState::Available {
+            let sql = format!(
+                "UPDATE cw_core.chain_attempt a \
+                 SET spent_inputs = COALESCE( \
+                       (SELECT jsonb_agg(i) FROM jsonb_array_elements(a.spent_inputs) i \
+                        WHERE (i->>'tx_hash', (i->>'index')::int) NOT IN ( \
+                              SELECT encode(l.tx_hash, 'hex'), l.output_index \
+                              FROM unnest($2::bytea[], $3::int[]) AS l(tx_hash, output_index))), \
+                       '[]') \
+                 WHERE a.status = 'confirmed' AND EXISTS ( \
+                       SELECT 1 FROM cw_core.wallet_utxo u \
+                       JOIN unnest($2::bytea[], $3::int[]) AS l(tx_hash, output_index) \
+                         USING (tx_hash, output_index) \
+                       WHERE u.wallet_id = $1 AND u.state = 'available' AND {SPENDS_IT})"
+            );
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(wallet_id)
+                .bind(&hashes)
+                .bind(&indexes)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Output references as the two array columns a query unnests.
+fn ref_columns<'a>(outputs: impl Iterator<Item = &'a UtxoRef>) -> Result<(Vec<Vec<u8>>, Vec<i32>)> {
+    let mut columns = (Vec::new(), Vec::new());
+    for output in outputs {
+        columns.0.push(output.tx_hash.to_vec());
+        columns.1.push(output_index_to_i32(output.output_index)?);
+    }
+    Ok(columns)
+}
+
+/// Take a listing of the wallet's address into the tracked set.
+///
+/// Inserts newly observed outputs (computing `canonical` per [`is_canonical`]) and
+/// brings the value and `canonical` of the tracked, still-`available` ones up to date with
+/// what this listing verified. It changes no state: a listing that still has an input a
+/// transaction of ours spends is merely behind. Returns how many rows were inserted.
 pub async fn ingest_snapshot(
     pool: &sqlx::PgPool,
     wallet_id: Uuid,
@@ -179,92 +354,57 @@ pub async fn ingest_snapshot(
 
     let mut inserted = 0u64;
     for output in observed {
-        // A pure-ADA output that vanished and reappeared, or that the chain still
-        // lists, must never overwrite a local row that has already advanced past
-        // `available`: the local pending/in-flight/confirmed state is
-        // authoritative. ON CONFLICT DO NOTHING keeps the row untouched, so a
-        // stale snapshot that still lists a `pending_spent` input cannot resurrect
-        // it to `available`.
+        // An output the chain still lists must never overwrite a local row that has
+        // already advanced past `available`: the local pending/in-flight/confirmed
+        // state is authoritative, so a stale snapshot that still lists a
+        // `pending_spent` input cannot resurrect it to `available`. Only what an idle,
+        // chain-sourced row says of its output follows the snapshot: an output never
+        // changes, but an earlier listing can have been wrong about it. Local change
+        // becomes canonical on confirmation, never on being listed.
         let canonical = is_canonical(output, &config.band);
-        let rows = sqlx::query(
-            "INSERT INTO cw_core.wallet_utxo \
+        let newly_tracked: Option<bool> = sqlx::query_scalar(
+            "INSERT INTO cw_core.wallet_utxo AS u \
                (wallet_id, tx_hash, output_index, lovelace, state, canonical, source) \
              VALUES ($1, $2, $3, $4, 'available', $5, 'snapshot') \
-             ON CONFLICT (wallet_id, tx_hash, output_index) DO NOTHING",
+             ON CONFLICT (wallet_id, tx_hash, output_index) DO UPDATE \
+               SET canonical = EXCLUDED.canonical, lovelace = EXCLUDED.lovelace, \
+                   updated_at = now() \
+               WHERE u.state = 'available' AND u.source = 'snapshot' \
+                 AND (u.canonical, u.lovelace) <> (EXCLUDED.canonical, EXCLUDED.lovelace) \
+             RETURNING (xmax = 0)",
         )
         .bind(wallet_id)
         .bind(output.utxo.tx_hash.as_slice())
         .bind(output_index_to_i32(output.utxo.output_index)?)
         .bind(lovelace_to_i64(output.lovelace)?)
         .bind(canonical)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        inserted += rows;
+        .fetch_optional(&mut *tx)
+        .await?;
+        inserted += u64::from(newly_tracked == Some(true));
     }
-
-    // Reconcile vanished outputs. An `available` row the chain listed before but
-    // no longer lists was spent out of band (by another deployment or a manual
-    // spend) and is confirmed gone; mark it `confirmed_spent` so the scheduler
-    // stops offering it. Two deliberate scope limits:
-    //
-    // - ONLY `available` rows: an `in_flight` row is held by a live lease and a
-    //   `pending_spent` row is the authoritative record of a spend this engine
-    //   made, neither of which a snapshot may override. A `pending_spent` input
-    //   the chain still lists (the spend has not confirmed yet) is left exactly
-    //   as it is.
-    // - ONLY rows known to have been on chain: a `snapshot`-sourced row was
-    //   observed on chain at insert, and a `change`-sourced row qualifies once
-    //   confirmation has promoted it (apply_confirmed_in_tx sets
-    //   `spendable_unconfirmed` unconditionally then, unlike `canonical`, which
-    //   stays false for out-of-band change — so `spendable_unconfirmed` is the
-    //   exact "has confirmed on chain" marker for local change). A change/minted
-    //   output recorded at submit but not yet confirmed was NEVER on chain, so a
-    //   snapshot taken in the broadcast->confirmation window is expected not to
-    //   list it; tombstoning it there would strand the wallet's own change and
-    //   starve replenish of the band-mid outputs it just minted. Such a row is
-    //   skipped until confirmation makes its absence meaningful (and if its
-    //   transaction is abandoned instead, tombstone_outputs_in_tx deletes it, so
-    //   nothing stays unreconcilable forever).
-    let present: Vec<(Vec<u8>, i32)> = observed
-        .iter()
-        .map(|o| {
-            Ok((
-                o.utxo.tx_hash.to_vec(),
-                output_index_to_i32(o.utxo.output_index)?,
-            ))
-        })
-        .collect::<Result<_>>()?;
-    let present_hashes: Vec<Vec<u8>> = present.iter().map(|(h, _)| h.clone()).collect();
-    let present_indexes: Vec<i32> = present.iter().map(|(_, i)| *i).collect();
-
-    sqlx::query(
-        "UPDATE cw_core.wallet_utxo \
-         SET state = 'confirmed_spent', updated_at = now() \
-         WHERE wallet_id = $1 \
-           AND state = 'available' \
-           AND (source = 'snapshot' OR spendable_unconfirmed) \
-           AND NOT EXISTS ( \
-             SELECT 1 FROM unnest($2::bytea[], $3::int[]) AS o(tx_hash, output_index) \
-             WHERE o.tx_hash = cw_core.wallet_utxo.tx_hash \
-               AND o.output_index = cw_core.wallet_utxo.output_index \
-           )",
-    )
-    .bind(wallet_id)
-    .bind(&present_hashes)
-    .bind(&present_indexes)
-    .execute(&mut *tx)
-    .await?;
 
     tx.commit().await?;
     Ok(inserted)
 }
 
-/// Claim one canonical, available UTxO for a wallet, flipping it to `in_flight`
-/// with the given fencing token and the configured lease duration.
+/// Whether the wallet takes on new spends, held to that until the transaction ends: a
+/// drain waits for it. So once the operator is told that the wallet is draining, no lease
+/// for new work is taken any more, whatever a worker saw before.
+async fn hold_active(tx: &mut sqlx::PgConnection, wallet_id: Uuid) -> Result<bool> {
+    let active: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM cw_core.operator_wallet WHERE id = $1 AND status = 'active' FOR SHARE",
+    )
+    .bind(wallet_id)
+    .fetch_optional(tx)
+    .await?;
+    Ok(active.is_some())
+}
+
+/// Claim one canonical, available UTxO of an active wallet for new work, flipping it to
+/// `in_flight` with the given fencing token and the configured lease duration.
 ///
-/// Returns `Ok(Some(lease))` on success or `Ok(None)` when the wallet has no
-/// canonical available UTxO to lease (the caller routes to another wallet or
+/// Returns `Ok(Some(lease))` on success or `Ok(None)` when the wallet is not active or has
+/// no canonical available UTxO to lease (the caller routes to another wallet or
 /// triggers a replenish). The `FOR UPDATE SKIP LOCKED` row pick means two
 /// concurrent claims on the same wallet take different rows.
 pub async fn claim(
@@ -273,8 +413,36 @@ pub async fn claim(
     lease_token: Uuid,
     config: &WalletConfig,
 ) -> Result<Option<UtxoLease>> {
-    let lease_secs = duration_to_secs(config.lease)?;
     let mut tx = pool.begin().await?;
+    if !hold_active(&mut tx, wallet_id).await? {
+        return Ok(None);
+    }
+    let lease = claim_in_tx(&mut tx, wallet_id, lease_token, config).await?;
+    tx.commit().await?;
+    Ok(lease)
+}
+
+/// Claim one canonical, available UTxO as [`claim`] does, for finishing what the wallet has
+/// begun: whatever its status, it still settles its own transactions.
+pub async fn claim_for_settlement(
+    pool: &sqlx::PgPool,
+    wallet_id: Uuid,
+    lease_token: Uuid,
+    config: &WalletConfig,
+) -> Result<Option<UtxoLease>> {
+    let mut tx = pool.begin().await?;
+    let lease = claim_in_tx(&mut tx, wallet_id, lease_token, config).await?;
+    tx.commit().await?;
+    Ok(lease)
+}
+
+async fn claim_in_tx(
+    tx: &mut sqlx::PgConnection,
+    wallet_id: Uuid,
+    lease_token: Uuid,
+    config: &WalletConfig,
+) -> Result<Option<UtxoLease>> {
+    let lease_secs = duration_to_secs(config.lease)?;
 
     // Lock one canonical available row so a concurrent claim on the same wallet
     // skips it (SKIP LOCKED) and takes the next one, then flip the locked row to
@@ -305,10 +473,8 @@ pub async fn claim(
     .bind(wallet_id)
     .bind(lease_token)
     .bind(lease_secs)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(tx)
     .await?;
-
-    tx.commit().await?;
 
     let Some(row) = row else {
         return Ok(None);
@@ -416,67 +582,80 @@ pub async fn claim_replacement(
     Ok(leases)
 }
 
-/// Lease one specific named, `available` UTxO to `in_flight` under a fresh
-/// fencing token and the configured expiry.
+/// The settled, free outputs no publish can spend: outside the band, at an index past
+/// the canonical cap, or not known to be plain. Grooming makes canonical ones of them.
+pub async fn ungroomed_outputs(pool: &sqlx::PgPool, wallet_id: Uuid) -> Result<HashSet<UtxoRef>> {
+    let sql = format!(
+        "SELECT u.tx_hash, u.output_index FROM cw_core.wallet_utxo u \
+         WHERE u.wallet_id = $1 AND {IDLE_ON_CHAIN} AND NOT u.canonical"
+    );
+    let rows: Vec<(Vec<u8>, i32)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(wallet_id)
+        .fetch_all(pool)
+        .await?;
+    rows.iter()
+        .map(|(tx_hash, index)| {
+            Ok(UtxoRef {
+                tx_hash: tx_hash_from_bytes(tx_hash)?,
+                output_index: i32_to_output_index(*index)?,
+            })
+        })
+        .collect()
+}
+
+/// Lease the named free outputs to `in_flight` under one fencing token, all or none.
 ///
-/// Unlike [`claim`], which picks any canonical available row, this leases a UTxO
-/// the caller names by reference and does not require it to be canonical: the
-/// replenisher leases an oversized (non-canonical) source it is about to split,
-/// so the source moves through the same `available -> in_flight -> pending_spent`
-/// state machine every other spend does. The row must be tracked and `available`;
-/// returns `Ok(None)` when it is absent or already past `available` (leased by
-/// another path, already spent), so a concurrent replenish cannot lease the same
-/// source twice.
-pub async fn claim_source(
+/// Unlike [`claim`], which picks any canonical output, this takes the ones the caller
+/// names and does not ask for them to be canonical: grooming spends those that are not.
+/// Returns `None` when the wallet is not active or one of them is not free any more.
+pub async fn claim_sources(
     pool: &sqlx::PgPool,
     wallet_id: Uuid,
-    source: UtxoRef,
+    sources: &[UtxoRef],
     lease_token: Uuid,
     config: &WalletConfig,
-) -> Result<Option<UtxoLease>> {
-    let lease_secs = duration_to_secs(config.lease)?;
-    let row = sqlx::query_as::<_, ClaimedRow>(
+) -> Result<Option<Vec<SpentInput>>> {
+    let (hashes, indexes) = ref_columns(sources.iter())?;
+    let mut tx = pool.begin().await?;
+    if !hold_active(&mut tx, wallet_id).await? {
+        return Ok(None);
+    }
+    let claimed = sqlx::query(
         "UPDATE cw_core.wallet_utxo \
          SET state = 'in_flight', \
              restore_state = NULL, \
              lease_token = $4, \
              lease_expires_at = now() + make_interval(secs => $5), \
              updated_at = now() \
-         WHERE wallet_id = $1 AND tx_hash = $2 AND output_index = $3 \
-           AND state = 'available' \
-         RETURNING tx_hash, output_index, lovelace, lease_expires_at",
+         WHERE wallet_id = $1 AND state = 'available' \
+           AND (tx_hash, output_index) IN (SELECT * FROM unnest($2::bytea[], $3::int[]))",
     )
     .bind(wallet_id)
-    .bind(source.tx_hash.as_slice())
-    .bind(output_index_to_i32(source.output_index)?)
+    .bind(hashes)
+    .bind(indexes)
     .bind(lease_token)
-    .bind(lease_secs)
-    .fetch_optional(pool)
-    .await?;
-
-    let Some(row) = row else {
+    .bind(duration_to_secs(config.lease)?)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if claimed != sources.len() as u64 {
+        tx.rollback().await?;
         return Ok(None);
-    };
-
-    Ok(Some(UtxoLease {
-        wallet_id,
-        utxo: UtxoRef {
-            tx_hash: tx_hash_from_bytes(&row.tx_hash)?,
-            output_index: i32_to_output_index(row.output_index)?,
-        },
-        lovelace: i64_to_lovelace(row.lovelace)?,
-        lease_token,
-        expires_at: row.lease_expires_at.ok_or_else(|| {
-            Error::Config("a claimed in_flight source must carry a lease expiry".to_string())
-        })?,
-    }))
+    }
+    tx.commit().await?;
+    Ok(Some(
+        sources
+            .iter()
+            .map(|&utxo| SpentInput { utxo, lease_token })
+            .collect(),
+    ))
 }
 
 /// Release a leased UTxO back to the state its lease must roll back to, fenced on
 /// the lease token.
 ///
 /// The lease holder calls this after an unambiguous submit failure once it has
-/// confirmed the input is still unspent. An ordinary claim/claim_source lease has
+/// confirmed the input is still unspent. An ordinary claim/claim_sources lease has
 /// no `restore_state`, so it returns to `available`; a cancelling replacement's
 /// re-leased input (`restore_state` recorded its prior spent state) returns to that
 /// reserved spent state, so a released replacement input never re-enters the free
@@ -576,10 +755,8 @@ pub async fn apply_submit_in_tx(
         // so the lease's rollback target is no longer meaningful: clear
         // `restore_state`. A replacement's borrowed input becomes a plain
         // `pending_spent` row exactly like a first-submit input; if THIS attempt
-        // later dies, only the chain-truth-proven restore_inputs_in_tx path (gated on
-        // a settlement-deep conflict or a deterministic reject) returns it to
-        // `available`, and the replacement-reject arm restores only the replacement's
-        // EXCLUSIVE inputs, leaving a shared original input reserved.
+        // later dies, it is let go only if no other attempt spends it, so an input
+        // shared with the original stays reserved.
         let advanced = sqlx::query(
             "UPDATE cw_core.wallet_utxo \
              SET state = 'pending_spent', restore_state = NULL, \
@@ -623,54 +800,42 @@ pub async fn apply_submit_in_tx(
     Ok(true)
 }
 
-/// Apply an accepted split's wallet-state effects within a caller-owned
-/// transaction: advance the leased source input to `pending_spent` (fenced on its
-/// lease token) and insert every minted band-mid output as an `available`,
-/// `source = 'change'` row that confirmation later promotes to canonical.
+/// Apply a split's wallet-state effects within a caller-owned transaction: advance every
+/// leased source to `pending_spent` (fenced on its lease token) and insert each minted
+/// output as an `available`, `source = 'change'` row that confirmation later promotes to
+/// canonical.
 ///
-/// Like [`apply_submit_in_tx`], this fences on the source's lease token and is
-/// all-or-nothing. The DML runs on the caller's transaction so the wallet writes
-/// commit atomically with the `chain_attempt` row the record-before-broadcast path
-/// writes before them (the lock order is attempt -> wallet for a split, which has no
-/// record). A crash can then never leave the split on chain but unrecorded: the
-/// signed bytes are durable in the attempt before they ever reach the wire.
+/// The writes commit with the `chain_attempt` row that records the split before it is
+/// broadcast (the lock order is attempt -> wallet for a split, which has no record), so a
+/// crash can never leave a split on chain but unrecorded.
 ///
-/// Returns `true` when the source was still the caller's lease (the fenced update
-/// advanced exactly the one row); `false` when the lease no longer matched, in
-/// which case the caller MUST roll the whole transaction back (this helper does not
-/// own it). The minted outputs land non-canonical and not spendable-unconfirmed, so
-/// neither the scheduler nor the replenisher builds on them until a confirmation
-/// promotes them.
+/// Returns `false` when one of the leases was no longer the caller's, in which case the
+/// caller MUST roll the whole transaction back. The minted outputs are neither canonical
+/// nor spendable until the confirmation, so nothing builds on them before it.
 pub async fn apply_split_in_tx(
     tx: &mut sqlx::PgConnection,
     wallet_id: Uuid,
-    spent: &SpentInput,
+    spent: &[SpentInput],
     minted: &[ChangeOutput],
 ) -> Result<bool> {
-    // The source spend is now durably recorded by the split attempt; clear any
-    // `restore_state` so the row is a plain `pending_spent` reservation (a split
-    // source is claimed from `available`, so this is normally already NULL, but the
-    // clear keeps the transition's post-state unambiguous).
-    let advanced = sqlx::query(
-        "UPDATE cw_core.wallet_utxo \
-         SET state = 'pending_spent', restore_state = NULL, \
-             lease_token = NULL, lease_expires_at = NULL, updated_at = now() \
-         WHERE wallet_id = $1 AND tx_hash = $2 AND output_index = $3 \
-           AND state = 'in_flight' AND lease_token = $4",
-    )
-    .bind(wallet_id)
-    .bind(spent.utxo.tx_hash.as_slice())
-    .bind(output_index_to_i32(spent.utxo.output_index)?)
-    .bind(spent.lease_token)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected()
-        == 1;
-
-    if !advanced {
-        // A stale lease: signal the caller to roll the whole transaction back
-        // rather than record a partial split.
-        return Ok(false);
+    for source in spent {
+        let advanced = sqlx::query(
+            "UPDATE cw_core.wallet_utxo \
+             SET state = 'pending_spent', restore_state = NULL, \
+                 lease_token = NULL, lease_expires_at = NULL, updated_at = now() \
+             WHERE wallet_id = $1 AND tx_hash = $2 AND output_index = $3 \
+               AND state = 'in_flight' AND lease_token = $4",
+        )
+        .bind(wallet_id)
+        .bind(source.utxo.tx_hash.as_slice())
+        .bind(output_index_to_i32(source.utxo.output_index)?)
+        .bind(source.lease_token)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if advanced != 1 {
+            return Ok(false);
+        }
     }
 
     for output in minted {
@@ -783,8 +948,7 @@ pub async fn apply_confirmed_in_tx(
                  updated_at = now() \
              WHERE wallet_id = $1 \
                AND tx_hash = $2 \
-               AND source = 'change' \
-               AND state = 'available'",
+               AND source = 'change'",
         )
         .bind(wallet_id)
         .bind(spend.spend_tx_hash.as_slice())
@@ -798,51 +962,95 @@ pub async fn apply_confirmed_in_tx(
     Ok(promoted)
 }
 
-/// Restore an abandoned transaction's inputs from spent back to `available`
-/// within a caller-owned transaction.
+/// Withdraw the unspent outputs a transaction made, when its block has been rolled back:
+/// they exist again only once it lands again. The inverse of what [`apply_confirmed_in_tx`]
+/// does for them, and like it for one that is leased at the moment too: the lease may be
+/// given back. Returns how many outputs were withdrawn.
+pub async fn withdraw_outputs_in_tx(
+    tx: &mut sqlx::PgConnection,
+    wallet_id: Uuid,
+    spend_tx_hash: [u8; 32],
+) -> Result<u64> {
+    let withdrawn = sqlx::query(
+        "UPDATE cw_core.wallet_utxo \
+         SET spendable_unconfirmed = false, canonical = false, updated_at = now() \
+         WHERE wallet_id = $1 AND tx_hash = $2 AND source = 'change'",
+    )
+    .bind(wallet_id)
+    .bind(spend_tx_hash.as_slice())
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    Ok(withdrawn)
+}
+
+/// Whether the wallet has outputs waiting for the chain to say if they are spent.
+pub async fn has_quarantined(pool: &sqlx::PgPool, wallet_id: Uuid) -> Result<bool> {
+    let quarantined: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM cw_core.wallet_utxo \
+                        WHERE wallet_id = $1 AND state = 'quarantined')",
+    )
+    .bind(wallet_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(quarantined)
+}
+
+/// Let go of the inputs of a transaction the node refused, within a caller-owned
+/// transaction: they become `quarantined`, and [`reconcile_with_chain`] settles what
+/// they are. The refusal itself does not say which input was at fault, if any was.
 ///
-/// This is the exact inverse of [`apply_confirmed_in_tx`]'s input promotion. When
-/// an attempt is provably dead (a confirmed conflicting transaction has spent one
-/// of its inputs and that conflicting spend has itself reached settlement depth),
-/// the inputs the dead transaction held but the winner did not consume are live
-/// again on the canonical chain and must return to the spendable pool. Each named
-/// reference flips from `pending_spent` or `confirmed_spent` back to `available`,
-/// clearing any lease fields, so the scheduler can offer it again.
+/// Like [`restore_inputs_in_tx`], it leaves those that another transaction spends.
+pub async fn quarantine_inputs_in_tx(
+    tx: &mut sqlx::PgConnection,
+    wallet_id: Uuid,
+    refs: &[UtxoRef],
+) -> Result<u64> {
+    free_inputs_in_tx(tx, wallet_id, refs, UtxoState::Quarantined).await
+}
+
+/// Return the inputs of a dead transaction to the pool, within a caller-owned transaction.
 ///
-/// The caller passes only the dead attempt's **exclusive** inputs: a reference the
-/// conflicting winner already spent stays `confirmed_spent` by the winner and must
-/// never be restored, so the caller excludes it from `refs`. This function does
-/// not consult any winner; it restores exactly the references it is given that are
-/// still in a spent state.
-///
-/// Returns how many rows were actually restored. Idempotent and safe to re-run: a
-/// reference already `available` (restored by a prior call, or never spent) does
-/// not match the `state IN ('pending_spent','confirmed_spent')` guard and is left
-/// untouched, so a second call over the same references restores nothing further.
-/// A reference for a different wallet or a transaction this wallet never spent
-/// matches no row and restores nothing.
+/// For one that a settled transaction conflicts with: the inputs the two do not share are
+/// unspent on chain. The caller has already marked its attempt `abandoned`. An input that
+/// is among those of any other attempt stays reserved: the settled transaction has spent
+/// it, or one that can still land will. So does one that is not in a spent state, which
+/// makes a second call free nothing. Returns how many inputs were freed.
 pub async fn restore_inputs_in_tx(
     tx: &mut sqlx::PgConnection,
     wallet_id: Uuid,
     refs: &[UtxoRef],
 ) -> Result<u64> {
-    let mut restored = 0u64;
-    for input in refs {
-        restored += sqlx::query(
-            "UPDATE cw_core.wallet_utxo \
-             SET state = 'available', restore_state = NULL, \
-                 lease_token = NULL, lease_expires_at = NULL, updated_at = now() \
-             WHERE wallet_id = $1 AND tx_hash = $2 AND output_index = $3 \
-               AND state IN ('pending_spent', 'confirmed_spent')",
-        )
+    free_inputs_in_tx(tx, wallet_id, refs, UtxoState::Available).await
+}
+
+/// Move the named inputs out of their spent state, clearing any lease fields, unless an
+/// attempt that is not dead spends them. Returns how many rows moved.
+async fn free_inputs_in_tx(
+    tx: &mut sqlx::PgConnection,
+    wallet_id: Uuid,
+    refs: &[UtxoRef],
+    state: UtxoState,
+) -> Result<u64> {
+    let (hashes, indexes) = ref_columns(refs.iter())?;
+    let sql = format!(
+        "UPDATE cw_core.wallet_utxo u \
+         SET state = $4, restore_state = NULL, \
+             lease_token = NULL, lease_expires_at = NULL, updated_at = now() \
+         FROM unnest($2::bytea[], $3::int[]) AS l(tx_hash, output_index) \
+         WHERE u.wallet_id = $1 AND u.tx_hash = l.tx_hash AND u.output_index = l.output_index \
+           AND u.state IN ('pending_spent', 'confirmed_spent') \
+           AND NOT EXISTS (SELECT 1 FROM cw_core.chain_attempt a WHERE {SPENDS_IT})"
+    );
+    let freed = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(wallet_id)
-        .bind(input.tx_hash.as_slice())
-        .bind(output_index_to_i32(input.output_index)?)
+        .bind(&hashes)
+        .bind(&indexes)
+        .bind(state)
         .execute(&mut *tx)
         .await?
         .rows_affected();
-    }
-    Ok(restored)
+    Ok(freed)
 }
 
 /// Tombstone the change/minted outputs a reorged-out transaction produced, within
@@ -982,12 +1190,19 @@ pub trait UtxoSource: Send + Sync {
         &self,
         address: &str,
     ) -> impl std::future::Future<Output = Result<Vec<ObservedUtxo>>> + Send;
+
+    /// Whether each named output has been spent. One the chain does not know is absent
+    /// from the answer: that is not evidence of anything.
+    fn spent_status(
+        &self,
+        outputs: &[UtxoRef],
+    ) -> impl std::future::Future<Output = Result<HashMap<UtxoRef, bool>>> + Send;
 }
 
 /// The Koios address-UTxO source.
 ///
 /// Reads `/address_utxos` from a Koios gateway, decoding each output into an
-/// [`ObservedUtxo`] (including whether it is pure ADA). The base URL is supplied
+/// [`ObservedUtxo`] (including whether it is plain). The base URL is supplied
 /// by the caller so network selection (and any operator base-URL override)
 /// stays in one place; the optional API key authenticates every request as
 /// `Authorization: Bearer`, matching the chain gateway and the
@@ -997,51 +1212,108 @@ pub struct KoiosUtxoSource {
     base_url: String,
     /// The optional API key, a deploy-time secret wiped on drop.
     api_key: Option<Zeroizing<String>>,
+    /// The request budget of the provider, which every caller of it shares.
+    egress: Arc<ProviderEgress>,
 }
 
 impl KoiosUtxoSource {
-    /// Build a source over a Koios base URL and an optional API key (`None`
-    /// stays on the keyless public tier).
+    /// Build a source over a Koios base URL, an optional API key (`None` stays on the
+    /// keyless public tier) and the budget its requests are taken from.
     ///
     /// Returns [`Error::ChainProvider`] if the TLS-backed client cannot be built
     /// (which only fails on a broken platform crypto backend).
-    pub fn new(base_url: impl Into<String>, api_key: Option<Zeroizing<String>>) -> Result<Self> {
+    pub fn new(
+        base_url: impl Into<String>,
+        api_key: Option<Zeroizing<String>>,
+        egress: Arc<ProviderEgress>,
+    ) -> Result<Self> {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(20))
             .build()
             .map_err(|e| Error::ChainProvider(format!("building HTTP client: {e}")))?;
-        Ok(Self {
-            client,
-            base_url: base_url.into(),
-            api_key,
-        })
+        Ok(Self::with_client(client, base_url, api_key, egress))
     }
 
-    /// Build a source over a caller-provided client, base URL, and optional API
-    /// key.
+    /// [`Self::new`] over a caller-provided client.
     #[must_use]
     pub fn with_client(
         client: reqwest::Client,
         base_url: impl Into<String>,
         api_key: Option<Zeroizing<String>>,
+        egress: Arc<ProviderEgress>,
     ) -> Self {
         Self {
             client,
             base_url: base_url.into(),
             api_key,
+            egress,
         }
     }
 }
 
-impl UtxoSource for KoiosUtxoSource {
-    async fn address_utxos(&self, address: &str) -> Result<Vec<ObservedUtxo>> {
-        // Koios returns one JSON row per UTxO at the address. We request only the
-        // columns the state machine needs; the response carries each output's
-        // origin tx id, index, lovelace value, and any native-asset list (whose
-        // emptiness decides pure-ADA).
-        let url = format!("{}/address_utxos", self.base_url);
-        let body = serde_json::json!({ "_addresses": [address] });
-        let mut request = self.client.post(&url).json(&body);
+/// Rows asked for per listing request: under the 1000 the public Koios instance caps
+/// an answer at, so a page shorter than this is the last one.
+const LISTING_PAGE: usize = 500;
+
+/// The Koios filter that keeps only outputs shown to carry nothing but ADA.
+const PLAIN_ONLY: &str = "&asset_list=eq.%5B%5D&reference_script=is.null";
+
+impl KoiosUtxoSource {
+    /// Every output at `address` that passes `filter`, page by page.
+    ///
+    /// Anyone can send outputs to the address, as many and as heavy as they pay for,
+    /// so a listing must not depend on either: it runs until a short page, and each
+    /// page starts after the last row of the one before, which an output spent in the
+    /// meantime does not shift. `_extended` makes Koios report the assets and the
+    /// script of an output; without it both are `null` whether or not the output has
+    /// them, and a row has a fixed size.
+    async fn list(&self, address: &str, extended: bool, filter: &str) -> Result<Vec<ObservedUtxo>> {
+        let body = serde_json::json!({ "_addresses": [address], "_extended": extended });
+        let listing = format!(
+            "/address_utxos?select=tx_hash,tx_index,value,asset_list,reference_script\
+             &order=tx_hash.asc,tx_index.asc&limit={LISTING_PAGE}{filter}"
+        );
+        let mut listed: Vec<ObservedUtxo> = Vec::new();
+        loop {
+            let last = listed.last().map(|output| output.utxo);
+            let after = last.map_or_else(String::new, |last| {
+                let hash = hex::encode(last.tx_hash);
+                let index = last.output_index;
+                format!("&or=(tx_hash.gt.{hash},and(tx_hash.eq.{hash},tx_index.gt.{index}))")
+            });
+            let rows: Vec<KoiosAddressUtxo> =
+                self.post(&format!("{listing}{after}"), &body).await?;
+            let is_last_page = rows.len() < LISTING_PAGE;
+            for row in rows {
+                let output = ObservedUtxo::try_from(row)?;
+                if last.is_some_and(|last| output.utxo <= last) {
+                    return Err(Error::ChainProvider(
+                        "Koios /address_utxos answered a page from its beginning again".into(),
+                    ));
+                }
+                listed.push(output);
+            }
+            if is_last_page {
+                return Ok(listed);
+            }
+        }
+    }
+
+    /// The lovelace held by every output at `address`, whatever else they carry.
+    pub async fn address_lovelace(&self, address: &str) -> Result<u128> {
+        let listed = self.list(address, false, "").await?;
+        Ok(listed.iter().map(|o| u128::from(o.lovelace)).sum())
+    }
+
+    /// POST a JSON body to a Koios path and decode the answer.
+    async fn post<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<T> {
+        self.egress.admit().await?;
+        let url = format!("{}{path}", self.base_url);
+        let mut request = self.client.post(&url).json(body);
         if let Some(key) = self.api_key.as_deref() {
             request = request.bearer_auth(key);
         }
@@ -1051,12 +1323,70 @@ impl UtxoSource for KoiosUtxoSource {
             .map_err(|e| Error::ChainProvider(format!("POST {url}: {e}")))?
             .error_for_status()
             .map_err(|e| Error::ChainProvider(format!("POST {url}: {e}")))?;
-        let rows: Vec<KoiosAddressUtxo> =
-            crate::http::read_capped_json(resp, crate::http::JSON_BODY_CEILING)
-                .await
-                .map_err(|e| Error::ChainProvider(format!("decoding {url}: {e}")))?;
-        rows.into_iter().map(ObservedUtxo::try_from).collect()
+        crate::http::read_capped_json(resp, crate::http::JSON_BODY_CEILING)
+            .await
+            .map_err(|e| Error::ChainProvider(format!("decoding {url}: {e}")))
     }
+}
+
+impl UtxoSource for KoiosUtxoSource {
+    async fn address_utxos(&self, address: &str) -> Result<Vec<ObservedUtxo>> {
+        // Koios sorts out the plain outputs itself, so what the others carry is never
+        // downloaded. An output that appears between the two listings waits for the
+        // next snapshot.
+        let mut listed = self.list(address, false, "").await?;
+        let plain: HashSet<UtxoRef> = self
+            .list(address, true, PLAIN_ONLY)
+            .await?
+            .into_iter()
+            .filter(|output| output.plain)
+            .map(|output| output.utxo)
+            .collect();
+        for output in &mut listed {
+            output.plain = plain.contains(&output.utxo);
+        }
+        Ok(listed)
+    }
+
+    async fn spent_status(&self, outputs: &[UtxoRef]) -> Result<HashMap<UtxoRef, bool>> {
+        #[derive(serde::Deserialize)]
+        struct Row {
+            tx_hash: String,
+            tx_index: u32,
+            is_spent: bool,
+        }
+        let mut status = HashMap::new();
+        for chunk in outputs.chunks(UTXO_REF_CHUNK) {
+            let names: Vec<String> = chunk
+                .iter()
+                .map(|output| format!("{}#{}", hex::encode(output.tx_hash), output.output_index))
+                .collect();
+            let body = serde_json::json!({ "_utxo_refs": names });
+            let path = "/utxo_info?select=tx_hash,tx_index,is_spent";
+            let rows: Vec<Row> = self.post(path, &body).await?;
+            for row in rows {
+                let output = UtxoRef {
+                    tx_hash: tx_hash_from_hex(&row.tx_hash)?,
+                    output_index: row.tx_index,
+                };
+                status.insert(output, row.is_spent);
+            }
+        }
+        Ok(status)
+    }
+}
+
+/// Output names per `/utxo_info` request: the most of up to 73 characters each that
+/// fit the 1 KiB body the keyless tier of Koios takes.
+const UTXO_REF_CHUNK: usize = 13;
+
+/// Decode a transaction id as Koios writes it.
+fn tx_hash_from_hex(tx_hash: &str) -> Result<[u8; 32]> {
+    let raw = hex::decode(tx_hash)
+        .map_err(|_| Error::ChainProvider(format!("invalid utxo tx_hash: {tx_hash}")))?;
+    raw.as_slice()
+        .try_into()
+        .map_err(|_| Error::ChainProvider(format!("utxo tx_hash is not 32 bytes: {tx_hash}")))
 }
 
 /// One row of a Koios `/address_utxos` response, limited to the fields the state
@@ -1067,29 +1397,29 @@ struct KoiosAddressUtxo {
     tx_index: u32,
     #[serde(deserialize_with = "de_u64_lenient")]
     value: u64,
-    /// The output's native assets. Koios sends an explicit JSON `null` (not an
-    /// absent field) for a pure-ADA output, so the list is deserialised leniently:
-    /// `null`, an absent field, and `[]` all mean no native assets.
-    #[serde(default, deserialize_with = "de_vec_lenient")]
-    asset_list: Vec<serde_json::Value>,
+    /// The output's native assets: `[]` when it has none. A `null` or an absent field
+    /// says only that Koios did not look them up.
+    #[serde(default)]
+    asset_list: Option<Vec<serde_json::Value>>,
+    /// The output's reference script: an explicit `null` when it has none, kept apart
+    /// from an absent field (`None`), which says nothing.
+    #[serde(default, deserialize_with = "de_present")]
+    reference_script: Option<serde_json::Value>,
 }
 
 impl TryFrom<KoiosAddressUtxo> for ObservedUtxo {
     type Error = Error;
 
     fn try_from(row: KoiosAddressUtxo) -> Result<Self> {
-        let raw = hex::decode(&row.tx_hash)
-            .map_err(|_| Error::ChainProvider(format!("invalid utxo tx_hash: {}", row.tx_hash)))?;
-        let tx_hash: [u8; 32] = raw.as_slice().try_into().map_err(|_| {
-            Error::ChainProvider(format!("utxo tx_hash is not 32 bytes: {}", row.tx_hash))
-        })?;
+        let no_assets = row.asset_list.is_some_and(|assets| assets.is_empty());
+        let no_script = row.reference_script.is_some_and(|script| script.is_null());
         Ok(ObservedUtxo {
             utxo: UtxoRef {
-                tx_hash,
+                tx_hash: tx_hash_from_hex(&row.tx_hash)?,
                 output_index: row.tx_index,
             },
             lovelace: row.value,
-            pure_ada: row.asset_list.is_empty(),
+            plain: no_assets && no_script,
         })
     }
 }
@@ -1116,18 +1446,14 @@ where
     }
 }
 
-/// Deserialize a list the provider may render as a JSON array OR as an explicit
-/// `null`. Koios sends `"asset_list": null` for a pure-ADA output rather than
-/// omitting the field or sending `[]`, so a plain `Vec` deserialize would fail on
-/// the `null`. A `null` (and an absent field, via `#[serde(default)]`) maps to an
-/// empty list; an array deserializes element-wise as usual.
-fn de_vec_lenient<'de, D, T>(deserializer: D) -> std::result::Result<Vec<T>, D::Error>
+/// Deserialize a field that is there, an explicit `null` included, as `Some`; an
+/// absent one is left to `#[serde(default)]`.
+fn de_present<'de, D>(deserializer: D) -> std::result::Result<Option<serde_json::Value>, D::Error>
 where
     D: serde::Deserializer<'de>,
-    T: serde::Deserialize<'de>,
 {
     use serde::Deserialize as _;
-    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
+    serde_json::Value::deserialize(deserializer).map(Some)
 }
 
 /// The row shape `claim`'s `UPDATE ... RETURNING` reads back.
@@ -1218,13 +1544,13 @@ mod tests {
         let band = band();
         let cfg = config();
         let _ = cfg;
-        let at = |lovelace: u64, output_index: u32, pure_ada: bool| ObservedUtxo {
+        let at = |lovelace: u64, output_index: u32, plain: bool| ObservedUtxo {
             utxo: UtxoRef {
                 tx_hash: [0u8; 32],
                 output_index,
             },
             lovelace,
-            pure_ada,
+            plain,
         };
         assert!(is_canonical(&at(band.mid, 0, true), &band));
         assert!(is_canonical(&at(band.min, 23, true), &band));
@@ -1251,62 +1577,51 @@ mod tests {
         assert!(tx_hash_from_bytes(&[0u8; 31]).is_err());
     }
 
-    /// Koios renders a pure-ADA output's `asset_list` as an explicit JSON `null`
-    /// (not an absent field, not `[]`) and its `value` as a quoted string. A row
-    /// in that exact shape must decode, with the `null` asset list classified as
-    /// pure ADA. This pins the live-response decoding the address ingest depends
-    /// on: a stricter `Vec` decode would reject the `null` and the ingest would
-    /// fail against the real provider.
-    #[test]
-    fn address_utxo_row_decodes_a_null_asset_list_as_pure_ada() {
-        let json = serde_json::json!({
+    /// A Koios row, in the shape `_extended` answers for an output that carries
+    /// nothing but ADA, with some of its fields replaced or (with `None`) left out.
+    fn koios_row(changes: &[(&str, Option<serde_json::Value>)]) -> ObservedUtxo {
+        let mut row = serde_json::json!({
             "tx_hash": "55c5274ba6fe2f3317a0ad604c2f0e6e219341de8287bee2b4360124ae80eb0e",
             "tx_index": 1,
             "value": "6000000",
-            "asset_list": null
+            "asset_list": [],
+            "reference_script": null,
         });
-        let row: KoiosAddressUtxo = serde_json::from_value(json).expect("decode null asset_list");
-        let observed = ObservedUtxo::try_from(row).expect("convert row");
+        let fields = row.as_object_mut().expect("object");
+        for (field, value) in changes {
+            match value {
+                Some(value) => fields.insert((*field).to_string(), value.clone()),
+                None => fields.remove(*field),
+            };
+        }
+        let row: KoiosAddressUtxo = serde_json::from_value(row).expect("decode the row");
+        ObservedUtxo::try_from(row).expect("convert the row")
+    }
+
+    #[test]
+    fn an_output_shown_to_carry_only_ada_is_plain() {
+        let observed = koios_row(&[]);
         assert_eq!(observed.lovelace, 6_000_000, "the quoted value decodes");
         assert_eq!(observed.utxo.output_index, 1);
-        assert!(
-            observed.pure_ada,
-            "a null asset_list is a pure-ADA output, never rejected as malformed"
-        );
+        assert!(observed.plain);
     }
 
-    /// A token-bearing output (a non-empty `asset_list`) is decoded as not pure
-    /// ADA, so the canonical predicate excludes it.
+    /// Tokens would have to be returned in the change, and a reference script costs an
+    /// extra fee; the builder accounts for neither.
     #[test]
-    fn address_utxo_row_with_assets_is_not_pure_ada() {
-        let json = serde_json::json!({
-            "tx_hash": "55c5274ba6fe2f3317a0ad604c2f0e6e219341de8287bee2b4360124ae80eb0e",
-            "tx_index": 0,
-            "value": 4_000_000u64,
-            "asset_list": [ { "policy_id": "ab", "quantity": "1" } ]
-        });
-        let row: KoiosAddressUtxo = serde_json::from_value(json).expect("decode asset list");
-        let observed = ObservedUtxo::try_from(row).expect("convert row");
-        assert!(
-            !observed.pure_ada,
-            "an output carrying native assets is not pure ADA"
-        );
+    fn an_output_with_tokens_or_a_reference_script_is_not_plain() {
+        let tokens = serde_json::json!([{ "policy_id": "ab", "quantity": "1" }]);
+        let script = serde_json::json!({ "hash": "cd", "size": 5951, "type": "plutusV2" });
+        assert!(!koios_row(&[("asset_list", Some(tokens))]).plain);
+        assert!(!koios_row(&[("reference_script", Some(script))]).plain);
     }
 
-    /// An absent `asset_list` field (older provider shape) still decodes, also as
-    /// pure ADA, so the lenient decode does not regress the omitted-field case.
+    /// Koios answers `null` for the assets of every output, token-bearing ones too,
+    /// when it did not look them up, so only an explicit empty list clears an output.
     #[test]
-    fn address_utxo_row_decodes_an_absent_asset_list_as_pure_ada() {
-        let json = serde_json::json!({
-            "tx_hash": "55c5274ba6fe2f3317a0ad604c2f0e6e219341de8287bee2b4360124ae80eb0e",
-            "tx_index": 2,
-            "value": "5000000"
-        });
-        let row: KoiosAddressUtxo = serde_json::from_value(json).expect("decode absent asset_list");
-        let observed = ObservedUtxo::try_from(row).expect("convert row");
-        assert!(
-            observed.pure_ada,
-            "an absent asset_list is a pure-ADA output"
-        );
+    fn an_output_whose_contents_were_not_reported_is_not_plain() {
+        assert!(!koios_row(&[("asset_list", Some(serde_json::Value::Null))]).plain);
+        assert!(!koios_row(&[("asset_list", None)]).plain);
+        assert!(!koios_row(&[("reference_script", None)]).plain);
     }
 }

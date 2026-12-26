@@ -3,6 +3,17 @@
 /// Convenience alias for results returned by the engine.
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Whether a statement failed on the named constraint or unique index, as opposed to
+/// any other database error.
+pub(crate) fn violates_constraint(err: &sqlx::Error, constraint: &str) -> bool {
+    matches!(err, sqlx::Error::Database(db) if db.constraint() == Some(constraint))
+}
+
+/// Whether a statement gave up because a lock was not granted within its `lock_timeout`.
+pub(crate) fn is_lock_timeout(err: &sqlx::Error) -> bool {
+    matches!(err, sqlx::Error::Database(db) if db.code().as_deref() == Some("55P03"))
+}
+
 /// Errors surfaced by the gateway engine.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]

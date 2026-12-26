@@ -29,7 +29,7 @@ use std::sync::Arc;
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use chrono::{Duration, Utc};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde_json::Value;
 use sha2::Sha256;
 use tower::ServiceExt;
@@ -37,6 +37,7 @@ use uuid::Uuid;
 
 use gateway_core::api::control::queries::webhook_health;
 use gateway_core::api::state::{ApiConfig, AppState, WebhookState};
+use gateway_core::page::Page;
 use gateway_core::testsupport::TestDb;
 use gateway_core::wallet::keyring::{UnlockedKeyring, WebhookWrapKey};
 use gateway_core::webhook::secret::SecretWrap;
@@ -161,6 +162,7 @@ async fn deliveries_list_carries_every_state_and_is_owner_scoped() {
     let endpoint = create_endpoint(&pool, &w, &new_endpoint(account_id))
         .await
         .expect("create endpoint")
+        .expect("below the limit")
         .id;
 
     let now = Utc::now();
@@ -168,10 +170,17 @@ async fn deliveries_list_carries_every_state_and_is_owner_scoped() {
     seed_delivery(&pool, endpoint, 2, "failed", 12, now).await;
     seed_delivery(&pool, endpoint, 3, "pending", 0, now).await;
 
-    let views = list_deliveries(&pool, EndpointScope::Account(account_id), endpoint, 50)
-        .await
-        .expect("list")
-        .expect("endpoint owned by account");
+    let views = list_deliveries(
+        &pool,
+        EndpointScope::Account(account_id),
+        endpoint,
+        None,
+        Page::first(50),
+    )
+    .await
+    .expect("list")
+    .expect("endpoint owned by account")
+    .rows;
     assert_eq!(views.len(), 3, "all three deliveries are listed");
     // Newest-first: the most recently inserted (seq 3) is first.
     assert_eq!(views[0].subject_seq, 3);
@@ -183,10 +192,16 @@ async fn deliveries_list_carries_every_state_and_is_owner_scoped() {
     // Another account never sees this endpoint's deliveries: it reads as absent,
     // identical to a non-existent endpoint.
     assert!(
-        list_deliveries(&pool, EndpointScope::Account(other_account), endpoint, 50)
-            .await
-            .expect("list other")
-            .is_none(),
+        list_deliveries(
+            &pool,
+            EndpointScope::Account(other_account),
+            endpoint,
+            None,
+            Page::first(50)
+        )
+        .await
+        .expect("list other")
+        .is_none(),
         "a foreign account's endpoint deliveries read as absent"
     );
     // A genuinely absent endpoint id is also None.
@@ -195,7 +210,8 @@ async fn deliveries_list_carries_every_state_and_is_owner_scoped() {
             &pool,
             EndpointScope::Account(account_id),
             Uuid::now_v7(),
-            50
+            None,
+            Page::first(50)
         )
         .await
         .expect("list missing")
@@ -221,6 +237,7 @@ async fn redrive_resets_schedule_but_preserves_attempts() {
     let endpoint = create_endpoint(&pool, &w, &new_endpoint(account_id))
         .await
         .expect("create endpoint")
+        .expect("below the limit")
         .id;
 
     // A failed dead-letter with a future next_attempt_at and a consumed attempt
@@ -282,6 +299,7 @@ async fn redrive_only_acts_on_a_failed_delivery() {
     let endpoint = create_endpoint(&pool, &w, &new_endpoint(account_id))
         .await
         .expect("create endpoint")
+        .expect("below the limit")
         .id;
 
     let now = Utc::now();
@@ -390,7 +408,8 @@ async fn rotation_window_dual_signs_then_commit_promotes_the_successor() {
     let account_id = seed_account(&pool, operator_id).await;
     let created = create_endpoint(&pool, &w, &new_endpoint(account_id))
         .await
-        .expect("create endpoint");
+        .expect("create endpoint")
+        .expect("below the limit");
     let primary = created.secret.clone().into_bytes();
 
     // Before any rotation: one fingerprint, no successor.
@@ -522,7 +541,8 @@ async fn commit_without_an_open_window_is_a_noop() {
     let account_id = seed_account(&pool, operator_id).await;
     let created = create_endpoint(&pool, &w, &new_endpoint(account_id))
         .await
-        .expect("create endpoint");
+        .expect("create endpoint")
+        .expect("below the limit");
     let original_secret = created.secret.clone().into_bytes();
 
     // No rotation is open: commit reports NotFound and leaves the secret intact, so a
@@ -601,7 +621,8 @@ async fn rotate_under_a_superseded_wrap_key_succeeds_and_seals_under_the_rows_ke
         .secret_wrap();
     let created = create_endpoint(&pool, &k1_wrap, &new_endpoint(account_id))
         .await
-        .expect("create endpoint under K1");
+        .expect("create endpoint under K1")
+        .expect("below the limit");
     let row_key: String =
         sqlx::query_scalar("SELECT wrap_key_id FROM cw_core.webhook_endpoint WHERE id = $1")
             .bind(created.id)
@@ -674,6 +695,7 @@ async fn health_summary_counts_dead_pending_and_oldest_pending_scoped_to_the_ope
     let endpoint = create_endpoint(&pool, &w, &new_endpoint(account_id))
         .await
         .expect("create endpoint")
+        .expect("below the limit")
         .id;
 
     // Two failed (dead) and three pending deliveries; one delivered (counts toward
@@ -690,9 +712,10 @@ async fn health_summary_counts_dead_pending_and_oldest_pending_scoped_to_the_ope
     seed_delivery(&pool, endpoint, 5, "pending", 1, due_later).await;
     seed_delivery(&pool, endpoint, 6, "pending", 2, due_latest).await;
 
-    let summaries = webhook_health(&pool, operator_id, 100)
+    let summaries = webhook_health(&pool, operator_id, Page::first(100))
         .await
-        .expect("health summary");
+        .expect("health summary")
+        .rows;
     let row = summaries
         .iter()
         .find(|s| s.endpoint_id == endpoint)
@@ -725,20 +748,23 @@ async fn health_summary_counts_dead_pending_and_oldest_pending_scoped_to_the_ope
     let other_endpoint = create_endpoint(&pool, &w, &new_endpoint(other_account))
         .await
         .expect("create other endpoint")
+        .expect("below the limit")
         .id;
     seed_delivery(&pool, other_endpoint, 1, "failed", 12, base).await;
 
-    let summaries = webhook_health(&pool, operator_id, 100)
+    let summaries = webhook_health(&pool, operator_id, Page::first(100))
         .await
-        .expect("health summary after foreign endpoint");
+        .expect("health summary after foreign endpoint")
+        .rows;
     assert!(
         summaries.iter().all(|s| s.endpoint_id != other_endpoint),
         "another operator's endpoint never leaks into this operator's health summary"
     );
     // The other operator sees only its own endpoint.
-    let other_summaries = webhook_health(&pool, other_operator, 100)
+    let other_summaries = webhook_health(&pool, other_operator, Page::first(100))
         .await
-        .expect("other operator health summary");
+        .expect("other operator health summary")
+        .rows;
     assert_eq!(other_summaries.len(), 1);
     assert_eq!(other_summaries[0].endpoint_id, other_endpoint);
     assert_eq!(other_summaries[0].dead_deliveries, 1);
@@ -842,6 +868,7 @@ async fn http_deliveries_redrive_and_rotation_lifecycle() {
     let endpoint = create_endpoint(&pool, &wrap(), &new_endpoint(account_id))
         .await
         .expect("create endpoint")
+        .expect("below the limit")
         .id;
     let secret = issue_key(&pool, account_id, &["webhooks:read", "webhooks:write"]).await;
 
@@ -864,6 +891,36 @@ async fn http_deliveries_redrive_and_rotation_lifecycle() {
     // The frozen body is not echoed; the webhook_id (the receiver's dedupe key) is.
     assert!(items[0].get("body").is_none());
     assert!(items.iter().all(|d| d["webhook_id"].as_str().is_some()));
+
+    // The failed one is behind the pending one, and can be asked for by its state.
+    let list = format!("/api/v1/webhooks/{endpoint}/deliveries");
+    let (_, first) = call(&router, get_auth(&format!("{list}?limit=1"), &secret)).await;
+    assert_eq!(first["items"][0]["state"], "pending");
+    assert_eq!(first["has_more"], true);
+    let next = format!(
+        "{list}?limit=1&cursor={}",
+        first["next_cursor"].as_str().expect("a cursor")
+    );
+    let failed_only = format!("{list}?state=failed");
+    for path in [&next, &failed_only] {
+        let (_, page) = call(&router, get_auth(path, &secret)).await;
+        assert_eq!(page["items"].as_array().map(Vec::len), Some(1), "{path}");
+        assert_eq!(page["items"][0]["id"], failed.to_string(), "{path}");
+        assert_eq!(page["has_more"], false, "{path}");
+        assert_eq!(page["next_cursor"], Value::Null, "{path}");
+    }
+    for (query, code, refused) in [
+        ("cursor=nowhere", "invalid-cursor", StatusCode::BAD_REQUEST),
+        (
+            "state=lost",
+            "validation-failed",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let (status, body) = call(&router, get_auth(&format!("{list}?{query}"), &secret)).await;
+        assert_eq!(status, refused, "{query}");
+        assert_eq!(body["code"], code, "{query}");
+    }
 
     // The per-account subscription list carries the dead-delivery count inline, so a
     // subscriber sees the failure population without scanning the deliveries list.
@@ -986,6 +1043,7 @@ async fn http_operator_routes_enforce_scopes() {
     let endpoint = create_endpoint(&pool, &wrap(), &new_endpoint(account_id))
         .await
         .expect("create endpoint")
+        .expect("below the limit")
         .id;
 
     // A write-only key cannot list deliveries (needs read).
@@ -1040,6 +1098,7 @@ async fn http_control_health_is_operator_scoped() {
     let endpoint = create_endpoint(&pool, &wrap(), &new_endpoint(account_id))
         .await
         .expect("create endpoint")
+        .expect("below the limit")
         .id;
     let now = Utc::now();
     seed_delivery(&pool, endpoint, 1, "failed", 12, now).await;

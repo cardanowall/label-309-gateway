@@ -140,25 +140,51 @@ the wallet maintenance and replenish loops continuously groom the wallet into
 **canonical UTxOs**: outputs whose value falls inside the configured
 `[band]`, minted at the band's `mid` value. Each publish leases exactly one
 canonical UTxO (for at most `lease_secs`; a reaper reclaims leases whose
-holder died), spends it as the fee input, and returns change the grooming
-loop folds back into fresh canonical outputs.
+holder died), spends it as the fee input, and returns the change, which pays
+for the next publish while it stays inside the band.
+
+Change that shrank below the band pays for nothing by itself. When the wallet
+is short of canonical UTxOs, the loop sends a transaction to the wallet's own
+address that splits a large deposit, merges the small change, or does both. It
+costs one ordinary network fee, paid by the wallet and not by a customer;
+`gateway admin wallet list` shows the sum of these fees (`split_fees`), what
+the wallet holds (`lovelace`) and how much of it a publish can spend right away
+(`canonical_lovelace`). Less than about one `mid` plus 2 ADA in all is too
+little to make a canonical UTxO of: it stays until the next deposit. A draining
+wallet is left alone.
+
+Send plain ADA. An output that also holds native tokens, or a reference
+script, is never spent, split or merged by the gateway: it stays at the address, and
+the ADA in it does not fund publishes. Strangers can send such outputs too;
+they do no harm.
+
+Spend from the wallet through the gateway only. If its key signs a transaction
+elsewhere and that takes an input of a publish still on its way, the publish can
+never land, and the gateway has no proof of it: the customer stays charged until
+you give the money back (see 8.3). To take the funds out, drain the wallet
+first and wait until its status is `retired`.
 
 The band exists so that **fees are exact, not estimated**. The band's
 endpoints must share a CBOR integer width and must leave room for a change
 output under the largest record the deployment accepts; at boot the binary
-certifies the band is _fee-shape-stable_ against every size in
-`fee_shape_record_sizes` under the live protocol parameters, and refuses to
-start otherwise. The practical consequences:
+certifies the band is _fee-shape-stable_ against the largest record it quotes
+and every size in `fee_shape_record_sizes` under the live protocol parameters,
+and refuses to start otherwise. The practical consequences:
 
-- If you raise the maximum record size you accept, extend
-  `fee_shape_record_sizes` to cover it — otherwise a record larger than the
-  certified spread could produce a fee the quote did not predict.
 - `min_canonical_count` is the per-wallet concurrency floor: publishes queue
   when no canonical UTxO is free, so a wallet serving many concurrent
   publishes needs a higher count (and enough ADA to back it).
+- One wallet sends one transaction at a time, and the change is spendable again
+  only once the transaction has confirmed, about five minutes later. For more
+  load than that allows, register more wallets: a publish goes to any that is
+  free.
 - A wallet running dry of groomable ADA stops replenishing; the symptom is
   publishes queueing on the lease. Watch the wallet statistics
   (`gateway admin wallet list` / `GET /control/v1/wallets`).
+- A publish waits for a wallet for up to an hour and is then refunded. After
+  ten minutes the gateway logs a warning, "publishes are waiting for a wallet
+  that can take them", with the operator and the number of publishes: top up
+  the wallet or register another one.
 
 ### 2.2 AR → winc: the storage top-up rail
 
@@ -198,12 +224,18 @@ backend. What the call does, and the guarantees it gives:
   transfer. Only a new key creates a new conversion (a 201). Reusing a key
   with a different amount or source is refused.
 - A broadcast or registration failure is recorded on the returned journal
-  record and is retried **forward** with
-  `gateway admin storage top-up-register <topup_id>`
-  (`POST /control/v1/storage/top-ups/{topup_id}/register`), which
-  re-broadcasts the persisted, byte-identical transaction and re-registers the
-  same id. It never re-signs — a re-sign would mint a second transfer and move
-  the funds twice. The journal (`gateway admin storage top-ups`, or
+  record, and the winc reconcile loop takes the conversion **forward** with
+  every pass until the credit has landed: it broadcasts the persisted,
+  byte-identical transaction when the network does not know it, and registers
+  the same id. It never re-signs — a re-sign would mint a second transfer and
+  move the funds twice. `gateway admin storage top-up-register <topup_id>`
+  (`POST /control/v1/storage/top-ups/{topup_id}/register`) does the same at
+  once.
+- A transfer that neither the network nor the payment service knows a day after
+  it was signed can no longer be mined, and the conversion becomes `expired`.
+  Its AR should still be in the funding wallet: check the balance, then start
+  another conversion with a new key.
+- The journal (`gateway admin storage top-ups`, or
   `GET /control/v1/storage/top-ups`, newest first) is the audit trail for
   every conversion.
 
@@ -214,11 +246,14 @@ free window may be refused as unfunded; that is expected, not a fault.
 
 Two safety knobs ride the believed-winc balance:
 
-- `winc_safety_floor` — uploads are refused when the believed balance is
-  below this. Zero (the default) refuses only a truly unfunded source; set a
-  positive floor to keep a reserve that in-flight uploads can settle against.
+- `winc_safety_floor` — an upload is refused when its price at the provider
+  would bring the believed balance below this. The price is read together with
+  the balance, and an upload is charged what its receipt names. Zero (the
+  default) lets the balance be spent to the end; a positive floor keeps a
+  reserve.
 - `winc_drift_alert_threshold` — the reconcile loop alerts when the live
-  provider balance differs from the believed balance by more than this, i.e.
+  provider balance differs from the believed balance, uploads under way aside,
+  by more than this, i.e.
   the balance moved in a way the gateway's own charges do not explain (a
   shared key being drawn elsewhere, or a provider-side adjustment).
 
@@ -226,8 +261,8 @@ Visibility: `gateway admin storage operator-balance`
 (`GET /control/v1/storage/operator-balance`) is a **live** provider read
 (on-chain AR per funding wallet, live winc on Turbo) for an explicit operator
 refresh; `gateway admin storage funding` (`GET /control/v1/storage/funding`)
-is the cached cross-source roll-up (believed winc, provider-reported fundable
-bytes, stale-source count) and makes no provider call. The admin console's
+is the cached cross-source roll-up (believed winc, the bytes it pays for,
+stale-source count) and makes no provider call. The admin console's
 Storage tab surfaces both.
 
 ### 2.3 The free storage window
@@ -254,6 +289,11 @@ and vice versa).
 | **Account token**  | 1 h (config.) / until revoked  | `POST /control/v1/accounts/{id}/token`                  | The data plane, as that account, with exactly the scopes named at mint.                                                            |
 | **API key**        | until revoked                  | `POST /control/v1/accounts/{id}/keys`                   | The data plane, as that account, with exactly the scopes granted at creation.                                                      |
 
+An account's own credential reads its usage on the control plane with
+`account:read` and issues or manages credentials there with `keys:manage`, never
+broader than itself. Leave `keys:manage` out of a token you hand to a client:
+with it, an hour-long token issues a key that lasts.
+
 Account tokens are the bridge a wrapper service uses for its own end users:
 the wrapper's backend holds the operator credential, mints a short-lived
 account token per user session, and hands only that token to the client. API
@@ -267,9 +307,14 @@ records the credential that minted it, and a token authenticates only while
 its whole mint lineage is un-revoked — so revoking a root credential
 instantly kills the operator tokens it minted and the account tokens minted
 beneath them, and revoking one operator token kills the account tokens minted
-under just that token. Expiry is not part of the chain: an ancestor lapsing
-naturally never invalidates a still-live child. See §8.1 for the rotation and
-targeted-revocation runbook.
+under just that token. An API key is not part of a lineage: it belongs to the
+account and outlives the credential it was issued with. After a leak, look for
+the keys that credential issued (`issued_by` in `gateway admin key list`) and
+revoke those too. Expiry is not part of the chain: an ancestor lapsing
+naturally never invalidates a still-live child. An event stream that is open
+when its credential is revoked or expires, or when its account is disabled,
+sends no further event and closes within 35 seconds. See §8.1 for the rotation
+and targeted-revocation runbook.
 
 ### 3.1 Scopes
 
@@ -286,6 +331,7 @@ credential. The core scopes and what each actually gates:
 | `account:read`   | `GET /account/balance`, `GET /account/ledger`, and the balance SSE stream.                                                                                        |
 | `webhooks:read`  | Listing and reading the account's webhook subscriptions and their deliveries.                                                                                     |
 | `webhooks:write` | Creating, patching, deleting subscriptions; retrying deliveries; rotating signing secrets.                                                                        |
+| `keys:manage`    | The self-service side of the control plane: issuing an account token or an API key for the account, and listing, relabeling, and revoking its keys.               |
 | `billing:read`   | Reserved in the registry for vendor billing surfaces; gates no engine route today.                                                                                |
 
 A vendor may register additional scope rows and enforce them in its own
@@ -299,18 +345,28 @@ ownership projection. A bearer, when present, must still be valid and scoped
 the records index a public good rather than a per-tenant view.
 
 Anonymous does not mean unmetered: callers with no bearer meter against a
-per-client-address budget (`[http] anon_rate_limit_per_min`, default 120/min
-with the limiter's usual 2x burst), keyed on the hashed socket peer address —
-never a forgeable `X-Forwarded-For`. Behind a reverse proxy every anonymous
+per-client-address budget (`[http] anon_rate_limit_per_min`, default 120 a
+minute in the long run, and twice that in one burst), keyed on the hashed
+socket peer address — never a forgeable `X-Forwarded-For`. Behind a reverse proxy every anonymous
 caller shares the proxy's address and therefore one pooled budget; size the
 knob for that aggregate. The reads themselves run under a server-side
 statement timeout, so a pathological filter is killed rather than left pinning
 a database backend.
 
+The gateway opens at most 36 database connections: 16 for the background plane, 16 for the
+data plane and 4 for the control plane, so that none can use up what another needs. They show
+in `pg_stat_activity` as `gateway background`, `gateway data` and `gateway control`. A lock
+that outlives a transaction has a connection of its own, on top of these: one for each job
+that publishes from a wallet or is waiting to, one for the chain scan and one for the daily
+maintenance. Leave room for them in `max_connections`.
+
+A stop (`SIGTERM` or `SIGINT`) gives the jobs and requests under way 30 seconds to end; let
+whatever stops the process wait longer than that. A second signal ends it at once.
+
 ### 3.2 Abuse bounds on long-lived and slow requests
 
-Two bounds sit beside the per-request rate limits, because neither abuse is a
-request-rate problem:
+Three bounds sit beside the per-request rate limits, because none of these
+abuses is a request-rate problem:
 
 - **Live SSE streams are capped** (`[http] sse_max_streams`, default 1024
   instance-wide; `sse_max_streams_per_account`, default 32). A stream is
@@ -324,7 +380,20 @@ request_timeout_secs`, default 30): a drip-fed body or a wedged handler is
   The streaming surfaces — both SSE streams, the single-shot upload, the chunk
   PUT, and session `complete` — are exempt: they are long-running by design
   and carry their own bounds (the stream caps above; the upload byte ceilings
-  and the storage `upload_timeout`).
+  and `[storage] upload_timeout_secs`, how long a send to the storage provider may
+  go without progress).
+- **The staging disk is guarded** (`[storage]`), because uploads land on it
+  before they are paid for and it is often the database's disk too:
+  - `min_free_disk_bytes` (default 5 GiB): while an upload would leave less than
+    this free, it is refused with a `503`. Uploads already begun keep what they
+    sent and go on once there is room. The log says `staging disk is short of
+space` when it starts and `staging disk has room again` when it ends.
+  - `max_staged_bytes_per_account` (default 64 GiB): what one account may have in
+    its open upload sessions, by the sizes they declared, and separately in the
+    single-call uploads one instance is receiving. Beyond it the answer is a
+    `429`.
+  - `upload_idle_timeout_secs` (default 120): an upload that sends nothing for
+    this long is cut off. A slow one is not: any byte starts the wait anew.
 
 ## 4. Money semantics
 
@@ -335,16 +404,21 @@ there is no out-of-band balance write.
 ### 4.1 The spend path: quote → publish → (auto-refund)
 
 1. `POST /api/v1/poe/quote` prices a publish — network fee from the FX
-   snapshot (or the static rate), storage from the per-byte rate, your margin
-   on top — and locks it for 15 minutes under a `quote_id`. Quoting reads
-   only cached pricing rows; it never calls an external oracle.
-2. `POST /api/v1/poe/publish` debits the quoted amount and runs the chain
-   pipeline. Overdraft is refused — a publish an account cannot afford never
-   starts.
-3. Uploads are charged per byte at upload time (over the free window),
-   independent of the publish debit.
+   snapshot (or, on a test network, `[static_rates]`), storage from the per-byte rate, your margin
+   on each — and locks the publish part for 15 minutes under a `quote_id`.
+   Quoting reads only cached pricing rows; it never calls an external oracle.
+2. An upload is charged when its bytes are stored: every byte beyond the free
+   window of the file at the per-byte rate, plus your margin. It is charged by
+   the bytes that arrived, whatever the quote was asked for, so the storage
+   line of a quote is a forecast. The charge is final: the bytes stay stored
+   whether or not a record ever refers to them, and the same account can publish
+   under their URI at any later time without paying for them again.
+3. `POST /api/v1/poe/publish` debits the network fee plus your margin on it, as
+   quoted, and runs the chain pipeline. Overdraft is refused — a publish an
+   account cannot afford never starts.
 4. If a publish fails **permanently** (the chain pipeline exhausts its
-   options), the engine reverses the debit itself with a refund ledger entry.
+   options), the engine reverses the publish debit itself with a refund ledger
+   entry. What the uploads were charged stays: the bytes are stored.
    The operator does not reconcile failed publishes by hand, and a wrapper's
    UX can treat the ledger as truth.
 
@@ -362,11 +436,11 @@ non-overdrawing kind, one that would drive the balance negative is refused.
 Two properties make adjustments safe to drive from an at-least-once billing
 pipeline:
 
-- **Idempotency.** Pass the originating event's id as `ref` (e.g. the
-  payment id). The entry is keyed on (kind, ref), so a redelivered webhook or
-  a retried job applies the credit exactly once. Omit `ref` and a fresh
-  per-call ref is minted — fine for a one-off manual grant, wrong for
-  anything automated.
+- **Idempotency.** Each adjustment names the event behind it in `ref` (e.g. the
+  payment id). The entry is keyed on (kind, ref), so a redelivered webhook, a
+  retried job or a command repeated after a lost answer applies the credit
+  exactly once. A manual grant has no event of its own: name it yourself
+  (`goodwill-2026-04-02`).
 - **The adjustment cap.** `adjustment_cap_usd_micros` (default $10,000)
   bounds the absolute size of a single adjustment. It is a blast-radius
   limit, not a business rule: a fat-fingered `amount_usd_micros` (entering
@@ -383,7 +457,8 @@ entry, so the ledger always says _why_ a balance moved.
 
 ### 4.3 Margins
 
-Quotes are priced as cost of goods plus a markup. `margin_pct` in `[http]` is
+A publish and an upload are each charged their cost plus a markup, and the
+account's ledger shows both parts of either debit. `margin_pct` in `[http]` is
 the operator default; `gateway admin account margin set <account_id>
 <margin_pct>` (`PUT /control/v1/accounts/{account_id}/margin`) sets a per-account
 override, and `gateway admin account margin unset <account_id>` (`DELETE`)
@@ -410,8 +485,8 @@ the optional secondary is **Blockfrost**.
   the URL **must** serve this deployment's network. The gateway cannot verify
   that cheaply (a Koios `/tip` carries no network identifier); on a mismatch
   the index scans the wrong chain while submits are deterministically
-  rejected by the nodes — each rejected publish is abandoned and
-  auto-refunded, so users are made whole, but the service is effectively
+  rejected by the nodes — each publish is tried on a few inputs, abandoned
+  and auto-refunded, so users are made whole, but the service is effectively
   down.
 - **Blockfrost failover** (`GATEWAY_BLOCKFROST_PROJECT_ID(_FILE)` or `[chain]
 blockfrost_project_id_path`): with a project id configured, a Koios rate
@@ -435,21 +510,37 @@ its own activity) and the **operator firehose** on the control plane
 (`/control/v1/webhooks`, every event on the instance — the feed a wrapper
 builds its read-models from). Both seal their signing secrets at rest under
 the keyring's webhook-wrap key; a keyring without one reports the feature
-unavailable on both planes.
+unavailable on both planes. An account, or an operator, has room for 20
+subscriptions.
 
 The published event vocabulary (the same names the SSE streams use):
 `poe_status_changed`, `cardano_submission_failed`, `balance_changed`,
-`storage_upload_failed`, `poe_refund_intent`, `storage_refund_intent`, and
-`webhook_endpoint_disabled`. Refund-intent events are operator-only — they
-drive billing hooks and never reach an account subscription.
+`storage_upload_failed`, `poe_refund_intent`, `storage_credit_low`,
+`storage_credit_drift`, `storage_upload_stuck` and
+`webhook_endpoint_disabled`. The refund intent and the three storage alerts are
+operator-only and never reach an account subscription:
+
+- `storage_credit_low`: the credit of a funding source is at the safety floor or
+  below it, and uploads are about to be refused. Sent when it gets there and once
+  a day while it stays.
+- `storage_credit_drift`: the credit at the provider moved by more than the
+  gateway's own uploads explain.
+- `storage_upload_stuck`: an upload is still neither stored nor given up on
+  (section 8.4).
 
 Operational facts:
 
 - **Signing.** Every delivery carries
   `Webhook-Signature: t=<unix>,v1=<hex>` — an HMAC-SHA256 over
-  `"{timestamp}.{body}"` per active secret — plus `Webhook-Id` (the dedupe
-  key, stable across redeliveries) and `Webhook-Timestamp` (re-stamped fresh
-  on each send so the receiver's tolerance window passes).
+  `"{id}.{timestamp}.{body}"` per active secret — plus `Webhook-Id` (the
+  dedupe key, stable across redeliveries) and `Webhook-Timestamp` (re-stamped
+  fresh on each send so the receiver's tolerance window passes). `{id}` and
+  `{timestamp}` are the values of these two headers, and `{body}` is the body
+  as it came, not parsed and written out again. The HMAC key is the secret as
+  it was shown, `whsec_` included. To check a verifier: with the secret
+  `whsec_example`, the id `evt-1`, the timestamp `1733600000` and the body
+  `{"type":"balance_changed"}`, `v1` is
+  `5c278bd40c23593f9bfa8b4000e599b3099fd5ce6a5e05005faa6539ead58553`.
 - **Secret rotation is two-phase.** `POST …/{id}/rotate-secret` mints a
   successor secret and returns its plaintext exactly once; while the window
   is open every delivery is dual-signed (one `v1` per active secret), so a
@@ -457,13 +548,26 @@ Operational facts:
 …/rotate-secret/commit` promotes the successor. The commit is explicit —
   never automatic on first success — so a multi-instance receiver is not cut
   over before all of its instances are ready.
-- **Delivery health.** Failed deliveries land in the dead-letter view
-  (`gateway admin webhook deliveries <id>`) and can be redriven
-  (`gateway admin webhook delivery-retry <id> <delivery_id>`). A flapping
-  endpoint is auto-disabled by the delivery worker, announced by
-  `webhook_endpoint_disabled`. `gateway admin webhook health`
+- **Delivery health.** An endpoint gets one request at a time, and the events
+  of a subject (a record, an account) in order. A failed delivery is tried up
+  to 12 times over some hours; after three failures in a row the endpoint is
+  probed with one request at a time, at most five minutes apart, until
+  something gets through. Deliveries that ran out of attempts land in the
+  dead-letter view (`gateway admin webhook deliveries <id>`) and can be redriven
+  (`gateway admin webhook delivery-retry <id> <delivery_id>`). An endpoint that
+  exhausts 20 deliveries in a row, or keeps failing for 72 hours, is disabled,
+  announced by `webhook_endpoint_disabled` with its `endpoint_id` and the
+  `reason`; setting it to `active` again gives it a fresh start.
+  `gateway admin webhook health`
   (`GET /control/v1/webhooks/health`) summarizes delivery health across the
   operator's subscriptions — put it on a dashboard.
+- **A secret that cannot be read.** When the keyring does not hold the key an
+  endpoint's secret is wrapped with, or the secret does not open under it, its
+  deliveries wait and the log says `a webhook delivery cannot be signed` with
+  the `endpoint_id` and `wrap_key_id`. Give the instance the keyring that has
+  the key. After 72 hours the endpoint is disabled with the reason
+  `signing_unavailable`; if the key is lost, delete the subscription and
+  register it again.
 - **Egress posture.** Registration and delivery share one URL-safety
   configuration: HTTPS-only targets and the loopback/private-range block,
   both always on by default. The two opt-outs are independent axes:
@@ -499,10 +603,17 @@ wallet register` the new address → fund it → `gateway admin wallet drain
   work settles. Keep the old key in the keyring until its address is empty —
   remember there is no sweep path, so move remaining ADA with the drain +
   natural spend-down, or reclaim it manually from the decrypted key.
+  `gateway keyring remove` deletes the key for good and checks no balance.
 - **Arweave funding source**: `gateway keyring add-arweave` → restart →
-  register the new source → top it up → `gateway admin storage source drain
-<source_id>` on the old one. A draining source takes no new charges; in-flight
-  uploads settle by source id and are never stranded.
+  register the new source → top it up and wait until `gateway admin storage
+sources` shows its credit → `gateway admin storage source transfer
+<old-source-id> <new-source-id>` → `gateway admin storage source drain
+<old-source-id>`. Uploads draw from the old source until the transfer and from
+  the new one after it, without a pause in between. Until you drain the old
+  source you can transfer back; draining is final. A source that uploads still
+  draw from (`live_grants` in the list) cannot be drained. In-flight uploads
+  settle by source id, so keep the old key in the keyring until the list shows
+  `unsettled_uploads=0` for the drained source.
 - **Webhook-wrap key**: `gateway keyring add-webhook-wrap` — the newest
   wrap entry is the active one, so adding a key _is_ the rotation. Existing
   sealed secrets still open under the older entry; remove it only after
@@ -510,19 +621,27 @@ wallet register` the new address → fund it → `gateway admin wallet drain
 - **Keyring passphrase**: `gateway keyring change-passphrase`, then update
   the deployed passphrase secret and restart. The ciphertext changes;
   refresh your offline backup.
-- **Operator root secret**: `gateway admin credential rotate-root` (or `POST
-/control/v1/operator/root/rotate`, presenting the root). One transaction
-  revokes the presented root and mints its successor, printed exactly once —
-  you are never left rootless, and a revoked root can never mint its own
-  replacement. Revocation cascades through the mint lineage instantly: every
-  operator token minted from the old root, and every account token minted
-  beneath those, stops authenticating the moment the rotation commits. API
-  keys are **not** touched — they are account-owned data-plane credentials,
-  not derivations of control-plane authority. After rotating, mint fresh
-  operator tokens from the new root and update wherever your automation
-  stores them. For a suspected leak: rotate first (the kill switch), then
-  read the audit trail (`gateway admin audit tail`) for what the old
-  credential chain did while exposed.
+- **Operator root secret**, in two steps:
+  1. `gateway admin credential rotate-root` (or `POST
+/control/v1/operator/root/rotate`), presenting the root, mints its successor
+     and prints the secret exactly once. Both roots work now. If the answer
+     never reaches you, run it again: that revokes the successor you did not get.
+  2. Put the new secret wherever your automation keeps the old one, then present
+     the **new** root to `gateway admin credential rotate-root-commit` (`POST
+/control/v1/operator/root/rotate/commit`). The old root is revoked, and with
+     it every operator token minted from it and every account token minted
+     beneath those. API keys are **not** touched: they are account-owned
+     data-plane credentials, not derivations of control-plane authority.
+
+  For a suspected leak do both steps at once, since the leaked root works until
+  the second one, then read the audit trail (`gateway admin audit tail`) for what
+  the old credential chain did while exposed.
+
+- **A root secret nobody has any more** (or one that somebody else rotated):
+  `gateway operator reset-root`, run where the gateway's configuration and
+  database are, like `operator bootstrap`. It revokes every root of the operator
+  with all the tokens minted from them, and prints a new one. Name the operator
+  with `--operator-id` when there is more than one.
 - **A single leaked token**: `gateway admin token revoke <token_id>` kills
   one operator or account token without a full rotation; anything minted
   under it dies with it. Enumerate candidates with `gateway admin token
@@ -537,29 +656,114 @@ list` (mint time, account binding, lineage) — token secrets are
 ### 8.2 The audit trail
 
 Every control-plane mutation lands in the administrative audit log: who (the
-resolved principal), what (the action and target), and when. Query it with
-`GET /control/v1/audit` — filterable by actor kind (`operator`, `account`,
-`system`), action, and target type — or `gateway admin audit tail [limit]`
+resolved principal and the credential it presented), what (the action and
+target), and when. The change and its row are written together, so nothing
+happens that the log does not have; a top-up is written down before its transfer
+is sent. Query it with `GET /control/v1/audit` — filterable by actor kind
+(`operator`, `account`, `system`), action, target, and credential (what a leaked
+one was used for: `?credential_id=`) — or `gateway admin audit tail [limit]`
 for the recent slice. Ledger adjustments, credential mints, grants, drains,
 and registrations all appear here; the audit log plus the balance ledger
 together reconstruct every money-relevant decision.
 
-### 8.3 What to monitor
+### 8.3 A transaction that does not land
+
+A transaction has no expiry, so one that is missing from the chain is never
+known to be dead: it may still land while its inputs are unspent. The gateway
+sends it again, every ten minutes at first and every hour later on, in case the
+nodes that had it dropped it, but does not refund it by itself. The customer stays charged and the wallet's input
+stays reserved until the transaction lands or you replace it.
+
+```bash
+gateway admin chain stuck
+```
+
+lists (`GET /control/v1/chain/transactions/stuck`) what has been waiting in
+the mempool for over half an hour (`stuck`) and what could not be sent for ten
+minutes (`recorded`; the gateway keeps trying to send it). A transaction whose
+first send got no answer and that a node refuses later counts as sent: the node
+most likely has it already.
+
+```bash
+gateway admin chain replace <attempt_id>
+```
+
+publishes the same record by a new transaction
+(`POST /control/v1/chain/transactions/{attempt_id}/replace`). The new one
+spends an input of the old one, so at most one of them can land, and the record
+is published whichever it is. Nothing is refunded and the customer is not
+charged again.
+
+- The replacement needs one more free output of the same wallet, and waits up to
+  an hour for one. Top the wallet up if it is empty; the deposit is noticed
+  within fifteen minutes. A draining wallet is not groomed, so send it an amount
+  inside the `[band]`.
+- If it cannot be made, or a node refuses it because the old transaction is
+  still in its mempool, the record goes back to the old transaction, and you
+  can try again later.
+- `replacement_pending=true` in the list means that one has been asked for and
+  not made yet. If the gateway gives up making it, the record goes back to the
+  old transaction as well.
+- Only the gateway may spend from its wallets. If another program with the same
+  key has spent an input of the old transaction, neither that nor any replacement
+  can land, because both need the input. Nodes refuse the replacement and the
+  record goes back to the old transaction for good. Give the customer the money
+  back with a ledger adjustment, and take the key out of the other program.
+- A `split` moves the wallet's own funds and has no record, so it cannot be
+  replaced. No publish depends on it. One that nodes refuse for half an hour gives
+  its inputs back to the wallet. Should it land all the same, it is settled like
+  any other.
+
+### 8.4 An upload that is not stored
+
+A send to the storage provider that does not go through is repeated, after a
+minute at first and then after twice as long each time, up to an hour. Before
+each one the gateway asks the provider whether it has the content by now. After
+ten sends, some five hours in, it gives the upload up: the customer gets back
+what was held and a `storage_upload_failed` event, and may upload the file
+again.
+
+While the provider cannot be asked at all, the gateway waits, because the
+content may be stored and paid for. The customer's money stays held for as long
+as that takes.
+
+```bash
+gateway admin storage unsettled
+```
+
+lists (`GET /control/v1/storage/uploads/unsettled`) the uploads that are neither
+stored nor given up on, with the number of sends, the next one and the last
+error.
+
+```bash
+gateway admin storage close <attempt_id>
+```
+
+ends one (`POST /control/v1/storage/uploads/{attempt_id}/close`) as if the
+gateway had given it up. If the provider has the content after all, it stays
+stored at your expense, so look the `data_item_id` up at the provider first.
+An upload that is being sent right now (`sending=true`) cannot be closed.
+
+### 8.5 What to monitor
 
 | Signal                                        | Where                                                  | Meaning when it fires                                                             |
 | --------------------------------------------- | ------------------------------------------------------ | --------------------------------------------------------------------------------- |
 | Health probe degraded (503)                   | `GET /api/v1/health`                                   | Database unreachable or the chain tip is stale (indexer behind / provider quota). |
 | Canonical UTxO count low / publishes queueing | `gateway admin wallet list`, `GET /control/v1/wallets` | Wallet under-funded or `min_canonical_count` too low for the load.                |
+| `publishes are waiting for a wallet`          | gateway logs (recovery sweep)                          | No wallet could take a publish for ten minutes; at one hour it is refunded.       |
+| `a transaction is not landing`                | gateway logs, `gateway admin chain stuck`              | A transaction is not landing; replace it (see 8.3).                               |
 | Believed winc near the safety floor           | `GET /control/v1/storage/funding`                      | Storage about to refuse paid uploads; run a top-up.                               |
 | Winc drift alert                              | gateway logs (reconcile loop)                          | Provider balance moved in a way the gateway's charges do not explain.             |
-| `storage.attempt.stuck`                       | gateway logs (recovery sweep)                          | An upload attempt has been provider-unreachable for `attempt_stuck_passes`.       |
+| `staging disk is short of space`              | gateway logs                                           | Uploads are refused until `min_free_disk_bytes` are free again (see 3.2).         |
+| `an interrupted upload is still not settled`  | gateway logs, `gateway admin storage unsettled`        | The provider cannot be asked, or this instance cannot send; see 8.4.              |
+| `an interrupted upload was given up on`       | gateway logs (recovery)                                | The customer's money went back; the reason is in the line. See 8.4.               |
 | Webhook health / `webhook_endpoint_disabled`  | `GET /control/v1/webhooks/health`, the firehose        | A receiver is failing; deliveries are dead-lettering.                             |
 | Provider egress denials                       | `GET /control/v1/chain/provider-usage`                 | The local egress budget is throttling — raise it or fix the loop driving it.      |
 
 The binary logs structured JSON (filtered by `RUST_LOG`, default `info`),
 designed for a log aggregator.
 
-### 8.4 Error monitoring (Sentry / GlitchTip)
+### 8.6 Error monitoring (Sentry / GlitchTip)
 
 Alongside the JSON logs, the gateway can report errors and panics to any
 Sentry-compatible backend — self-hosted [GlitchTip](https://glitchtip.com),
@@ -601,6 +805,23 @@ breadcrumbs) and panics are captured. Operationally:
   your own telemetry endpoint — there is no deny-host list on your DSN.
 - The `keyring` and `admin` subcommands never initialise monitoring (they
   handle key material and only print to stdout).
+
+### 8.7 Upgrades
+
+`gateway` applies the migrations of its version when it starts, before it serves. Stop every
+instance of the older version first: a migration can wait for what an instance has under way
+and hold up its writes, and the older version does not know the new schema. Take a backup of
+the database too: there is no way back through the schema. An older version
+refuses to start on a database that a newer one has migrated (`migration … was previously
+applied but is missing in the resolved migrations`), so going back means restoring that
+backup, and with it losing what happened since. What was published or paid in between is
+still on the chain and with the provider, but not in the ledger; a fix that goes forward is
+nearly always the better answer.
+
+Read the section of the new version in `CHANGELOG.md` first: a release that asks for a
+change of the configuration or of the clients has its upgrade steps there. A deployment that
+follows the `latest` image takes a new version with its next pull, so name the version in
+production.
 
 ## Glossary
 
@@ -671,18 +892,28 @@ breadcrumbs) and panics are captured. Operationally:
 - **Margin** — the markup over cost of goods: an operator default with an
   optional per-account override.
 - **FX snapshot** — the cached pricing row the `[fx]` refresh cron writes;
-  the only thing quotes read (quote requests never call an external oracle).
-- **Records index** — the gateway's forward scan of all Label 309 records on
-  its network, served operator- and account-agnostically at `/api/v1/records`
-  (anonymous reads welcome).
+  the only thing quotes read (quote requests never call an external oracle). A
+  price more than twice as high or less than half as high as the one before is
+  logged at the error level and put off, in case a feed is wrong. It is taken once
+  the snapshot is older than half of `max_fx_snapshot_age_seconds` and two
+  readings in a row agree on it.
+- **Records index** — all Label 309 records on the gateway's network, served
+  operator- and account-agnostically at `/api/v1/records` (anonymous reads
+  welcome). A record enters it once its block has the confirmations a publish
+  needs to be `confirmed`. To have it built anew, stop the gateway, delete the
+  rows of `cw_core.chain_records` and start it again. A scan that has got
+  nowhere for ten minutes logs "the chain scan is stuck" at the error level.
 - **Hash-only deployment** — a gateway with no `[storage]` section: publishes
   carry hashes (and externally hosted URIs) but the instance stores nothing.
-- **Staging / durable staging** — the scratch directory uploads stream
-  through, and the crash-safe directory a reserved attempt's content is
-  promoted to so the recovery sweep can re-POST it.
-- **Recovery sweep / reconcile horizon** — the loop that resolves upload
-  attempts left in flight by a crash, acting only after
-  `reconcile_horizon_secs` so a slow-but-live upload is never swept.
+- **Staging** — the one directory (`durable_staging_dir`) every upload is
+  received in and sent from. It survives a crash, so the recovery sweep can
+  re-POST a reserved attempt's content. Instances that share a database share it too: any
+  of them may be the one that recovers an upload.
+- **Recovery sweep / reconcile horizon** — the loop that resolves interrupted
+  upload attempts: one whose send failed once its wait is over, and one whose
+  process is gone once its lease on sending has lapsed
+  (`upload_claim_lease_ttl_secs`), or after `reconcile_horizon_secs` if it never
+  took that lease. Never one that is still being sent.
 - **Firehose** — the operator-scoped webhook stream of every event on the
   instance; the feed a wrapper builds its read-models from.
 - **Subscription** — one registered webhook endpoint (account-scoped or

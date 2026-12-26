@@ -13,9 +13,8 @@ use std::collections::HashMap;
 use gateway_core::chain::gateway::{
     chain_error, classify_chain_error, is_transient_chain_error, merge_koios_confirmations,
     parse_blockfrost_label_row, parse_koios_chain_tip, parse_koios_metadata_row,
-    parse_koios_metalabel_rows, parse_koios_tx_status, resolve_scan_frontier,
-    unwrap_label309_chunked_metadatum, ChainErrorClass, ListedTx, ScanFrontier, TxPresence,
-    KOIOS_KEYLESS_CHUNK, KOIOS_REGISTERED_CHUNK,
+    parse_koios_metalabel_rows, parse_koios_tx_status, unwrap_label309_chunked_metadatum,
+    ChainErrorClass, KoiosMetadataRow, TxConfirmation, KOIOS_KEYLESS_CHUNK, KOIOS_REGISTERED_CHUNK,
 };
 use gateway_core::Error;
 
@@ -54,9 +53,7 @@ fn tip_parses_block_height_and_epoch_as_quoted_string() {
 
 #[test]
 fn tip_with_no_rows_is_a_bad_response_error() {
-    // An empty tip body is a malformed-but-successful response: a deterministic
-    // BadResponse the failover wrapper must surface, not retry on a second
-    // provider or treat as a cooldown.
+    // An empty tip body is a malformed-but-successful response.
     let empty: Vec<serde_json::Value> = vec![];
     let err = parse_koios_chain_tip(&empty).expect_err("an empty tip body is rejected");
     assert_eq!(
@@ -65,168 +62,103 @@ fn tip_with_no_rows_is_a_bad_response_error() {
     );
 }
 
-#[test]
-fn tx_status_keeps_on_chain_rows_in_both_numeric_forms_and_drops_mempool() {
-    let parsed = parse_koios_tx_status(&rows(TX_STATUS_FIXTURE)).expect("parse tx_status");
-    let by_hash: HashMap<[u8; 32], u64> = parsed.into_iter().collect();
-
-    // A bare-number confirmation and a quoted-string confirmation both decode.
-    assert_eq!(by_hash.get(&hash(0x11)).copied(), Some(5));
-    assert_eq!(by_hash.get(&hash(0x33)).copied(), Some(12));
-    assert_eq!(by_hash.get(&hash(0x44)).copied(), Some(1));
-    // A null-confirmation row is still in the mempool: not on chain.
-    assert!(!by_hash.contains_key(&hash(0x22)));
+/// The time in every `/tx_info` row these tests read.
+fn at(epoch_seconds: i64) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::from_timestamp(epoch_seconds, 0).expect("epoch seconds")
 }
 
 #[test]
-fn full_two_step_merge_hydrates_coordinates_and_drops_a_coordinateless_confirmation() {
-    // Reproduce the gateway's two-step shape from the fixtures: the on-chain
-    // subset from /tx_status, then the /tx_info rows that hydrate coordinates.
-    let conf_by_hash: HashMap<[u8; 32], u64> = parse_koios_tx_status(&rows(TX_STATUS_FIXTURE))
-        .expect("parse tx_status")
-        .into_iter()
-        .collect();
+fn tx_status_tells_a_transaction_in_the_newest_block_from_one_not_in_any() {
+    // Koios counts the blocks on top, so a transaction in the newest block has zero and
+    // only `null` means it is in none. Taking the zero for absence would read a
+    // transaction that has just landed as gone.
+    assert_eq!(
+        parse_koios_tx_status(&rows(TX_STATUS_FIXTURE)),
+        HashMap::from([
+            (hash(0x11), Some(5)),
+            (hash(0x22), None),
+            // A quoted number decodes like a bare one.
+            (hash(0x33), Some(12)),
+            (hash(0x44), Some(1)),
+        ])
+    );
+}
+
+#[test]
+fn the_merge_answers_every_hash_and_claims_only_what_both_endpoints_support() {
+    let statuses = parse_koios_tx_status(&rows(TX_STATUS_FIXTURE));
     let info_rows = rows(TX_INFO_FIXTURE);
 
-    let requested = [hash(0x11), hash(0x22), hash(0x33), hash(0x44)];
-    let map = merge_koios_confirmations(&requested, &conf_by_hash, &info_rows);
-
-    // Every requested hash is answered (never omitted).
+    let requested = [hash(0x11), hash(0x22), hash(0x33), hash(0x44), hash(0x55)];
+    let map = merge_koios_confirmations(&requested, &statuses, &info_rows);
     assert_eq!(map.len(), requested.len());
 
-    // 0x11: on chain and present in /tx_info -> full coordinates.
-    let c11 = map.get(&hash(0x11)).unwrap();
-    assert_eq!(c11.num_confirmations, 5);
-    assert_eq!(c11.block_height, Some(2_891_230));
-    assert!(c11.block_time.is_some(), "tx_timestamp hydrates block_time");
-    assert_eq!(c11.presence(), TxPresence::OnChain);
+    let height = |b: u8| match map[&hash(b)] {
+        TxConfirmation::OnChain {
+            num_confirmations,
+            block_height,
+            ..
+        } => Some((num_confirmations, block_height)),
+        TxConfirmation::NotOnChain | TxConfirmation::Inconclusive => None,
+    };
+    assert_eq!(height(0x11), Some((5, 2_891_230)));
+    assert_eq!(height(0x33), Some((12, 2_891_223)));
 
-    // 0x33: string-form confirmation, hydrated from /tx_info.
-    let c33 = map.get(&hash(0x33)).unwrap();
-    assert_eq!(c33.num_confirmations, 12);
-    assert_eq!(c33.block_height, Some(2_891_223));
-
-    // 0x22: null at /tx_status -> AFFIRMATIVELY not on chain.
-    let c22 = map.get(&hash(0x22)).unwrap();
-    assert_eq!(c22.num_confirmations, 0);
-    assert!(c22.block_height.is_none());
-    assert_eq!(c22.presence(), TxPresence::Absent);
-
-    // 0x44: had a confirmation at /tx_status but is ABSENT from /tx_info (cross-
-    // endpoint lag, a truncated response, or a rollback race). A confirmation count
-    // without coordinates is an INCOMPLETE observation: it keeps the not-on-chain
-    // NUMERIC shape (the confirm authority must not settle a record at a
-    // fabricated height 0) but its presence is INCONCLUSIVE, never absent — the
-    // lag window is exactly what a just-confirmed transaction looks like, and a
-    // money decision reading it as absence would refund a landed publish.
-    let c44 = map.get(&hash(0x44)).unwrap();
-    assert_eq!(
-        c44.num_confirmations, 0,
-        "a confirmation with no block height is incomplete data, not an on-chain sighting"
-    );
-    assert!(
-        c44.block_height.is_none(),
-        "no coordinates means no on-chain claim, never an invented height"
-    );
-    assert_eq!(
-        c44.presence(),
-        TxPresence::Inconclusive,
-        "a counted-but-unhydrated hash is inconclusive, never affirmative absence"
-    );
-}
-
-#[test]
-fn merge_with_no_on_chain_rows_answers_every_hash_not_on_chain() {
-    let requested = [hash(0xaa), hash(0xbb)];
-    let conf_by_hash: HashMap<[u8; 32], u64> = HashMap::new();
-    let map = merge_koios_confirmations(&requested, &conf_by_hash, &[]);
-    assert_eq!(map.len(), 2);
-    for h in requested {
-        let c = map.get(&h).unwrap();
-        assert_eq!(c.num_confirmations, 0);
-        assert!(c.block_height.is_none());
-        assert_eq!(
-            c.presence(),
-            TxPresence::Absent,
-            "a hash /tx_status never counted is affirmatively absent"
-        );
-    }
+    // `null` at /tx_status: not in a block.
+    assert_eq!(map[&hash(0x22)], TxConfirmation::NotOnChain);
+    // Counted by /tx_status and missing from /tx_info, which is what a transaction that
+    // has just landed looks like while one endpoint lags the other. It must not settle a
+    // record at an invented height, and must not pass for absence either.
+    assert_eq!(map[&hash(0x44)], TxConfirmation::Inconclusive);
+    // Left out by /tx_status altogether: nothing is known of it.
+    assert_eq!(map[&hash(0x55)], TxConfirmation::Inconclusive);
 }
 
 #[test]
 fn merge_confirms_a_quoted_string_block_height() {
     // Some Koios deployments quote even numeric /tx_info fields. The confirm-side
     // merge must accept a quoted-string block_height exactly like the scan path, or
-    // a legitimately confirmed tx would be skipped (and could be falsely rolled
-    // back) purely because of number-vs-string encoding.
-    let requested = [hash(0x11)];
-    let conf_by_hash: HashMap<[u8; 32], u64> = [(hash(0x11), 9)].into_iter().collect();
+    // a legitimately confirmed tx would never settle purely because of number-vs-string
+    // encoding.
     let info_rows = vec![serde_json::json!({
         "tx_hash": "11".repeat(32),
         "block_height": "2891230",
         "tx_timestamp": 1_700_000_000_u64,
     })];
-    let map = merge_koios_confirmations(&requested, &conf_by_hash, &info_rows);
-    let c11 = map.get(&hash(0x11)).unwrap();
-    assert_eq!(
-        c11.num_confirmations, 9,
-        "a quoted-string height still confirms"
+    let map = merge_koios_confirmations(
+        &[hash(0x11)],
+        &HashMap::from([(hash(0x11), Some(9))]),
+        &info_rows,
     );
     assert_eq!(
-        c11.block_height,
-        Some(2_891_230),
-        "the quoted-string block height decodes"
+        map[&hash(0x11)],
+        TxConfirmation::on_chain(9, 2_891_230, at(1_700_000_000))
     );
-    assert!(c11.block_time.is_some());
 }
 
 #[test]
-fn merge_drops_an_on_chain_row_with_a_missing_or_malformed_block_time() {
-    // A confirmation must carry a REAL ledger block_time: a row with a real height
-    // but an absent or unparseable tx_timestamp is an incomplete observation. It
-    // must NOT confirm (the confirm path would otherwise synthesize a now() block
-    // time and write a fabricated on-chain coordinate): the numeric shape stays
-    // not-on-chain. But /tx_status positively counted the hash, so its presence
-    // is INCONCLUSIVE — a money decision must not read the partial row as proof
-    // the transaction does not exist.
-    let requested = [hash(0x11), hash(0x22)];
-    let conf_by_hash: HashMap<[u8; 32], u64> =
-        [(hash(0x11), 9), (hash(0x22), 9)].into_iter().collect();
+fn a_row_without_a_real_block_time_is_inconclusive() {
+    // Settling on it would write a fabricated time; reading it as absence would refund a
+    // transaction /tx_status counted.
     let info_rows = vec![
-        // 0x11: height present but tx_timestamp absent.
         serde_json::json!({
             "tx_hash": "11".repeat(32),
             "block_height": 2_891_230_u64,
         }),
-        // 0x22: height present but tx_timestamp is not an epoch integer.
         serde_json::json!({
             "tx_hash": "22".repeat(32),
             "block_height": 2_891_231_u64,
             "tx_timestamp": "not-a-time",
         }),
     ];
-    let map = merge_koios_confirmations(&requested, &conf_by_hash, &info_rows);
-    for h in [hash(0x11), hash(0x22)] {
-        let c = map.get(&h).unwrap();
-        assert_eq!(
-            c.num_confirmations, 0,
-            "a confirmation with no real block_time is incomplete, never confirms"
-        );
-        assert!(
-            c.block_height.is_none(),
-            "an incomplete observation never carries a coordinate"
-        );
-        assert!(c.block_time.is_none());
-        assert_eq!(
-            c.presence(),
-            TxPresence::Inconclusive,
-            "a counted hash with a partial /tx_info row is inconclusive, never absent"
-        );
+    let requested = [hash(0x11), hash(0x22)];
+    let statuses = HashMap::from([(hash(0x11), Some(9)), (hash(0x22), Some(9))]);
+    let map = merge_koios_confirmations(&requested, &statuses, &info_rows);
+    for h in requested {
+        assert_eq!(map[&h], TxConfirmation::Inconclusive);
     }
 }
 
-/// Transient classification is table-driven: every entry pins whether the class
-/// triggers a failover and whether it arms the per-provider cooldown.
 #[test]
 fn transient_classification_table() {
     struct Case {
@@ -283,13 +215,13 @@ fn transient_classification_table() {
             transient: true,
             rate_limited: false,
         },
-        // The only non-transient classes: a malformed body and a proven ledger
-        // reject — neither of which a second provider would answer differently.
         Case {
             class: ChainErrorClass::BadResponse,
-            transient: false,
+            transient: true,
             rate_limited: false,
         },
+        // The only non-transient class: a proven ledger reject, which a second provider
+        // would repeat.
         Case {
             class: ChainErrorClass::NodeReject { status: 400 },
             transient: false,
@@ -429,6 +361,20 @@ fn unwrap_peels_the_blockfrost_label_keyed_metadata_map() {
 }
 
 #[test]
+fn unwrap_reads_label_309_beside_a_label_of_any_depth() {
+    // {309: [h'aabb'], 310: <1000 nested arrays>}: the neighbour is well-formed CBOR
+    // the ledger accepts, and must not hide the record.
+    let mut metadata = vec![0xa2, 0x19, 0x01, 0x35, 0x81, 0x42, 0xaa, 0xbb];
+    metadata.extend([0x19, 0x01, 0x36]);
+    metadata.extend([0x81; 1000]);
+    metadata.push(0x00);
+    assert_eq!(
+        unwrap_label309_chunked_metadatum(&metadata).expect("a verdict on the transaction"),
+        Some(vec![0xaa, 0xbb])
+    );
+}
+
+#[test]
 fn unwrap_rejects_a_metadata_map_without_the_label_309_key() {
     // A metadata map carrying some OTHER label, but not 309, is not a label-309
     // metadatum and must not be coerced into one.
@@ -448,6 +394,40 @@ fn unwrap_rejects_bytes_that_are_not_a_chunk_array() {
         unwrap_label309_chunked_metadatum(&[0x01]).expect("a verdict on the transaction"),
         None
     );
+}
+
+#[test]
+fn unwrap_fails_an_over_cap_chunk_wherever_it_stands_in_the_array() {
+    // [0, <65 bytes>] and [<65 bytes>, 0]: the integer alone would be a verdict on the
+    // transaction, but the chunk beside it proves the response is not chain data.
+    let mut over_cap = vec![0x58, 0x41];
+    over_cap.extend_from_slice(&[0xab; 65]);
+    for elements in [[&[0x00][..], &over_cap], [&over_cap, &[0x00]]] {
+        let array = [&[0x82][..], &elements.concat()].concat();
+        let map = [&[0xa1, 0x19, 0x01, 0x35][..], &array].concat();
+        for metadatum in [array, map] {
+            let err = unwrap_label309_chunked_metadatum(&metadatum)
+                .expect_err("an over-cap chunk is a provider failure, not a skip");
+            assert_eq!(
+                classify_chain_error(&err),
+                Some(ChainErrorClass::CorruptProvider)
+            );
+        }
+    }
+}
+
+#[test]
+fn unwrap_skips_a_label_309_value_of_any_depth() {
+    // Anyone can put this on chain, so it must never stop the scan.
+    let mut array = vec![0x81; 1000];
+    array.push(0x00);
+    let map = [&[0xa1, 0x19, 0x01, 0x35][..], &array].concat();
+    for metadatum in [array, map] {
+        assert_eq!(
+            unwrap_label309_chunked_metadatum(&metadatum).expect("a verdict on the transaction"),
+            None
+        );
+    }
 }
 
 #[test]
@@ -484,34 +464,6 @@ fn unwrap_fails_an_over_cap_chunk_as_corrupt_provider_not_a_transaction_verdict(
 }
 
 #[test]
-fn metalabel_rows_parse_coordinates_and_skip_malformed() {
-    let body = serde_json::json!([
-        {
-            "tx_hash": "11".repeat(32),
-            "block_hash": "22".repeat(32),
-            "block_height": 500,
-            "tx_timestamp": 1_700_000_000_u64,
-        },
-        // Missing block_hash: skipped, never silently coerced.
-        { "tx_hash": "33".repeat(32), "block_height": 501, "tx_timestamp": 1_700_000_001_u64 },
-    ]);
-    let rows = serde_json::from_value::<Vec<serde_json::Value>>(body).unwrap();
-    let page = parse_koios_metalabel_rows(&rows);
-    assert_eq!(
-        page.listed.len(),
-        1,
-        "the row missing a block hash is dropped"
-    );
-    assert_eq!(
-        page.dropped, 1,
-        "the malformed row is counted, not silently lost"
-    );
-    assert_eq!(page.listed[0].tx_hash, hash(0x11));
-    assert_eq!(page.listed[0].block_hash, hash(0x22));
-    assert_eq!(page.listed[0].block_height, 500);
-}
-
-#[test]
 fn metalabel_rows_accept_a_quoted_string_block_height() {
     // Some Koios deployments render even numeric fields as quoted strings. The
     // metalabel parser must accept a quoted-string block_height, exactly like the
@@ -525,36 +477,76 @@ fn metalabel_rows_accept_a_quoted_string_block_height() {
         },
     ]);
     let rows = serde_json::from_value::<Vec<serde_json::Value>>(body).unwrap();
-    let page = parse_koios_metalabel_rows(&rows);
-    assert_eq!(page.dropped, 0, "a quoted-string height is not malformed");
-    assert_eq!(page.listed.len(), 1);
-    assert_eq!(page.listed[0].block_height, 500);
+    let listed = parse_koios_metalabel_rows(&rows).expect("a quoted height is no malformed one");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].block_height, 500);
+    assert_eq!(listed[0].tx_hash, hash(0x11));
+    assert_eq!(listed[0].block_hash, hash(0x22));
+}
+
+/// A `/tx_metadata` row as it arrives: the metadata is JSON text.
+fn koios_metadata_row(tx_byte: &str, metadata: &str) -> KoiosMetadataRow {
+    let tx_hash = tx_byte.repeat(32);
+    serde_json::from_str(&format!(
+        r#"{{"tx_hash":"{tx_hash}","metadata":{metadata}}}"#
+    ))
+    .expect("a well-formed row")
 }
 
 #[test]
 fn koios_metadata_row_unwraps_the_label309_chunk_array_from_json() {
     // Koios renders the on-chain chunk array as a JSON array of "0x<hex>"
     // strings under the label-309 key; the parse concatenates them.
-    let body = serde_json::json!({
-        "tx_hash": "ab".repeat(32),
-        "metadata": { "309": ["0xa101", "0x8203"] },
-    });
+    let body = koios_metadata_row(
+        "ab",
+        &serde_json::json!({ "309": ["0xa101", "0x8203"] }).to_string(),
+    );
     let (tx_hash, cbor) = parse_koios_metadata_row(&body)
         .expect("a well-formed row is not provider corruption")
         .expect("a label-309 row parses");
     assert_eq!(tx_hash, hash(0xab));
-    assert_eq!(cbor, vec![0xa1, 0x01, 0x82, 0x03]);
+    assert_eq!(cbor, Some(vec![0xa1, 0x01, 0x82, 0x03]));
+}
+
+/// Koios marks a byte string with `0x`. Text that happens to be hex is text, and Blockfrost
+/// says so: the index must not depend on who was asked.
+#[test]
+fn both_providers_take_a_text_chunk_for_what_it_is() {
+    let koios = koios_metadata_row("ab", &serde_json::json!({ "309": ["a101"] }).to_string());
+    assert_eq!(
+        parse_koios_metadata_row(&koios).expect("a verdict on the transaction"),
+        Some((hash(0xab), None))
+    );
+    let blockfrost = [&[0xa1, 0x19, 0x01, 0x35, 0x81, 0x64], b"a101".as_slice()].concat();
+    assert_eq!(
+        unwrap_label309_chunked_metadatum(&blockfrost).expect("a verdict on the transaction"),
+        None
+    );
+}
+
+/// Nothing on the chain is malformed, so the provider is, and the record it stands for must not
+/// be taken for one that is none.
+#[test]
+fn a_metadatum_that_is_no_cbor_is_corrupt_provider_output() {
+    let record = [0xa1, 0x19, 0x01, 0x35, 0x81, 0x42, 0xa1, 0x01];
+    assert!(unwrap_label309_chunked_metadatum(&record)
+        .expect("a carriage")
+        .is_some());
+    for malformed in [&record[..7], &[&record[..], &[0x00]].concat(), &[]] {
+        let err = unwrap_label309_chunked_metadatum(malformed).expect_err("not chain data");
+        assert_eq!(
+            classify_chain_error(&err),
+            Some(ChainErrorClass::CorruptProvider)
+        );
+    }
 }
 
 #[test]
-fn koios_metadata_row_without_label_309_is_none() {
-    // A transaction carrying only some OTHER metadata label is not a PoE record.
-    let body = serde_json::json!({
-        "tx_hash": "cd".repeat(32),
-        "metadata": { "674": ["0xa0"] },
-    });
+fn koios_metadata_row_without_label_309_shows_nothing() {
+    // The transaction was listed for its label 309, so a row without it says nothing.
+    let body = koios_metadata_row("cd", &serde_json::json!({ "674": ["0xa0"] }).to_string());
     assert_eq!(
-        parse_koios_metadata_row(&body).expect("a verdict on the transaction"),
+        parse_koios_metadata_row(&body).expect("no provider corruption"),
         None
     );
 }
@@ -565,10 +557,10 @@ fn koios_metadata_row_with_an_over_cap_chunk_is_corrupt_provider_output() {
     // label-309 key cannot be a rendering of chain data, so the row parse fails
     // as a typed, failover-worthy provider error rather than skipping the
     // transaction (which would advance the scan cursor past a real record).
-    let body = serde_json::json!({
-        "tx_hash": "ab".repeat(32),
-        "metadata": { "309": [format!("0x{}", "cd".repeat(65))] },
-    });
+    let body = koios_metadata_row(
+        "ab",
+        &serde_json::json!({ "309": [format!("0x{}", "cd".repeat(65))] }).to_string(),
+    );
     let err = parse_koios_metadata_row(&body)
         .expect_err("an over-cap chunk is a provider failure, not a skip");
     assert_eq!(
@@ -577,16 +569,49 @@ fn koios_metadata_row_with_an_over_cap_chunk_is_corrupt_provider_output() {
     );
     assert!(is_transient_chain_error(&err));
 
+    // Whatever else the array holds.
+    let mixed = koios_metadata_row("ab", &format!(r#"{{"309":[0,"0x{}"]}}"#, "cd".repeat(65)));
+    assert_eq!(
+        parse_koios_metadata_row(&mixed)
+            .as_ref()
+            .err()
+            .and_then(classify_chain_error),
+        Some(ChainErrorClass::CorruptProvider)
+    );
+
     // A non-chunk-array label-309 value (possible on chain) stays a transaction
     // verdict: skipped, never a provider failure.
-    let non_carriage = serde_json::json!({
-        "tx_hash": "ab".repeat(32),
-        "metadata": { "309": 42 },
-    });
+    let non_carriage = koios_metadata_row("ab", &serde_json::json!({ "309": 42 }).to_string());
     assert_eq!(
         parse_koios_metadata_row(&non_carriage).expect("a verdict on the transaction"),
-        None
+        Some((hash(0xab), None))
     );
+}
+
+#[test]
+fn koios_metadata_row_nested_past_the_json_parsers_limit_is_a_verdict_on_the_transaction() {
+    let deep = |levels: usize| format!("{}{}", "[".repeat(levels), "]".repeat(levels));
+    for levels in [100, 1_000, 15_000] {
+        let row = koios_metadata_row("ab", &format!(r#"{{"309":{}}}"#, deep(levels)));
+        assert_eq!(
+            parse_koios_metadata_row(&row).expect("a verdict on the transaction"),
+            Some((hash(0xab), None))
+        );
+        // A deep value beside the chunks, and one under another label.
+        let row = koios_metadata_row("ab", &format!(r#"{{"309":["0xa101",{}]}}"#, deep(levels)));
+        assert_eq!(
+            parse_koios_metadata_row(&row).expect("a verdict on the transaction"),
+            Some((hash(0xab), None))
+        );
+        let row = koios_metadata_row(
+            "ab",
+            &format!(r#"{{"310":{},"309":["0xa101"]}}"#, deep(levels)),
+        );
+        assert_eq!(
+            parse_koios_metadata_row(&row).expect("a verdict on the transaction"),
+            Some((hash(0xab), Some(vec![0xa1, 0x01])))
+        );
+    }
 }
 
 #[test]
@@ -609,143 +634,4 @@ fn blockfrost_label_row_prefers_metadata_over_deprecated_cbor_metadata() {
     let (_, cbor) =
         parse_blockfrost_label_row(&deprecated_only).expect("the deprecated field is the fallback");
     assert_eq!(cbor, vec![0xa1, 0x02], "the \\x prefix is stripped");
-}
-
-/// A listed transaction at `height` with one-byte-fill hashes.
-fn listed_at(tx_fill: u8, block_fill: u8, height: u64) -> ListedTx {
-    ListedTx {
-        tx_hash: hash(tx_fill),
-        block_hash: hash(block_fill),
-        block_height: height,
-        block_time: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
-    }
-}
-
-/// The set of tx hashes whose `/tx_metadata` row was observed (returned at all).
-fn observed(fills: &[u8]) -> std::collections::HashSet<[u8; 32]> {
-    fills.iter().map(|&b| hash(b)).collect()
-}
-
-#[test]
-fn resolve_caught_up_with_no_gap_reports_the_provider_tip_watermark() {
-    // Every listed transaction hydrated and the window was kept whole: the provider
-    // is caught up to its own tip, so the frontier is `CaughtUpTo` the tip the call
-    // was given (the caller then clamps to min(tip, watermark)).
-    let listed = vec![listed_at(0x01, 0x02, 100), listed_at(0x03, 0x04, 101)];
-    let mut metadata = HashMap::new();
-    metadata.insert(hash(0x01), vec![0xa1, 0x01]);
-    metadata.insert(hash(0x03), vec![0xa1, 0x02]);
-
-    let result = resolve_scan_frontier(&listed, &metadata, &observed(&[0x01, 0x03]), 150, true);
-    assert_eq!(result.records.len(), 2, "both hydrated records survive");
-    assert_eq!(
-        result.records[0].num_confirmations, 51,
-        "confirmations = tip - block_height + 1 = 150 - 100 + 1"
-    );
-    assert_eq!(
-        result.frontier,
-        ScanFrontier::CaughtUpTo { indexed_to: 150 },
-        "a gap-free caught-up window reports the tip watermark"
-    );
-}
-
-#[test]
-fn resolve_caps_below_a_metadata_hydration_gap_and_drops_records_above_it() {
-    // The list query proved a label-309 record exists at block 101, but its
-    // metadata row was NOT returned (a `/tx_metadata` gap). The frontier must anchor
-    // STRICTLY below the gap (at the hydrated block 100) so the next tick re-fetches
-    // the gap, and the record at/above the gap must NOT be emitted — never advance
-    // the cursor past an un-hydrated record or it is lost forever.
-    let listed = vec![
-        listed_at(0x01, 0x02, 100),
-        listed_at(0x03, 0x04, 101),
-        listed_at(0x05, 0x06, 102),
-    ];
-    // hash(0x03) @ 101's row was NOT returned (the gap); hash(0x05) @ 102 hydrated
-    // but sits above the gap, so it must not be emitted this fetch.
-    let mut metadata = HashMap::new();
-    metadata.insert(hash(0x01), vec![0xa1, 0x01]);
-    metadata.insert(hash(0x05), vec![0xa1, 0x03]);
-
-    let result = resolve_scan_frontier(&listed, &metadata, &observed(&[0x01, 0x05]), 150, true);
-    assert_eq!(
-        result.records.len(),
-        1,
-        "only the record below the gap is emitted; the one above it waits"
-    );
-    assert_eq!(result.records[0].tx_hash, hash(0x01));
-    assert_eq!(
-        result.frontier,
-        ScanFrontier::Anchor {
-            height: 100,
-            block_hash: hash(0x02),
-        },
-        "the frontier anchors strictly below the gap, never jumps the tip past it"
-    );
-}
-
-#[test]
-fn resolve_holds_when_the_lowest_record_is_a_gap() {
-    // The very first (lowest) listed record's row was NOT returned: there is no safe
-    // height below the gap, so the cursor must HOLD and re-fetch the window next tick.
-    let listed = vec![listed_at(0x01, 0x02, 100), listed_at(0x03, 0x04, 101)];
-    let metadata = HashMap::new(); // nothing hydrated.
-
-    let result = resolve_scan_frontier(&listed, &metadata, &observed(&[]), 150, true);
-    assert!(result.records.is_empty(), "nothing below the gap to emit");
-    assert_eq!(
-        result.frontier,
-        ScanFrontier::Hold,
-        "with the lowest record a gap, the cursor holds rather than skip it"
-    );
-}
-
-#[test]
-fn resolve_anchors_at_the_highest_block_when_the_window_is_capped() {
-    // A gap-free capped window (more records exist above it) anchors at the highest
-    // kept block so the next tick resumes strictly above it, never `CaughtUpTo`.
-    let listed = vec![listed_at(0x01, 0x02, 100), listed_at(0x03, 0x04, 101)];
-    let mut metadata = HashMap::new();
-    metadata.insert(hash(0x01), vec![0xa1, 0x01]);
-    metadata.insert(hash(0x03), vec![0xa1, 0x02]);
-
-    let result = resolve_scan_frontier(&listed, &metadata, &observed(&[0x01, 0x03]), 150, false);
-    assert_eq!(result.records.len(), 2);
-    assert_eq!(
-        result.frontier,
-        ScanFrontier::Anchor {
-            height: 101,
-            block_hash: hash(0x04),
-        },
-        "a capped window anchors at its highest block, not the tip"
-    );
-}
-
-#[test]
-fn resolve_treats_a_returned_non_carriage_as_a_clean_skip_not_a_gap() {
-    // A listed tx whose `/tx_metadata` row WAS returned but is genuinely not a
-    // chunk-array carriage (a verdict on the TRANSACTION, valid on chain) is NOT a
-    // hydration gap: it produces no record, but its block is fully resolved, so the
-    // frontier safely advances PAST it to the higher carriage record. Only a row
-    // that was never returned is a barrier.
-    let listed = vec![
-        listed_at(0x01, 0x02, 100), // observed, non-carriage (a clean skip).
-        listed_at(0x03, 0x04, 101), // observed, a real carriage record.
-    ];
-    let mut metadata = HashMap::new();
-    metadata.insert(hash(0x03), vec![0xa1, 0x02]); // only 0x03 is a carriage.
-
-    let result = resolve_scan_frontier(&listed, &metadata, &observed(&[0x01, 0x03]), 150, true);
-    assert_eq!(
-        result.records.len(),
-        1,
-        "the non-carriage produces no record, but the carriage above it is emitted"
-    );
-    assert_eq!(result.records[0].tx_hash, hash(0x03));
-    assert_eq!(
-        result.frontier,
-        ScanFrontier::CaughtUpTo { indexed_to: 150 },
-        "a returned non-carriage is a clean skip, never a barrier: the frontier \
-         reaches the watermark"
-    );
 }

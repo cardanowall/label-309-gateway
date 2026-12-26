@@ -341,6 +341,13 @@ impl UnlockedKeyring {
             .collect()
     }
 
+    /// Whether this keyring holds the key of the wallet at an address, and so can sign for
+    /// it once a spend is authorized.
+    #[must_use]
+    pub fn holds_wallet(&self, address: &str) -> bool {
+        self.signers.iter().any(|s| s.address == address)
+    }
+
     /// The verified Arweave funding entries' public metadata (label, address), in
     /// file order. Never exposes key material; used to upsert
     /// `storage_funding_source` rows and for diagnostics.
@@ -972,7 +979,7 @@ impl WebhookWrapKey {
     /// returned value.
     pub fn generate(label: String, key_id: String) -> Result<Self> {
         let mut key = Zeroizing::new([0u8; WEBHOOK_WRAP_KEY_LEN]);
-        getrandom::getrandom(key.as_mut_slice()).map_err(|_| Error::WebhookSecretWrap)?;
+        getrandom::fill(key.as_mut_slice()).map_err(|_| Error::WebhookSecretWrap)?;
         Ok(Self { key_id, label, key })
     }
 

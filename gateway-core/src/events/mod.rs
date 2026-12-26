@@ -124,6 +124,10 @@ where
     // partitions are dropped. The first append for a subject inserts next_seq=2
     // and the event takes seq 1; each later append bumps next_seq by one and
     // takes the prior value.
+    //
+    // The outbox row is timed by the clock, under the lock, and not by the start of
+    // the transaction: a transaction that began earlier can append later, and the
+    // fan-out reads the outbox in the order of this time.
     let row: (i64, DateTime<Utc>) = sqlx::query_as(
         r#"
         WITH seq AS (
@@ -142,9 +146,10 @@ where
         ),
         ins_outbox AS (
             INSERT INTO cw_core.delivery_outbox
-                (id, subject_kind, subject_id, subject_seq, event_type, payload, dedupe_key)
+                (id, subject_kind, subject_id, subject_seq, event_type, payload, dedupe_key,
+                 created_at)
             SELECT $5, $1, $2, ie.subject_seq, $3, $4,
-                   $1 || ':' || $2 || ':' || ie.subject_seq::text
+                   $1 || ':' || $2 || ':' || ie.subject_seq::text, clock_timestamp()
             FROM ins_event ie
             RETURNING subject_seq
         )
@@ -163,8 +168,7 @@ where
     // outbox row it must consume. The wake job and the outbox row become visible
     // together at commit, and the job table's NOTIFY trigger fires the worker
     // immediately — the outbox's delivery latency is NOTIFY latency, with the
-    // fan-out cron only as the lost-wake fallback. Deduped to one in-flight
-    // wake, so an event burst costs one job row.
+    // fan-out cron only as a fallback.
     crate::webhook::wake_fanout(&mut txn).await?;
 
     txn.commit().await?;

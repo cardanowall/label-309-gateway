@@ -25,7 +25,6 @@
 //! to the operator's own telemetry endpoint.
 
 use std::borrow::Cow;
-use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use sentry::protocol::{Context as SentryContext, Event, Map, Value};
@@ -77,31 +76,57 @@ pub fn init() -> Result<Option<ClientInitGuard>> {
     let Some(dsn) = resolve_dsn()? else {
         return Ok(None);
     };
-    let options = sentry::ClientOptions {
-        dsn: Some(dsn),
-        release: resolve_release(),
-        environment: Some(resolve_environment()),
-        traces_sample_rate: resolve_traces_sample_rate()?,
+    let mut options = sentry::ClientOptions::new()
+        .maybe_release(resolve_release())
+        .environment(resolve_environment())
         // Never let the SDK attach IP addresses, usernames, request bodies, or any
         // other personally identifying data on its own.
-        send_default_pii: false,
-        before_send: Some(Arc::new(scrub_event)),
-        ..Default::default()
-    };
+        .send_default_pii(false)
+        .before_send(scrub_event);
+    options.dsn = Some(dsn);
+    // A rate of zero means errors only, so tracing is left switched off. Setting
+    // an explicit zero rate instead would keep the tracing pipeline on and report
+    // every span it then discards.
+    let traces_sample_rate = resolve_traces_sample_rate()?;
+    if traces_sample_rate > 0.0 {
+        options = options.traces_sample_rate(traces_sample_rate);
+    }
     Ok(Some(sentry::init(options)))
 }
 
-/// The `tracing` layer that forwards events to the monitoring backend.
+/// The `tracing` layers that forward events to the monitoring backend.
 ///
 /// ERROR events become issues; WARN/INFO become breadcrumbs that ride along with
-/// the next issue; DEBUG/TRACE are ignored. Add it to the subscriber only when
-/// [`init`] returned `Some` — without an initialised client the layer has nothing
-/// to send.
-pub fn tracing_layer<S>() -> sentry_tracing::SentryLayer<S>
+/// the next issue; DEBUG/TRACE are ignored. Spans at INFO and above become
+/// transactions, which leave the process only when a trace sample rate is
+/// configured. Nothing is forwarded as a structured log. Add them to the
+/// subscriber only when [`init`] returned `Some` — without an initialised client
+/// the layers have nothing to send.
+pub fn tracing_layers<S>() -> Vec<Box<dyn tracing_subscriber::Layer<S> + Send + Sync>>
 where
     S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
 {
-    sentry_tracing::layer()
+    use sentry_tracing::{BreadcrumbLayer, ErrorLayer, SpanLayer};
+    use tracing::Level;
+    use tracing_subscriber::filter::{filter_fn, LevelFilter};
+    use tracing_subscriber::Layer as _;
+
+    // Each layer captures every event it is handed, so each carries its own
+    // level filter. They are returned as a list, not chained into one layer:
+    // a chain attached straight to a registry reports its outermost filter
+    // (ERROR) as the level of the whole subscriber, which switches the WARN and
+    // INFO events off before the breadcrumb layer can see them. The breadcrumb
+    // layer comes before the error layer so an issue is sent with the
+    // breadcrumbs recorded up to it.
+    vec![
+        SpanLayer::new().with_filter(LevelFilter::INFO).boxed(),
+        BreadcrumbLayer::new()
+            .with_filter(filter_fn(|metadata| {
+                matches!(*metadata.level(), Level::WARN | Level::INFO)
+            }))
+            .boxed(),
+        ErrorLayer::new().with_filter(LevelFilter::ERROR).boxed(),
+    ]
 }
 
 /// Resolve the DSN from its environment pair, reusing the gateway's canonical
@@ -441,6 +466,34 @@ mod tests {
         let data = &scrubbed.breadcrumbs.values[0].data;
         assert_eq!(data["api_key"], Value::String(REDACTED.to_owned()));
         assert_eq!(data["record_count"], Value::from(2));
+    }
+
+    /// The subscriber layer turns an ERROR into exactly one issue that carries the
+    /// WARN and INFO events before it as breadcrumbs, and ignores DEBUG.
+    #[test]
+    fn tracing_events_become_issues_with_their_breadcrumbs() {
+        use tracing_subscriber::prelude::*;
+
+        let events = sentry::test::with_captured_events(|| {
+            let subscriber = tracing_subscriber::registry().with(tracing_layers());
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::debug!("debug detail");
+                tracing::info!("info step");
+                tracing::warn!("warn step");
+                tracing::error!("the failure");
+            });
+        });
+
+        assert_eq!(events.len(), 1, "only the ERROR event is an issue");
+        let event = &events[0];
+        assert_eq!(event.level, sentry::Level::Error);
+        assert_eq!(event.message.as_deref(), Some("the failure"));
+        let breadcrumbs: Vec<&str> = event
+            .breadcrumbs
+            .iter()
+            .filter_map(|breadcrumb| breadcrumb.message.as_deref())
+            .collect();
+        assert_eq!(breadcrumbs, ["info step", "warn step"]);
     }
 
     #[test]

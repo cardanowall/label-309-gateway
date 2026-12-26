@@ -83,9 +83,10 @@ impl AttemptKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttemptStatus {
-    /// Durable but not yet on the wire.
+    /// Durable; no node is known to have it, though a send whose answer was lost may have
+    /// got through.
     Recorded,
-    /// Sent to the node; the active broadcaster for its record.
+    /// A node took it, or refused a later copy of it; the active broadcaster for its record.
     Broadcast,
     /// Broadcast and past the alert threshold, awaiting operator reconcile. Still
     /// reconcilable; NOT a refund.
@@ -276,6 +277,8 @@ pub struct ChainAttempt {
     /// How many times a confirm mutation for this attempt yielded on wallet-lock
     /// contention.
     pub yield_count: u32,
+    /// How often the transaction has been handed to a node.
+    pub sends: u32,
     /// When the attempt row was first recorded.
     pub created_at: DateTime<Utc>,
     /// When the attempt row was last updated.
@@ -303,6 +306,7 @@ struct AttemptRow {
     block_time: Option<DateTime<Utc>>,
     next_attempt_after: Option<DateTime<Utc>>,
     yield_count: i32,
+    sends: i32,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -345,6 +349,8 @@ impl AttemptRow {
                     self.yield_count
                 ))
             })?,
+            sends: u32::try_from(self.sends)
+                .map_err(|_| Error::Config(format!("stored sends is negative: {}", self.sends)))?,
             created_at: self.created_at,
             updated_at: self.updated_at,
         })
@@ -361,15 +367,43 @@ macro_rules! select_attempt {
             "SELECT id, kind, record_id, wallet_id, tx_hash, signed_tx, fee_lovelace, ",
             "spent_inputs, produced_outputs, replaces_tx_hash, superseded_by, status, ",
             "mempool_entered_at, first_seen_on_chain_at, block_height, block_time, ",
-            "next_attempt_after, yield_count, created_at, updated_at ",
+            "next_attempt_after, yield_count, sends, created_at, updated_at ",
             "FROM cw_core.chain_attempt ",
             $tail
         )
     };
 }
 
+/// Holds for an attempt whose transaction may be recorded once more: an abandoned one, or a
+/// split that has let go of its inputs and not landed.
+macro_rules! may_be_recorded_again {
+    () => {
+        "(chain_attempt.status = 'abandoned' \
+          OR (chain_attempt.kind = 'split' AND chain_attempt.status = 'superseded' \
+              AND chain_attempt.block_height IS NULL))"
+    };
+}
+
+/// The id to record a transaction under: a fresh one, or that of the attempt that carried
+/// the very same transaction before and was let go of.
+///
+/// Building is deterministic, so a record or a split given an input again after a
+/// refusal yields the transaction refused before, and a transaction has one row.
+pub async fn attempt_id_for(pool: &sqlx::PgPool, tx_hash: &[u8; 32]) -> Result<Uuid> {
+    let let_go: Option<Uuid> = sqlx::query_scalar(concat!(
+        "SELECT id FROM cw_core.chain_attempt WHERE tx_hash = $1 AND ",
+        may_be_recorded_again!()
+    ))
+    .bind(tx_hash.as_slice())
+    .fetch_optional(pool)
+    .await?;
+    Ok(let_go.unwrap_or_else(Uuid::now_v7))
+}
+
 /// Record a new attempt inside the caller's transaction, in `status='recorded'`,
-/// before its transaction is broadcast.
+/// before its transaction is broadcast. One recorded again under its id
+/// ([`attempt_id_for`]) starts over. It counts as never sent only when the single copy of
+/// it was refused.
 ///
 /// The caller must already hold the attempt's wallet advisory lock and run this
 /// as the first write of the record-before-broadcast transaction (the lock-order
@@ -396,12 +430,28 @@ pub async fn record_attempt_in_tx(
     let spent = serde_json::to_value(&attempt.spent_inputs)?;
     let produced = serde_json::to_value(&attempt.produced_outputs)?;
 
-    sqlx::query(
+    let id = sqlx::query_scalar(concat!(
         "INSERT INTO cw_core.chain_attempt \
            (id, kind, record_id, wallet_id, tx_hash, signed_tx, fee_lovelace, \
-            spent_inputs, produced_outputs, replaces_tx_hash, status) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'recorded')",
-    )
+            spent_inputs, produced_outputs, replaces_tx_hash, status, sends) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'recorded', 0) \
+         ON CONFLICT (id) DO UPDATE SET \
+            kind = EXCLUDED.kind, record_id = EXCLUDED.record_id, \
+            spent_inputs = EXCLUDED.spent_inputs, \
+            produced_outputs = EXCLUDED.produced_outputs, \
+            replaces_tx_hash = EXCLUDED.replaces_tx_hash, superseded_by = NULL, \
+            sends = CASE WHEN chain_attempt.status = 'abandoned' \
+                              AND chain_attempt.sends = 1 \
+                              AND chain_attempt.conflicting_tx_hash IS NULL \
+                         THEN 0 ELSE chain_attempt.sends END, \
+            status = 'recorded', mempool_entered_at = NULL, first_seen_on_chain_at = NULL, \
+            last_polled_at = NULL, presumed_dead_at = NULL, conflicting_tx_hash = NULL, \
+            yield_count = 0, created_at = now(), \
+            updated_at = now() \
+         WHERE chain_attempt.tx_hash = EXCLUDED.tx_hash AND ",
+        may_be_recorded_again!(),
+        " RETURNING id",
+    ))
     .bind(attempt.id)
     .bind(attempt.kind.as_str())
     .bind(attempt.record_id)
@@ -412,10 +462,93 @@ pub async fn record_attempt_in_tx(
     .bind(spent)
     .bind(produced)
     .bind(attempt.replaces_tx_hash.as_ref().map(|h| h.as_slice()))
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
 
-    Ok(attempt.id)
+    Ok(id)
+}
+
+/// Ask to send an attempt's transaction, and count the send. Done before the bytes are handed
+/// to anyone, so that no copy is out there without being counted.
+///
+/// Returns `false` when the attempt is over, and then its bytes must not go out: a worker that
+/// has lost its wallet lock may find it abandoned, with its inputs let go of and its record
+/// built again, and an old copy that landed now would do so next to the new one.
+pub async fn admit_send(pool: &sqlx::PgPool, attempt_id: Uuid) -> Result<bool> {
+    let admitted = sqlx::query(
+        "UPDATE cw_core.chain_attempt SET sends = sends + 1 \
+         WHERE id = $1 AND status IN ('recorded', 'broadcast', 'stuck')",
+    )
+    .bind(attempt_id)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        == 1;
+    Ok(admitted)
+}
+
+/// Take back the count of a send that [`admit_send`] has admitted and no provider has taken.
+pub async fn take_back_send(pool: &sqlx::PgPool, attempt_id: Uuid) -> Result<()> {
+    sqlx::query("UPDATE cw_core.chain_attempt SET sends = sends - 1 WHERE id = $1 AND sends > 0")
+        .bind(attempt_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Note that a node has, or has had, an attempt's transaction: advance the attempt to
+/// `broadcast` and flip its record to `submitted` with the attempt's projection
+/// (transaction id, fee, inputs) and one `submitted` event, in ONE transaction, so
+/// that no crash can leave the one done without the other.
+///
+/// The record is flipped only while it rides this attempt and does not say so yet,
+/// which makes the call idempotent: a redelivery neither re-stamps the attempt nor
+/// repeats the event. A record handed to a replacement is `submitted` already, and is
+/// flipped because the transaction it names is the original's, unless that one has been
+/// seen on chain meanwhile. Returns whether the
+/// record was flipped; `false` means a racing generation moved it, an earlier
+/// delivery got this far, or the attempt serves none.
+pub async fn mark_sent(pool: &sqlx::PgPool, attempt_id: Uuid) -> Result<bool> {
+    let Some(attempt) = load_attempt(pool, attempt_id).await? else {
+        return Ok(false);
+    };
+    let fee = i64::try_from(attempt.fee_lovelace)
+        .map_err(|_| Error::Config(format!("fee {} does not fit in i64", attempt.fee_lovelace)))?;
+
+    let mut tx = pool.begin().await?;
+    mark_broadcast(&mut *tx, attempt_id).await?;
+    let flipped: Option<Uuid> = sqlx::query_scalar(
+        "UPDATE cw_core.poe_record \
+         SET status = 'submitted', tx_hash = $2, actual_fee_lovelace = $3, spent_inputs = $4 \
+         WHERE id = $1 AND current_attempt_id = $5 \
+           AND (status = 'submitting' \
+                OR (status = 'submitted' AND tx_hash IS DISTINCT FROM $2 \
+                    AND block_height IS NULL)) \
+         RETURNING id",
+    )
+    .bind(attempt.record_id)
+    .bind(attempt.tx_hash.as_slice())
+    .bind(fee)
+    .bind(serde_json::to_value(&attempt.spent_inputs)?)
+    .bind(attempt.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(record_id) = flipped {
+        crate::events::append_subject_event(
+            &mut *tx,
+            "poe_record",
+            &record_id.to_string(),
+            "submitted",
+            &serde_json::json!({
+                "tx_hash": hex::encode(attempt.tx_hash),
+                "wallet_id": attempt.wallet_id,
+                "fee_lovelace": attempt.fee_lovelace,
+            }),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(flipped.is_some())
 }
 
 /// Advance a recorded attempt to `broadcast`, stamping `mempool_entered_at` to
@@ -424,36 +557,17 @@ pub async fn record_attempt_in_tx(
 /// Guarded so only a `recorded` attempt advances: zero rows affected means a
 /// concurrent path (a redelivery that re-broadcast) already advanced it, a benign
 /// no-op the caller treats as success. Returns whether the row advanced.
-pub async fn mark_broadcast(pool: &sqlx::PgPool, attempt_id: Uuid) -> Result<bool> {
+pub async fn mark_broadcast<'e, E>(executor: E, attempt_id: Uuid) -> Result<bool>
+where
+    E: sqlx::PgExecutor<'e>,
+{
     let advanced = sqlx::query(
         "UPDATE cw_core.chain_attempt \
          SET status = 'broadcast', mempool_entered_at = now(), updated_at = now() \
          WHERE id = $1 AND status = 'recorded'",
     )
     .bind(attempt_id)
-    .execute(pool)
-    .await?
-    .rows_affected()
-        == 1;
-    Ok(advanced)
-}
-
-/// Re-stamp an active-broadcaster attempt as `broadcast` with a fresh
-/// `mempool_entered_at`, used by the idempotent retry path when it re-broadcasts
-/// the recorded bytes.
-///
-/// Unlike [`mark_broadcast`] this admits a `recorded`, `broadcast`, or `stuck`
-/// attempt (a `stuck` attempt a retry re-broadcasts returns to `broadcast` with a
-/// fresh mempool entry), so a re-send refreshes the alert clock. It never touches
-/// a terminal or `superseded` attempt. Returns whether the row was re-stamped.
-pub async fn refresh_broadcast(pool: &sqlx::PgPool, attempt_id: Uuid) -> Result<bool> {
-    let advanced = sqlx::query(
-        "UPDATE cw_core.chain_attempt \
-         SET status = 'broadcast', mempool_entered_at = now(), updated_at = now() \
-         WHERE id = $1 AND status IN ('recorded', 'broadcast', 'stuck')",
-    )
-    .bind(attempt_id)
-    .execute(pool)
+    .execute(executor)
     .await?
     .rows_affected()
         == 1;
@@ -466,20 +580,42 @@ pub async fn refresh_broadcast(pool: &sqlx::PgPool, attempt_id: Uuid) -> Result<
 /// `stuck` is an operator-visible reconcile state, NOT a refund and NOT an input
 /// restore: the attempt stays in the reconcile and on-chain enumerations and can
 /// still land. Guarded so only a `broadcast` attempt transitions; zero rows means
-/// it already landed, was re-stamped, or was superseded. Returns whether the row
+/// it already landed or was superseded. Returns whether the row
 /// transitioned.
-pub async fn mark_stuck(pool: &sqlx::PgPool, attempt_id: Uuid) -> Result<bool> {
+pub async fn mark_stuck<'e, E>(executor: E, attempt_id: Uuid) -> Result<bool>
+where
+    E: sqlx::PgExecutor<'e>,
+{
     let advanced = sqlx::query(
         "UPDATE cw_core.chain_attempt \
          SET status = 'stuck', updated_at = now() \
          WHERE id = $1 AND status = 'broadcast'",
     )
     .bind(attempt_id)
-    .execute(pool)
+    .execute(executor)
     .await?
     .rows_affected()
         == 1;
     Ok(advanced)
+}
+
+/// Note that the operator has been told a stuck attempt is not to be found. Returns
+/// whether that was news.
+pub async fn mark_presumed_dead<'e, E>(executor: E, attempt_id: Uuid) -> Result<bool>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let noted = sqlx::query(
+        "UPDATE cw_core.chain_attempt \
+         SET presumed_dead_at = now(), updated_at = now() \
+         WHERE id = $1 AND status = 'stuck' AND presumed_dead_at IS NULL",
+    )
+    .bind(attempt_id)
+    .execute(executor)
+    .await?
+    .rows_affected()
+        == 1;
+    Ok(noted)
 }
 
 /// Mark an original attempt `superseded` and link it to the replacement that
@@ -516,48 +652,108 @@ pub async fn mark_superseded(
     Ok(advanced)
 }
 
-/// Restore a `superseded` original back to the active-broadcaster set when its
-/// cancelling replacement died before it could land, inside the caller's
-/// transaction.
-///
-/// The inverse of [`mark_superseded`]. A replacement that is abandoned by a
-/// deterministic node reject never took over the active-broadcaster role for real:
-/// the original it superseded is still a live, reconcilable transaction that can
-/// confirm. This returns the original to `broadcast` (it already reached the wire,
-/// so its `mempool_entered_at` is set) or to `recorded` (it never broadcast, so it
-/// has no mempool entry and must stay recoverable by the stranded-attempt sweep
-/// rather than masquerade as on-the-wire), and clears its `superseded_by` link.
-///
-/// Guarded to the exact original superseded BY this replacement
-/// (`status = 'superseded' AND superseded_by = $replacement`): a zero-row result
-/// means the original already moved on (it confirmed, was abandoned, or a racing
-/// path re-superseded it), and the caller must NOT then resurrect it. Returns
-/// whether the original was restored, so the caller routes the record accordingly.
-pub async fn unsupersede_in_tx(
-    tx: &mut sqlx::PgConnection,
-    original_id: Uuid,
-    superseded_by: Uuid,
-) -> Result<bool> {
-    let restored = sqlx::query(
-        "UPDATE cw_core.chain_attempt \
-         SET status = CASE WHEN mempool_entered_at IS NULL THEN 'recorded' ELSE 'broadcast' END, \
-             superseded_by = NULL, updated_at = now() \
-         WHERE id = $1 AND status = 'superseded' AND superseded_by = $2",
+/// Let a split that nobody has said they took leave its inputs to others, within the caller's
+/// transaction. It is `superseded` by whatever spends them next, and watched like any other
+/// until that has settled, because it may be on its way to the chain all the same. Returns
+/// whether it was still waiting.
+pub async fn retire_split_in_tx(tx: &mut sqlx::PgConnection, attempt_id: Uuid) -> Result<bool> {
+    let retired = sqlx::query(
+        "UPDATE cw_core.chain_attempt SET status = 'superseded', updated_at = now() \
+         WHERE id = $1 AND kind = 'split' AND status = 'recorded'",
     )
-    .bind(original_id)
-    .bind(superseded_by)
+    .bind(attempt_id)
     .execute(&mut *tx)
     .await?
     .rows_affected()
         == 1;
-    Ok(restored)
+    Ok(retired)
+}
+
+/// Make a published record show the transaction that stands for it, within the caller's
+/// transaction: its id, block, fee and inputs, all of the same one.
+///
+/// That is the one on chain, whichever of the record's it is. While none is, it is the one
+/// the record rides, or the active one while a replacement is awaited, once a node has
+/// taken it. A record with no such transaction keeps the last one it showed, in no block.
+pub async fn project_record_in_tx(tx: &mut sqlx::PgConnection, record_id: Uuid) -> Result<()> {
+    let projected = sqlx::query(
+        "UPDATE cw_core.poe_record r \
+         SET tx_hash = a.tx_hash, block_height = a.block_height, block_time = a.block_time, \
+             actual_fee_lovelace = a.fee_lovelace, spent_inputs = a.spent_inputs, \
+             first_seen_on_chain_at = COALESCE(r.first_seen_on_chain_at, a.first_seen_on_chain_at) \
+         FROM (SELECT a.* FROM cw_core.chain_attempt a \
+               JOIN cw_core.poe_record r ON r.id = a.record_id \
+               WHERE a.record_id = $1 AND a.status <> 'abandoned' \
+                 AND (a.block_height IS NOT NULL OR a.mempool_entered_at IS NOT NULL) \
+               ORDER BY a.status = 'confirmed' DESC, a.block_height DESC NULLS LAST, \
+                        a.id IS NOT DISTINCT FROM r.current_attempt_id DESC, \
+                        a.status = 'superseded', a.created_at DESC \
+               LIMIT 1) a \
+         WHERE r.id = $1 AND r.status IN ('submitted', 'confirmed')",
+    )
+    .bind(record_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if projected == 0 {
+        sqlx::query(
+            "UPDATE cw_core.poe_record SET block_height = NULL, block_time = NULL \
+             WHERE id = $1 AND status = 'submitted'",
+        )
+        .bind(record_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Give a record whose active transaction has died to the newest of its others that can
+/// still land, inside the caller's transaction. Returns whether there is one.
+///
+/// A replaced transaction stays valid, and may be on its way to the chain: it becomes the
+/// active one again, to be sent, watched and replaced like any other. It returns to
+/// `broadcast` if a node ever took it or it is on chain, and to `recorded` otherwise, which
+/// the recovery sweep then sends. A record that still has an active transaction, or a settled one, is
+/// left as it is.
+pub async fn hand_back_in_tx(tx: &mut sqlx::PgConnection, record_id: Uuid) -> Result<bool> {
+    let heir: Option<Uuid> = sqlx::query_scalar(
+        "UPDATE cw_core.chain_attempt \
+         SET status = CASE WHEN mempool_entered_at IS NULL AND block_height IS NULL \
+                           THEN 'recorded' ELSE 'broadcast' END, \
+             superseded_by = NULL, updated_at = now() \
+         WHERE id = (SELECT id FROM cw_core.chain_attempt \
+                     WHERE record_id = $1 AND status = 'superseded' \
+                     ORDER BY created_at DESC LIMIT 1) \
+           AND NOT EXISTS (SELECT 1 FROM cw_core.chain_attempt \
+                           WHERE record_id = $1 \
+                             AND status IN ('recorded', 'broadcast', 'stuck', 'confirmed')) \
+         RETURNING id",
+    )
+    .bind(record_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(heir) = heir else {
+        return Ok(false);
+    };
+    sqlx::query(
+        "UPDATE cw_core.poe_record SET current_attempt_id = $2, status = 'submitted' \
+         WHERE id = $1 AND current_attempt_id IS NULL AND status IN ('submitting', 'submitted')",
+    )
+    .bind(record_id)
+    .bind(heir)
+    .execute(&mut *tx)
+    .await?;
+    Ok(true)
 }
 
 /// Load one attempt by id, or `None` when no such row exists.
-pub async fn load_attempt(pool: &sqlx::PgPool, attempt_id: Uuid) -> Result<Option<ChainAttempt>> {
+pub async fn load_attempt<'e, E>(executor: E, attempt_id: Uuid) -> Result<Option<ChainAttempt>>
+where
+    E: sqlx::PgExecutor<'e>,
+{
     let row: Option<AttemptRow> = sqlx::query_as(select_attempt!("WHERE id = $1"))
         .bind(attempt_id)
-        .fetch_optional(pool)
+        .fetch_optional(executor)
         .await?;
     row.map(AttemptRow::into_attempt).transpose()
 }
@@ -617,12 +813,29 @@ pub async fn load_record_attempts(
     rows.into_iter().map(AttemptRow::into_attempt).collect()
 }
 
-/// Load every non-terminal attempt for a record within the caller's transaction,
-/// oldest first, for the in-transaction sibling-terminalisation walk.
+/// Lock every attempt of a record, in one order, for a transaction that is going to
+/// change more than one of them.
 ///
-/// The confirm authority abandons a winner's conflicting siblings in the same
-/// transaction that confirms the winner, so the sibling walk must read against the
-/// same snapshot. Same selection as [`load_record_attempts`].
+/// Every path locks an attempt before its record. One that locked an attempt, then the
+/// record, then another attempt would deadlock with a path that holds that other attempt
+/// and waits for the record. The lock is the one an update takes: a stronger one would also
+/// hold up whoever holds the record and points it at an attempt.
+pub async fn lock_record_attempts_in_tx(
+    tx: &mut sqlx::PgConnection,
+    record_id: Uuid,
+) -> Result<()> {
+    sqlx::query(
+        "SELECT 1 FROM cw_core.chain_attempt WHERE record_id = $1 \
+         ORDER BY id FOR NO KEY UPDATE",
+    )
+    .bind(record_id)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+/// Load every non-terminal attempt for a record within the caller's transaction,
+/// oldest first. Same selection as [`load_record_attempts`].
 pub async fn load_record_attempts_in_tx(
     tx: &mut sqlx::PgConnection,
     record_id: Uuid,
@@ -638,187 +851,198 @@ pub async fn load_record_attempts_in_tx(
     rows.into_iter().map(AttemptRow::into_attempt).collect()
 }
 
-/// Load every on-chain non-terminal-or-confirmed attempt (one with a block
-/// height), oldest block first, for the confirm authority's tip-derived pass.
-///
-/// The set is `{broadcast, stuck, superseded, confirmed}` with a block height: a
-/// `superseded` original that has landed is confirmed by the same authority, and a
-/// `confirmed` attempt is re-loaded so a post-confirmation reorg is caught inside
-/// the settlement window. A yielded mutation's attempt is skipped only while its
-/// `next_attempt_after` is in the future, so a wallet-lock yield is retried on a
-/// later pass rather than dropped.
-pub async fn load_onchain_attempts(pool: &sqlx::PgPool, limit: i64) -> Result<Vec<ChainAttempt>> {
+/// The attempts, not settled or abandoned, that spend an input of `winner` as well, within
+/// the caller's transaction.
+pub async fn live_rivals_in_tx(
+    tx: &mut sqlx::PgConnection,
+    wallet_id: Uuid,
+    winner: Uuid,
+    inputs: &[AttemptInput],
+) -> Result<Vec<ChainAttempt>> {
     let rows: Vec<AttemptRow> = sqlx::query_as(select_attempt!(
-        "WHERE status IN ('broadcast', 'stuck', 'superseded', 'confirmed') \
-         AND block_height IS NOT NULL \
-         AND (next_attempt_after IS NULL OR next_attempt_after <= now()) \
-         ORDER BY block_height ASC \
-         LIMIT $1"
+        "WHERE wallet_id = $1 AND id <> $2 \
+           AND status IN ('recorded', 'broadcast', 'stuck', 'superseded') \
+           AND EXISTS (SELECT 1 FROM jsonb_array_elements(spent_inputs) AS ours, \
+                                     jsonb_array_elements($3::jsonb) AS theirs \
+                       WHERE ours->'tx_hash' = theirs->'tx_hash' \
+                         AND ours->'index' = theirs->'index') \
+         ORDER BY created_at"
     ))
-    .bind(limit)
-    .fetch_all(pool)
+    .bind(wallet_id)
+    .bind(winner)
+    .bind(serde_json::to_value(inputs)?)
+    .fetch_all(&mut *tx)
     .await?;
     rows.into_iter().map(AttemptRow::into_attempt).collect()
 }
 
-/// Load every reconcile/watch attempt not yet on chain (no block height), oldest
-/// mempool entry first, for the mempool reconcile/alert pass.
+/// Load the landed attempts the confirm authority watches, longest waiting first: every
+/// one still to be settled, and the settled ones within `window` blocks of `tip`.
 ///
-/// The set is `{broadcast, stuck, superseded}` with no block height. A
-/// `superseded` original whose replacement is now the active broadcaster stays
-/// here until it is provably dead, so it can still land first. A yielded mutation's
-/// attempt is skipped only while its `next_attempt_after` is in the future.
-pub async fn load_reconcile_attempts(pool: &sqlx::PgPool, limit: i64) -> Result<Vec<ChainAttempt>> {
-    let rows: Vec<AttemptRow> = sqlx::query_as(select_attempt!(
-        "WHERE status IN ('broadcast', 'stuck', 'superseded') \
-         AND block_height IS NULL \
-         AND (next_attempt_after IS NULL OR next_attempt_after <= now()) \
-         ORDER BY mempool_entered_at ASC NULLS FIRST \
-         LIMIT $1"
-    ))
-    .bind(limit)
-    .fetch_all(pool)
-    .await?;
-    rows.into_iter().map(AttemptRow::into_attempt).collect()
-}
-
-/// Load the not-yet-on-chain attempts whose mempool entry is older than the alert
-/// threshold, oldest first, for the alert-only stuck reconcile pass.
-///
-/// The set is `{broadcast, stuck, superseded}` with no block height whose
-/// `mempool_entered_at` is older than `alert_after`. An attempt newer than the
-/// threshold is a normal in-flight transaction and is excluded. The predicate keys
-/// on `mempool_entered_at` (set on every (re-)broadcast), never on the record's
-/// `created_at`, so a rolled-back-then-resubmitted record's fresh replacement is
-/// never mistaken for a stale one. This pass only ever alerts: it transitions a
-/// `broadcast` attempt to `stuck` and raises an operator-visible reconcile alert,
-/// and never refunds, restores inputs, or abandons (those move only on a
-/// settlement-deep conflicting spend).
-pub async fn load_stuck_mempool_candidates(
+/// A settled attempt older than the window is past any reorg. Those are the whole publish
+/// history, so they are left out by the query and do not count towards its limit. An
+/// unsettled one is watched at any height: whether its transaction is still on chain is
+/// what is to be found out. A yielded mutation's attempt is skipped only while its
+/// `next_attempt_after` is in the future, so a wallet-lock yield is retried on a later pass
+/// rather than dropped. That holds outside the window too: a settled attempt whose rollback
+/// had to yield is watched until it has been dealt with, however far the tip moves on.
+pub async fn load_landed_attempts(
     pool: &sqlx::PgPool,
-    alert_after: std::time::Duration,
+    tip: u64,
+    window: u64,
     limit: i64,
 ) -> Result<Vec<ChainAttempt>> {
-    let alert_secs = i64::try_from(alert_after.as_secs())
-        .map_err(|_| Error::Config("alert horizon overflow".into()))?;
+    let above_height = i64::try_from(tip.saturating_sub(window))
+        .map_err(|_| Error::Config("tip block height overflow".into()))?;
     let rows: Vec<AttemptRow> = sqlx::query_as(select_attempt!(
-        "WHERE status IN ('broadcast', 'stuck', 'superseded') \
-         AND block_height IS NULL \
-         AND mempool_entered_at IS NOT NULL \
-         AND mempool_entered_at < now() - make_interval(secs => $1) \
-         ORDER BY mempool_entered_at ASC \
+        "WHERE block_height IS NOT NULL \
+         AND (status IN ('broadcast', 'stuck', 'superseded') \
+              OR (status = 'confirmed' \
+                  AND (block_height > $1 OR next_attempt_after IS NOT NULL))) \
+         AND (next_attempt_after IS NULL OR next_attempt_after <= now()) \
+         ORDER BY COALESCE(last_polled_at, created_at) ASC, block_height ASC \
          LIMIT $2"
     ))
-    .bind(alert_secs)
+    .bind(above_height)
     .bind(limit)
     .fetch_all(pool)
     .await?;
     rows.into_iter().map(AttemptRow::into_attempt).collect()
 }
 
-/// Whether an attempt's mempool entry is older than `horizon` (the long
-/// presumed-dead horizon), evaluated against the database clock.
+/// Load the attempts not on chain to our knowledge (no block height), longest waiting
+/// first.
 ///
-/// A `true` here is the gate for escalating a stuck attempt's alert AFTER a fresh
-/// not-found lookup; it is never on its own a proof of death. The age is measured
-/// from `mempool_entered_at` so a re-broadcast resets it.
-#[must_use]
-pub fn mempool_entry_older_than(
-    mempool_entered_at: Option<DateTime<Utc>>,
-    horizon: std::time::Duration,
-    now: DateTime<Utc>,
-) -> bool {
-    match mempool_entered_at {
-        Some(entered) => match chrono::Duration::from_std(horizon) {
-            Ok(horizon) => entered <= now - horizon,
-            Err(_) => false,
-        },
-        None => false,
-    }
-}
-
-/// Load specific attempts by id (the carried reorg suspects), regardless of the
-/// settlement window, so a suspect Pass A collected is always re-verified by a fresh
-/// lookup. A suspect whose row has since terminated is simply absent from the result.
-pub async fn load_attempts_by_ids(pool: &sqlx::PgPool, ids: &[Uuid]) -> Result<Vec<ChainAttempt>> {
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
+/// The set is `{recorded, broadcast, stuck, superseded}`. A `recorded` one belongs to it
+/// because the answer to a send can be lost: such a transaction lands unannounced, and the
+/// providers may take no other for as long as it goes unnoticed. A `superseded` original whose replacement
+/// is now the active broadcaster stays here until it is provably dead, so it can still land
+/// first. An attempt that never lands never leaves the set, which is why the batch rotates
+/// instead of starting from the oldest every time. A yielded mutation's attempt is skipped
+/// only while its `next_attempt_after` is in the future.
+pub async fn load_unlanded_attempts(pool: &sqlx::PgPool, limit: i64) -> Result<Vec<ChainAttempt>> {
     let rows: Vec<AttemptRow> = sqlx::query_as(select_attempt!(
-        "WHERE id = ANY($1) \
-         AND status IN ('broadcast', 'stuck', 'superseded', 'confirmed')"
+        "WHERE status IN ('recorded', 'broadcast', 'stuck', 'superseded') \
+         AND block_height IS NULL \
+         AND (next_attempt_after IS NULL OR next_attempt_after <= now()) \
+         ORDER BY COALESCE(last_polled_at, created_at) ASC, mempool_entered_at ASC \
+         LIMIT $1"
     ))
-    .bind(ids)
+    .bind(limit)
     .fetch_all(pool)
     .await?;
     rows.into_iter().map(AttemptRow::into_attempt).collect()
 }
 
-/// Whether a wallet has a CONFIRMED attempt, other than `exclude_tx_hash`, that
-/// spends `input_ref` and whose own confirmation has reached the settlement depth.
+/// Send attempts to the back of the polling order: they are taking their turn in a
+/// chain lookup now. One that another path is changing at this moment keeps its place, so
+/// that a pass over many attempts waits for none of them.
+pub async fn mark_polled(pool: &sqlx::PgPool, ids: &[Uuid]) -> Result<()> {
+    sqlx::query(
+        "UPDATE cw_core.chain_attempt SET last_polled_at = now() \
+         WHERE id IN (SELECT id FROM cw_core.chain_attempt WHERE id = ANY($1) \
+                      FOR NO KEY UPDATE SKIP LOCKED)",
+    )
+    .bind(ids)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The settled transaction that proves another one dead: it spent an input of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Conflict {
+    /// The settled transaction.
+    pub tx_hash: [u8; 32],
+    /// The block it is in.
+    pub block_height: u64,
+    /// How many blocks deep that is.
+    pub depth: u64,
+}
+
+/// Find a settled transaction of the wallet, other than `tx_hash` itself, that spends one
+/// of `inputs`.
 ///
-/// This is the settlement-deep proof-of-death conflict check the confirm authority
-/// runs before it abandons an attempt: an attempt is provably dead only when a
-/// confirmed transaction has spent one of its inputs AND that conflicting spend has
-/// itself reached the settlement threshold, so a shallow reorg of the conflicting
-/// spend cannot un-prove the death. The conflicting spend's own confirmation depth
-/// is `tip - block_height + 1`; the predicate requires it `>= settlement_depth`.
-/// The input is matched by the `(tx_hash, index)` reference inside the conflicting
-/// attempt's `spent_inputs` JSON array. Returns the conflicting attempt's
-/// `(tx_hash, depth)` when one exists, or `None` when no settlement-deep
-/// conflicting spend is found.
-pub async fn settlement_deep_conflicting_spend(
+/// It counts only from `settlement_depth` on, the depth a record settles at, so that a
+/// shallow reorg cannot un-prove what is concluded from it: the transaction with those
+/// inputs can never land.
+pub async fn settled_conflict(
     pool: &sqlx::PgPool,
     wallet_id: Uuid,
-    exclude_tx_hash: &[u8; 32],
-    input_ref: &UtxoRef,
-    tip_block_height: u64,
+    tx_hash: &[u8; 32],
+    inputs: &[AttemptInput],
+    tip: u64,
     settlement_depth: u64,
-) -> Result<Option<([u8; 32], u64)>> {
-    let tip = i64::try_from(tip_block_height)
+) -> Result<Option<Conflict>> {
+    let settled_at = i64::try_from((tip + 1).saturating_sub(settlement_depth))
         .map_err(|_| Error::Config("tip block height overflow".into()))?;
-    let depth = i64::try_from(settlement_depth)
-        .map_err(|_| Error::Config("settlement depth overflow".into()))?;
-    let input_hash = hex::encode(input_ref.tx_hash);
-    let input_index = i64::from(input_ref.output_index);
-
-    // A confirmed conflicting attempt on the same wallet, not this one, that spent
-    // the named input and whose own confirmation has reached the settlement depth.
-    // The depth predicate keys on the materialised tip the caller passes so the
-    // proof is the same depth a normal record settles at.
-    let row: Option<(Vec<u8>, i64)> = sqlx::query_as(
-        "SELECT tx_hash, block_height FROM cw_core.chain_attempt \
-         WHERE wallet_id = $1 \
-           AND status = 'confirmed' \
-           AND tx_hash <> $2 \
-           AND block_height IS NOT NULL \
-           AND ($6 - block_height + 1) >= $5 \
-           AND EXISTS ( \
-                 SELECT 1 FROM jsonb_array_elements(spent_inputs) e \
-                 WHERE e->>'tx_hash' = $3 AND (e->>'index')::bigint = $4 \
-               ) \
-         ORDER BY block_height ASC \
-         LIMIT 1",
-    )
-    .bind(wallet_id)
-    .bind(exclude_tx_hash.as_slice())
-    .bind(&input_hash)
-    .bind(input_index)
-    .bind(depth)
-    .bind(tip)
-    .fetch_optional(pool)
-    .await?;
-
-    match row {
-        Some((hash, height)) => {
-            let tx_hash = tx_hash_32(&hash)?;
-            let conflict_height = u64::try_from(height)
+    for input in inputs {
+        let conflict: Option<(Vec<u8>, i64)> = sqlx::query_as(
+            "SELECT tx_hash, block_height FROM cw_core.chain_attempt \
+             WHERE wallet_id = $1 AND status = 'confirmed' AND tx_hash <> $2 \
+               AND block_height <= $3 \
+               AND spent_inputs @> jsonb_build_array(jsonb_build_object( \
+                     'tx_hash', $4::text, 'index', $5::bigint)) \
+             ORDER BY block_height \
+             LIMIT 1",
+        )
+        .bind(wallet_id)
+        .bind(tx_hash.as_slice())
+        .bind(settled_at)
+        .bind(&input.tx_hash)
+        .bind(i64::from(input.index))
+        .fetch_optional(pool)
+        .await?;
+        if let Some((winner, height)) = conflict {
+            let block_height = u64::try_from(height)
                 .map_err(|_| Error::Config("conflicting spend height is negative".into()))?;
-            let conflict_depth = tip_block_height.saturating_sub(conflict_height) + 1;
-            Ok(Some((tx_hash, conflict_depth)))
+            return Ok(Some(Conflict {
+                tx_hash: tx_hash_32(&winner)?,
+                block_height,
+                depth: (tip + 1).saturating_sub(block_height),
+            }));
         }
-        None => Ok(None),
     }
+    Ok(None)
+}
+
+/// The attempts, not settled or abandoned, that spend an output of the transaction
+/// `producer`, within the caller's transaction.
+pub async fn live_spenders_in_tx(
+    tx: &mut sqlx::PgConnection,
+    wallet_id: Uuid,
+    producer: &[u8; 32],
+) -> Result<Vec<ChainAttempt>> {
+    let rows: Vec<AttemptRow> = sqlx::query_as(select_attempt!(
+        "WHERE wallet_id = $1 AND status IN ('recorded', 'broadcast', 'stuck', 'superseded') \
+           AND spent_inputs @> jsonb_build_array(jsonb_build_object('tx_hash', $2::text)) \
+         ORDER BY created_at"
+    ))
+    .bind(wallet_id)
+    .bind(hex::encode(producer))
+    .fetch_all(&mut *tx)
+    .await?;
+    rows.into_iter().map(AttemptRow::into_attempt).collect()
+}
+
+/// Watch again the attempts of a record that were abandoned because `winner` had settled
+/// against them, now that it has been taken off the chain. Within the caller's transaction,
+/// which holds the locks of [`lock_record_attempts_in_tx`].
+pub async fn revive_losers_in_tx(
+    tx: &mut sqlx::PgConnection,
+    record_id: Uuid,
+    winner: &[u8; 32],
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE cw_core.chain_attempt \
+         SET status = 'superseded', conflicting_tx_hash = NULL, updated_at = now() \
+         WHERE record_id = $1 AND status = 'abandoned' AND conflicting_tx_hash = $2",
+    )
+    .bind(record_id)
+    .bind(winner.as_slice())
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
 }
 
 /// Mark a landed attempt `confirmed`, pinning its coordinates, within the caller's
@@ -826,7 +1050,7 @@ pub async fn settlement_deep_conflicting_spend(
 ///
 /// Guarded so the flip fires only on a genuine transition: a `broadcast`/`stuck`/
 /// `superseded` attempt that has landed, or a `confirmed` attempt re-observed at a
-/// DIFFERENT block height (a reorg moved it, which needs a re-index). A `confirmed`
+/// DIFFERENT block height (a reorg moved it). A `confirmed`
 /// attempt re-observed at the SAME height matches zero rows, so a deeper
 /// confirmation count is a true no-op. `first_seen_on_chain_at` is set once.
 /// Returns whether the row transitioned.
@@ -857,22 +1081,45 @@ pub async fn mark_confirmed_in_tx(
     Ok(flipped)
 }
 
-/// Mark an attempt `abandoned`, clearing its coordinates and stamping the
-/// settlement-deep proof-of-death evidence, within the caller's transaction.
+/// Mark an attempt `abandoned` because a node refused the only copy of its transaction there
+/// is, within the caller's transaction.
 ///
-/// Runs only when the attempt is provably dead by a settlement-deep conflicting
-/// spend; the evidence (the confirmed conflicting transaction hash and the
-/// confirmation depth it had reached) is recorded so the transition is auditable.
-/// Guarded to a non-terminal attempt so a converging path cannot abandon a
-/// `confirmed` or already-`abandoned` row. Returns whether the row transitioned.
-pub async fn mark_abandoned_in_tx(tx: &mut sqlx::PgConnection, attempt_id: Uuid) -> Result<bool> {
+/// Bytes that no node has cannot land. Returns `false`, and changes nothing, when another copy
+/// has been sent, or a node is known to have the transaction: the refusal then says nothing,
+/// because a node that has a transaction refuses it for the inputs it has taken itself.
+pub async fn mark_refused_in_tx(tx: &mut sqlx::PgConnection, attempt_id: Uuid) -> Result<bool> {
+    let flipped = sqlx::query(
+        "UPDATE cw_core.chain_attempt \
+         SET status = 'abandoned', next_attempt_after = NULL, updated_at = now() \
+         WHERE id = $1 AND status = 'recorded' AND sends = 1 AND block_height IS NULL",
+    )
+    .bind(attempt_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    Ok(flipped)
+}
+
+/// Mark an attempt `abandoned`, clearing its coordinates, within the caller's transaction,
+/// because its transaction is dead: a settled one conflicts with it. That one is kept, so that
+/// the attempt can be watched again if it is rolled back.
+///
+/// Guarded to a non-terminal attempt so a converging path cannot
+/// abandon a `confirmed` or already-`abandoned` row. Returns whether the row transitioned.
+pub async fn mark_abandoned_in_tx(
+    tx: &mut sqlx::PgConnection,
+    attempt_id: Uuid,
+    conflict: &Conflict,
+) -> Result<bool> {
     let flipped = sqlx::query(
         "UPDATE cw_core.chain_attempt \
          SET status = 'abandoned', block_height = NULL, block_time = NULL, \
-             next_attempt_after = NULL, updated_at = now() \
+             conflicting_tx_hash = $2, next_attempt_after = NULL, updated_at = now() \
          WHERE id = $1 AND status NOT IN ('confirmed', 'abandoned')",
     )
     .bind(attempt_id)
+    .bind(conflict.tx_hash.as_slice())
     .execute(&mut *tx)
     .await?
     .rows_affected()
@@ -892,7 +1139,7 @@ pub async fn repin_attempt_in_tx(
     tx: &mut sqlx::PgConnection,
     attempt_id: Uuid,
     block_height: u64,
-    block_time: Option<DateTime<Utc>>,
+    block_time: DateTime<Utc>,
 ) -> Result<u64> {
     let height =
         i64::try_from(block_height).map_err(|_| Error::Config("block height overflow".into()))?;
@@ -925,7 +1172,7 @@ pub async fn repin_confirmed_attempt_in_tx(
     tx: &mut sqlx::PgConnection,
     attempt_id: Uuid,
     block_height: u64,
-    block_time: Option<DateTime<Utc>>,
+    block_time: DateTime<Utc>,
 ) -> Result<u64> {
     let height =
         i64::try_from(block_height).map_err(|_| Error::Config("block height overflow".into()))?;
@@ -972,6 +1219,16 @@ pub async fn stamp_yield(
     .fetch_one(pool)
     .await?;
     u32::try_from(new_count.max(0)).map_err(|_| Error::Config("yield_count overflow".into()))
+}
+
+/// Withdraw the retry hint of [`stamp_yield`]: the chain says there is nothing to change
+/// after all.
+pub async fn clear_yield(pool: &sqlx::PgPool, attempt_id: Uuid) -> Result<()> {
+    sqlx::query("UPDATE cw_core.chain_attempt SET next_attempt_after = NULL WHERE id = $1")
+        .bind(attempt_id)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 /// Decode a stored `bytea` transaction hash to its fixed 32-byte array, rejecting

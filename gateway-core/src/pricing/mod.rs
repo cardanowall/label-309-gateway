@@ -31,8 +31,9 @@ pub mod pg_pricing;
 pub mod units;
 
 pub use fx_refresh::{
-    ensure_fx_seeded, fx_refresh, fx_refresh_policy, fx_refresh_schedule, FxRefreshConfig,
-    FxRefreshHandler, FxRefreshOutcome, SkipReason, DEFAULT_FX_REFRESH_SCHEDULE, FX_REFRESH_QUEUE,
+    ensure_fx_seeded, fx_refresh, fx_refresh_policy, fx_refresh_schedule, record_reading,
+    FxReading, FxRefreshConfig, FxRefreshHandler, FxRefreshOutcome, SkipReason,
+    DEFAULT_FX_REFRESH_SCHEDULE, FX_REFRESH_QUEUE,
 };
 pub use oracle::{
     CoinGeckoConfig, CoinGeckoTier, CoinPriceProvider, CoinPrices, PriceProviderError,

@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 use chrono::{Duration as ChronoDuration, Utc};
 use gateway_core::chain::gateway::{
     build_failover_gateway, chain_error, BlockInfo, ChainErrorClass, ChainGateway, ChainTip,
-    FailoverGateway, KoiosGateway, Label309RecordsResult, ProviderCooldown, ProviderKind,
-    TxCborMap, TxConfirmation, TxConfirmationMap, TxPresence, KOIOS_KEYLESS_CHUNK,
+    FailoverGateway, KoiosGateway, Label309Page, ProviderCooldown, ProviderKind, TxCborMap,
+    TxConfirmation, TxConfirmationMap, KOIOS_KEYLESS_CHUNK,
 };
 use gateway_core::chain::params::{KoiosConfig, Network};
 use gateway_core::testsupport::TestDb;
@@ -69,12 +69,12 @@ impl ChainGateway for FakeGateway {
     async fn get_tx_confirmations(&self, tx_hashes: &[[u8; 32]]) -> Result<TxConfirmationMap> {
         Ok(tx_hashes
             .iter()
-            .map(|h| (*h, TxConfirmation::not_on_chain()))
+            .map(|h| (*h, TxConfirmation::NotOnChain))
             .collect())
     }
 
-    async fn get_block_info(&self, _block_height: u64) -> Result<Option<BlockInfo>> {
-        Ok(None)
+    async fn get_block_info(&self, _block_height: u64) -> Result<BlockInfo> {
+        unreachable!("nothing here reads a block")
     }
 
     async fn get_tip(&self) -> Result<ChainTip> {
@@ -88,24 +88,13 @@ impl ChainGateway for FakeGateway {
         Ok(HashMap::new())
     }
 
-    async fn fetch_label309_records_since(
+    async fn fetch_label309_page(
         &self,
-        _after_block_height: u64,
-        _exclude_tx_hashes: &[[u8; 32]],
-        _tip_block_height: u64,
-        _max_records: u32,
-    ) -> Result<Label309RecordsResult> {
-        Ok(Label309RecordsResult::default())
-    }
-
-    async fn fetch_label309_records_since_alternate(
-        &self,
-        _after_block_height: u64,
-        _exclude_tx_hashes: &[[u8; 32]],
-        _tip_block_height: u64,
-        _max_records: u32,
-    ) -> Result<Label309RecordsResult> {
-        Ok(Label309RecordsResult::default())
+        _after: u64,
+        _up_to: u64,
+        _max_records: usize,
+    ) -> Result<Label309Page> {
+        unreachable!("nothing here scans the chain")
     }
 }
 
@@ -522,6 +511,95 @@ async fn a_secondary_reject_with_the_primary_parked_stays_a_clean_deterministic_
     ));
 }
 
+/// A primary over its rate has not looked at the transaction either.
+#[tokio::test]
+async fn a_secondary_reject_after_a_rate_limited_primary_stands() {
+    let db = TestDb::fresh().await.expect("test database");
+    let primary = FakeGateway::err(chain_error(ChainErrorClass::Http { status: 429 }, "429"));
+    let secondary = FakeGateway::err(chain_error(
+        ChainErrorClass::NodeReject { status: 400 },
+        "node rejected the transaction body",
+    ));
+
+    let err = failover(&db, primary, secondary)
+        .submit_tx(&[0x84])
+        .await
+        .expect_err("the secondary rejects");
+
+    assert!(gateway_core::chain::gateway::is_deterministic_node_reject(
+        &err
+    ));
+}
+
+/// A provider that asked for a pause gets it, in either place.
+#[tokio::test]
+async fn a_parked_secondary_is_not_asked() {
+    use gateway_core::chain::gateway::classify_chain_error;
+    let db = TestDb::fresh().await.expect("test database");
+    let store = ProviderCooldown::new(db.pool.clone());
+    let unavailable = || chain_error(ChainErrorClass::Http { status: 503 }, "down");
+    let too_many = || chain_error(ChainErrorClass::Http { status: 429 }, "429");
+
+    let err = failover(
+        &db,
+        FakeGateway::err(unavailable()),
+        FakeGateway::err(too_many()),
+    )
+    .submit_tx(&[0x84])
+    .await
+    .expect_err("both fail");
+    assert_eq!(
+        classify_chain_error(&err),
+        Some(ChainErrorClass::Http { status: 429 })
+    );
+    let parked_until = store
+        .active_until(ProviderKind::Blockfrost, Network::Preprod)
+        .await
+        .expect("read cooldown")
+        .expect("the secondary is parked by its own 429");
+
+    let calls = Arc::new(AtomicU32::new(0));
+    let over = |primary: FakeGateway| {
+        FailoverGateway::new(
+            primary,
+            CountingSecondary {
+                calls: calls.clone(),
+            },
+            ProviderKind::Koios,
+            ProviderKind::Blockfrost,
+            store.clone(),
+            Network::Preprod,
+        )
+    };
+    let err = over(FakeGateway::err(unavailable()))
+        .submit_tx(&[0x84])
+        .await
+        .expect_err("nobody else to ask");
+    assert_eq!(
+        classify_chain_error(&err),
+        Some(ChainErrorClass::Http { status: 503 }),
+        "the primary's own failure"
+    );
+
+    let sooner = Utc::now() + ChronoDuration::seconds(60);
+    store
+        .engage(ProviderKind::Koios, Network::Preprod, sooner)
+        .await
+        .expect("park the primary");
+    let err = over(FakeGateway::ok([1; 32]))
+        .submit_tx(&[0x84])
+        .await
+        .expect_err("both are parked");
+    let gateway_core::Error::ChainRateLimitStorm { cooldown_until } = err else {
+        panic!("both providers are rate-limiting: {err:?}");
+    };
+    assert!(
+        cooldown_until < parked_until,
+        "one is free again before that"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
 /// A secondary that only counts its submit calls, so a "never called" assertion
 /// has a concrete observable.
 struct CountingSecondary {
@@ -534,10 +612,11 @@ impl ChainGateway for CountingSecondary {
         Ok([0xff; 32])
     }
     async fn get_tx_confirmations(&self, _h: &[[u8; 32]]) -> Result<TxConfirmationMap> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(HashMap::new())
     }
-    async fn get_block_info(&self, _b: u64) -> Result<Option<BlockInfo>> {
-        Ok(None)
+    async fn get_block_info(&self, _b: u64) -> Result<BlockInfo> {
+        unreachable!("nothing here reads a block")
     }
     async fn get_tip(&self) -> Result<ChainTip> {
         Ok(ChainTip {
@@ -548,24 +627,13 @@ impl ChainGateway for CountingSecondary {
     async fn fetch_tx_cbor_by_hashes(&self, _h: &[[u8; 32]]) -> Result<TxCborMap> {
         Ok(HashMap::new())
     }
-    async fn fetch_label309_records_since(
+    async fn fetch_label309_page(
         &self,
-        _a: u64,
-        _exclude_tx_hashes: &[[u8; 32]],
-        _t: u64,
-        _m: u32,
-    ) -> Result<Label309RecordsResult> {
-        Ok(Label309RecordsResult::default())
-    }
-
-    async fn fetch_label309_records_since_alternate(
-        &self,
-        _a: u64,
-        _exclude_tx_hashes: &[[u8; 32]],
-        _t: u64,
-        _m: u32,
-    ) -> Result<Label309RecordsResult> {
-        Ok(Label309RecordsResult::default())
+        _after: u64,
+        _up_to: u64,
+        _max_records: usize,
+    ) -> Result<Label309Page> {
+        unreachable!("nothing here scans the chain")
     }
 }
 
@@ -582,8 +650,8 @@ impl ChainGateway for CountingPrimary {
     async fn get_tx_confirmations(&self, _h: &[[u8; 32]]) -> Result<TxConfirmationMap> {
         Ok(HashMap::new())
     }
-    async fn get_block_info(&self, _b: u64) -> Result<Option<BlockInfo>> {
-        Ok(None)
+    async fn get_block_info(&self, _b: u64) -> Result<BlockInfo> {
+        unreachable!("nothing here reads a block")
     }
     async fn get_tip(&self) -> Result<ChainTip> {
         Ok(ChainTip {
@@ -594,24 +662,13 @@ impl ChainGateway for CountingPrimary {
     async fn fetch_tx_cbor_by_hashes(&self, _h: &[[u8; 32]]) -> Result<TxCborMap> {
         Ok(HashMap::new())
     }
-    async fn fetch_label309_records_since(
+    async fn fetch_label309_page(
         &self,
-        _a: u64,
-        _exclude_tx_hashes: &[[u8; 32]],
-        _t: u64,
-        _m: u32,
-    ) -> Result<Label309RecordsResult> {
-        Ok(Label309RecordsResult::default())
-    }
-
-    async fn fetch_label309_records_since_alternate(
-        &self,
-        _a: u64,
-        _exclude_tx_hashes: &[[u8; 32]],
-        _t: u64,
-        _m: u32,
-    ) -> Result<Label309RecordsResult> {
-        Ok(Label309RecordsResult::default())
+        _after: u64,
+        _up_to: u64,
+        _max_records: usize,
+    ) -> Result<Label309Page> {
+        unreachable!("nothing here scans the chain")
     }
 }
 
@@ -645,7 +702,7 @@ async fn koios_chunks_tx_status_requests_at_the_keyless_limit() {
     let chunk_sizes_server = chunk_sizes.clone();
 
     // 30 distinct hashes -> at 14/chunk that is 3 chunks (14, 14, 2). Every hash
-    // comes back as not-on-chain (num_confirmations 0), so no /tx_info follows
+    // comes back as not-on-chain (num_confirmations null), so no /tx_info follows
     // and the only requests are the /tx_status chunks.
     let total = 30usize;
 
@@ -674,14 +731,14 @@ async fn koios_chunks_tx_status_requests_at_the_keyless_limit() {
                 .unwrap_or(0);
             chunk_sizes_server.lock().unwrap().push(count);
 
-            // Answer every requested hash as not-on-chain (num_confirmations 0).
+            // Answer every requested hash as not-on-chain (num_confirmations null).
             let rows: Vec<serde_json::Value> = parsed
                 .get("_tx_hashes")
                 .and_then(|v| v.as_array())
                 .map(|hashes| {
                     hashes
                         .iter()
-                        .map(|h| serde_json::json!({ "tx_hash": h, "num_confirmations": 0 }))
+                        .map(|h| serde_json::json!({ "tx_hash": h, "num_confirmations": null }))
                         .collect()
                 })
                 .unwrap_or_default();
@@ -714,7 +771,7 @@ async fn koios_chunks_tx_status_requests_at_the_keyless_limit() {
 
     // Every requested hash is answered (the uniform contract), all not-on-chain.
     assert_eq!(map.len(), total);
-    assert!(map.values().all(|c| c.num_confirmations == 0));
+    assert!(map.values().all(|c| *c == TxConfirmation::NotOnChain));
 
     server.await.ok();
 
@@ -816,8 +873,7 @@ async fn koios_submit_rejects_a_malformed_returned_hash() {
         .submit_tx(&[0x84])
         .await
         .expect_err("a malformed hash must be rejected");
-    // A malformed returned hash is a deterministic BadResponse (the provider
-    // answered, but the body did not parse): it must not fail over.
+    // The provider answered, but the body did not parse.
     assert_eq!(
         gateway_core::chain::gateway::classify_chain_error(&err),
         Some(ChainErrorClass::BadResponse)
@@ -839,32 +895,112 @@ async fn koios_two_step_confirmation_hydrates_from_fixtures() {
         .expect("two-step confirmations");
 
     assert_eq!(map.len(), 4, "every requested hash is answered");
-    let c11 = map.get(&[0x11; 32]).unwrap();
-    assert_eq!(c11.num_confirmations, 5);
-    assert_eq!(c11.block_height, Some(2_891_230));
-    assert!(c11.block_time.is_some());
-    // 0x44 had a confirmation at /tx_status but is ABSENT from /tx_info: a
-    // confirmation count with no coordinates is incomplete data. Its numeric
-    // shape stays not-on-chain (the confirm authority never settles a record at
-    // a fabricated height 0), but its presence is INCONCLUSIVE — /tx_status
-    // positively saw the hash, so a money decision must not read the lag window
-    // as proof the transaction does not exist.
-    let c44 = map.get(&[0x44; 32]).unwrap();
+    assert!(matches!(
+        map[&[0x11; 32]],
+        TxConfirmation::OnChain {
+            num_confirmations: 5,
+            block_height: 2_891_230,
+            ..
+        }
+    ));
+    assert_eq!(map[&[0x22; 32]], TxConfirmation::NotOnChain);
+    // Counted by /tx_status, missing from /tx_info.
+    assert_eq!(map[&[0x44; 32]], TxConfirmation::Inconclusive);
+}
+
+/// Koios answers in chunks. The one it fails on leaves its own transactions open; the
+/// answers for the rest stand.
+#[tokio::test]
+async fn koios_failing_on_one_chunk_leaves_only_that_chunk_open() {
+    let first_chunk = KOIOS_KEYLESS_CHUNK as u8;
+    let absent: Vec<serde_json::Value> = (0..first_chunk)
+        .map(|i| serde_json::json!({ "tx_hash": hex::encode([i; 32]), "num_confirmations": null }))
+        .collect();
+    let base = serve(vec![
+        ("HTTP/1.1 200 OK", serde_json::to_string(&absent).unwrap()),
+        ("HTTP/1.1 500 Internal Server Error", "{}".to_string()),
+    ])
+    .await;
+    let hashes: Vec<[u8; 32]> = (0..=first_chunk).map(|i| [i; 32]).collect();
+
+    let map = koios_at(base)
+        .get_tx_confirmations(&hashes)
+        .await
+        .expect("the lookup stands without the failed chunk");
+    assert_eq!(map[&[0; 32]], TxConfirmation::NotOnChain);
+    assert_eq!(map[&[first_chunk; 32]], TxConfirmation::Inconclusive);
+}
+
+/// What Koios has said about the transactions not on chain stands even if it then fails
+/// to give the details of every one that is.
+#[tokio::test]
+async fn koios_without_the_details_still_answers_who_is_absent() {
+    let base = serve(vec![
+        ("HTTP/1.1 200 OK", TX_STATUS.to_string()),
+        ("HTTP/1.1 200 OK", "<html>".to_string()),
+    ])
+    .await;
+    let map = koios_at(base)
+        .get_tx_confirmations(&[[0x11; 32], [0x22; 32]])
+        .await
+        .expect("the lookup stands without the details");
+    assert_eq!(map[&[0x11; 32]], TxConfirmation::Inconclusive);
+    assert_eq!(map[&[0x22; 32]], TxConfirmation::NotOnChain);
+}
+
+/// A fixture whose block was made just now: a provider that shows an old one is not believed.
+fn made_now(fixture: &str) -> String {
+    fixture.replace("1733400060", &chrono::Utc::now().timestamp().to_string())
+}
+
+fn blockfrost_at(base_url: String) -> gateway_core::chain::gateway::BlockfrostGateway {
+    gateway_core::chain::gateway::BlockfrostGateway::with_client(
+        reqwest::Client::builder().build().expect("client"),
+        Network::Preprod,
+        base_url,
+        "test-project-id".to_string().into(),
+    )
+}
+
+/// A provider that has stopped following the chain goes on answering, with a tip that is right
+/// and never changes. The other one is asked then, and when that one has stopped too, there is
+/// no tip.
+#[tokio::test]
+async fn a_tip_that_has_stopped_moving_is_not_taken() {
+    let db = TestDb::fresh().await.expect("test database");
+    let pair = |koios: String, blockfrost: String| {
+        FailoverGateway::new(
+            koios_at(koios),
+            blockfrost_at(blockfrost),
+            ProviderKind::Koios,
+            ProviderKind::Blockfrost,
+            ProviderCooldown::new(db.pool.clone()),
+            Network::Preprod,
+        )
+    };
+    let ok = |body: String| serve(vec![("HTTP/1.1 200 OK", body)]);
+    let moving = made_now(BLOCKFROST_BLOCKS_LATEST).replace("2891234", "2900000");
+
+    let gateway = pair(ok(TIP.to_string()).await, ok(moving).await);
     assert_eq!(
-        c44.num_confirmations, 0,
-        "a hash missing from /tx_info is incomplete, never confirms"
+        gateway.get_tip().await.expect("a tip").block_height,
+        2_900_000
     );
-    assert!(c44.block_height.is_none());
-    assert_eq!(c44.presence(), TxPresence::Inconclusive);
-    // 0x22 was mempool-only at /tx_status: affirmatively not on chain.
-    let c22 = map.get(&[0x22; 32]).unwrap();
-    assert_eq!(c22.num_confirmations, 0);
-    assert_eq!(c22.presence(), TxPresence::Absent);
+
+    let gateway = pair(
+        ok(TIP.to_string()).await,
+        ok(BLOCKFROST_BLOCKS_LATEST.to_string()).await,
+    );
+    let err = gateway.get_tip().await.expect_err("both have stopped");
+    assert!(
+        err.to_string().contains("has not seen a new block"),
+        "{err}"
+    );
 }
 
 #[tokio::test]
 async fn koios_tip_reads_block_height_and_epoch_from_fixture() {
-    let base = serve(vec![("HTTP/1.1 200 OK", TIP.to_string())]).await;
+    let base = serve(vec![("HTTP/1.1 200 OK", made_now(TIP))]).await;
     let tip = koios_at(base).get_tip().await.expect("tip read");
     assert_eq!(tip.block_height, 2_891_234);
     // The same `/tip` read carries the epoch, so the scan can materialise it.
@@ -872,23 +1008,24 @@ async fn koios_tip_reads_block_height_and_epoch_from_fixture() {
 }
 
 #[tokio::test]
-async fn koios_block_info_decodes_a_fixture_row_and_404_is_none() {
+async fn koios_block_info_reads_a_block_and_fails_without_one() {
     let base = serve(vec![("HTTP/1.1 200 OK", BLOCKS_BY_HEIGHT.to_string())]).await;
     let info = koios_at(base)
         .get_block_info(2_891_223)
         .await
-        .expect("block info")
-        .expect("the fixture row is present");
+        .expect("block info");
     assert_eq!(info.block_height, 2_891_223);
     assert_eq!(info.block_hash, [0xab; 32]);
 
-    // An empty array (no block at this height) reads as None.
+    // An instance without the block is behind, and another one is to be asked.
     let base = serve(vec![("HTTP/1.1 200 OK", "[]".to_string())]).await;
-    assert!(koios_at(base)
+    let error = koios_at(base)
         .get_block_info(999)
         .await
-        .expect("empty block read")
-        .is_none());
+        .expect_err("no such block");
+    assert!(gateway_core::chain::gateway::is_transient_chain_error(
+        &error
+    ));
 }
 
 #[tokio::test]
@@ -929,11 +1066,185 @@ async fn blockfrost_confirmation_derives_count_from_a_single_tip_read() {
         .get_tx_confirmations(&[[0x11; 32]])
         .await
         .expect("blockfrost confirmations");
-    let c = map.get(&[0x11; 32]).unwrap();
-    assert_eq!(c.block_height, Some(2_891_230));
     // tip 2891234 - block 2891230 + 1 = 5 confirmations.
-    assert_eq!(c.num_confirmations, 5);
-    assert!(c.block_time.is_some());
+    assert!(matches!(
+        map[&[0x11; 32]],
+        TxConfirmation::OnChain {
+            num_confirmations: 5,
+            block_height: 2_891_230,
+            ..
+        }
+    ));
+}
+
+/// The server the tests of one bad transaction ask: it fails on the first, has the second
+/// on chain and does not know the third.
+async fn blockfrost_failing_on_one_transaction() -> gateway_core::chain::gateway::BlockfrostGateway
+{
+    let base = serve(vec![
+        ("HTTP/1.1 500 Internal Server Error", "{}".to_string()),
+        ("HTTP/1.1 200 OK", BLOCKFROST_TX.to_string()),
+        ("HTTP/1.1 200 OK", BLOCKFROST_BLOCKS_LATEST.to_string()),
+        ("HTTP/1.1 404 Not Found", "{}".to_string()),
+    ])
+    .await;
+    gateway_core::chain::gateway::BlockfrostGateway::with_client(
+        reqwest::Client::builder().build().expect("client"),
+        Network::Preprod,
+        base,
+        "test-project-id".to_string().into(),
+    )
+}
+
+/// A provider that keeps failing on one transaction does not take the answers for the
+/// others with it: every transaction of the batch would stop being watched.
+#[tokio::test]
+async fn blockfrost_failing_on_one_transaction_answers_for_the_others() {
+    let map = blockfrost_failing_on_one_transaction()
+        .await
+        .get_tx_confirmations(&[[0x99; 32], [0x11; 32], [0xaa; 32]])
+        .await
+        .expect("the lookup stands without the failed transaction");
+    assert_eq!(map[&[0x99; 32]], TxConfirmation::Inconclusive);
+    assert!(matches!(map[&[0x11; 32]], TxConfirmation::OnChain { .. }));
+    assert_eq!(map[&[0xaa; 32]], TxConfirmation::NotOnChain);
+}
+
+/// An answer about another transaction says nothing about the one that was asked for: its
+/// block would confirm a record that is not there.
+#[tokio::test]
+async fn blockfrost_answering_about_another_transaction_confirms_nothing() {
+    let base = serve(vec![
+        ("HTTP/1.1 200 OK", BLOCKFROST_TX.to_string()),
+        ("HTTP/1.1 200 OK", BLOCKFROST_TX.to_string()),
+        ("HTTP/1.1 200 OK", BLOCKFROST_BLOCKS_LATEST.to_string()),
+    ])
+    .await;
+    let gw = gateway_core::chain::gateway::BlockfrostGateway::with_client(
+        reqwest::Client::builder().build().expect("client"),
+        Network::Preprod,
+        base,
+        "test-project-id".to_string().into(),
+    );
+    let map = gw
+        .get_tx_confirmations(&[[0x99; 32], [0x11; 32]])
+        .await
+        .expect("the lookup stands without the wrong answer");
+    assert_eq!(map[&[0x99; 32]], TxConfirmation::Inconclusive);
+    assert!(matches!(map[&[0x11; 32]], TxConfirmation::OnChain { .. }));
+}
+
+/// What the first provider cannot tell is asked of the second.
+#[tokio::test]
+async fn failover_asks_the_second_provider_about_what_the_first_left_open() {
+    let db = TestDb::fresh().await.expect("test database");
+    let status = serde_json::json!([{ "tx_hash": "99".repeat(32), "num_confirmations": 2 }]);
+    let info = serde_json::json!([{
+        "tx_hash": "99".repeat(32),
+        "block_height": 700,
+        "tx_timestamp": 1_700_000_000_u64,
+    }]);
+    let second = koios_at(
+        serve(vec![
+            ("HTTP/1.1 200 OK", status.to_string()),
+            ("HTTP/1.1 200 OK", info.to_string()),
+        ])
+        .await,
+    );
+    let gateway = FailoverGateway::new(
+        blockfrost_failing_on_one_transaction().await,
+        second,
+        ProviderKind::Blockfrost,
+        ProviderKind::Koios,
+        ProviderCooldown::new(db.pool.clone()),
+        Network::Preprod,
+    );
+    let map = gateway
+        .get_tx_confirmations(&[[0x99; 32], [0x11; 32], [0xaa; 32]])
+        .await
+        .expect("lookup");
+    assert!(matches!(
+        map[&[0x99; 32]],
+        TxConfirmation::OnChain {
+            num_confirmations: 3,
+            block_height: 700,
+            ..
+        }
+    ));
+    assert_eq!(map[&[0xaa; 32]], TxConfirmation::NotOnChain);
+}
+
+/// A first provider that failed on the whole batch may still know the one transaction the
+/// second could not tell about. The second is not asked twice.
+#[tokio::test]
+async fn failover_asks_the_first_provider_about_what_the_second_left_open() {
+    let db = TestDb::fresh().await.expect("test database");
+    let status = serde_json::json!([{ "tx_hash": "99".repeat(32), "num_confirmations": 2 }]);
+    let info = serde_json::json!([{
+        "tx_hash": "99".repeat(32),
+        "block_height": 700,
+        "tx_timestamp": 1_700_000_000_u64,
+    }]);
+    let first = koios_at(
+        serve(vec![
+            ("HTTP/1.1 200 OK", "<html>".to_string()),
+            ("HTTP/1.1 200 OK", status.to_string()),
+            ("HTTP/1.1 200 OK", info.to_string()),
+        ])
+        .await,
+    );
+    let gateway = FailoverGateway::new(
+        first,
+        blockfrost_failing_on_one_transaction().await,
+        ProviderKind::Koios,
+        ProviderKind::Blockfrost,
+        ProviderCooldown::new(db.pool.clone()),
+        Network::Preprod,
+    );
+    let map = gateway
+        .get_tx_confirmations(&[[0x99; 32], [0x11; 32], [0xaa; 32]])
+        .await
+        .expect("lookup");
+    assert!(matches!(
+        map[&[0x99; 32]],
+        TxConfirmation::OnChain {
+            block_height: 700,
+            ..
+        }
+    ));
+    assert!(matches!(map[&[0x11; 32]], TxConfirmation::OnChain { .. }));
+}
+
+/// A provider that has told us to slow down is not asked for a second opinion.
+#[tokio::test]
+async fn a_parked_provider_gives_no_second_opinion() {
+    let db = TestDb::fresh().await.expect("test database");
+    let cooldown = ProviderCooldown::new(db.pool.clone());
+    cooldown
+        .engage(
+            ProviderKind::Koios,
+            Network::Preprod,
+            Utc::now() + chrono::Duration::seconds(300),
+        )
+        .await
+        .expect("park the second provider");
+    let asked = Arc::new(AtomicU32::new(0));
+    let gateway = FailoverGateway::new(
+        blockfrost_failing_on_one_transaction().await,
+        CountingSecondary {
+            calls: asked.clone(),
+        },
+        ProviderKind::Blockfrost,
+        ProviderKind::Koios,
+        cooldown,
+        Network::Preprod,
+    );
+    let map = gateway
+        .get_tx_confirmations(&[[0x99; 32], [0x11; 32], [0xaa; 32]])
+        .await
+        .expect("lookup");
+    assert_eq!(map[&[0x99; 32]], TxConfirmation::Inconclusive);
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -951,14 +1262,9 @@ async fn blockfrost_404_is_not_on_chain() {
         .await
         .expect("blockfrost confirmations");
     assert_eq!(
-        map.get(&[0xaa; 32]).copied(),
-        Some(TxConfirmation::not_on_chain()),
+        map[&[0xaa; 32]],
+        TxConfirmation::NotOnChain,
         "a 404 answers not-on-chain, and a missing tx never triggers the tip read"
-    );
-    assert_eq!(
-        map.get(&[0xaa; 32]).unwrap().presence(),
-        TxPresence::Absent,
-        "a 404 is Blockfrost's affirmative no-such-transaction"
     );
 }
 
@@ -987,15 +1293,7 @@ async fn blockfrost_found_tx_without_block_is_inconclusive_not_absent() {
         .get_tx_confirmations(&[[0x11; 32]])
         .await
         .expect("blockfrost confirmations");
-    let c = map.get(&[0x11; 32]).unwrap();
-    assert_eq!(c.num_confirmations, 0, "an incomplete row never confirms");
-    assert!(c.block_height.is_none());
-    assert!(c.block_time.is_none());
-    assert_eq!(
-        c.presence(),
-        TxPresence::Inconclusive,
-        "a found row without coordinates is inconclusive, never absent"
-    );
+    assert_eq!(map[&[0x11; 32]], TxConfirmation::Inconclusive);
 }
 
 // ---------------------------------------------------------------------------

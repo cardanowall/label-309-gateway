@@ -18,6 +18,7 @@
 
 use std::time::Duration;
 
+use chrono::Timelike;
 use gateway_core::runtime::locks::{lock_key, AdvisoryLock};
 use gateway_core::runtime::policy::{self, QueuePolicy, QueuePolicyKind, Reconciliation};
 use gateway_core::runtime::scheduler::{self, tick_id, CronSchedule};
@@ -218,15 +219,18 @@ async fn catch_up_enqueues_at_most_one_missed_tick() {
     let queue = "scheduler_catchup";
     seed_policy(&pool, queue).await;
 
-    // Every-minute schedule: the catch-up considers the most-recent minute
-    // boundary at or before now. Run briefly and shut down before the next
-    // minute boundary so only the catch-up tick can have fired.
-    let schedule = CronSchedule::new("* * * * *", queue, serde_json::json!({"src": "catchup"}));
+    // An hourly schedule whose occurrences are half an hour away on both sides, so the
+    // only tick due is the one missed before the start.
+    let minute = (chrono::Utc::now().minute() + 30) % 60;
+    let schedule = CronSchedule::new(
+        format!("{minute} * * * *"),
+        queue,
+        serde_json::json!({"src": "catchup"}),
+    );
     let (tx, rx) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(scheduler::run_scheduler(pool.clone(), vec![schedule], rx));
 
-    // A short window: long enough for catch-up to run, far shorter than the
-    // minute cadence so no steady-state tick is due.
+    // Long enough for the catch-up to run.
     tokio::time::sleep(Duration::from_millis(500)).await;
     tx.send(true).expect("shutdown should signal");
     task.await
@@ -243,6 +247,34 @@ async fn catch_up_enqueues_at_most_one_missed_tick() {
         1,
         "the single catch-up tick must enqueue exactly one job"
     );
+}
+
+/// An occurrence whose job could not be queued has not fired: the next attempt at it
+/// queues the job.
+#[tokio::test]
+async fn an_occurrence_is_not_spent_without_its_job() {
+    let db = TestDb::fresh().await.expect("test database");
+    let queue = "scheduler_enqueue_failure";
+    seed_policy(&db.pool, queue).await;
+    let schedule = CronSchedule::new("0 0 * * *", queue, serde_json::json!({}));
+    let occurrence = chrono::Utc::now();
+
+    sqlx::query("ALTER TABLE cw_core.job RENAME TO job_broken")
+        .execute(&db.pool)
+        .await
+        .expect("hide the job table");
+    scheduler::try_enqueue_tick(&db.pool, &schedule, occurrence)
+        .await
+        .expect_err("the job cannot be queued");
+    sqlx::query("ALTER TABLE cw_core.job_broken RENAME TO job")
+        .execute(&db.pool)
+        .await
+        .expect("restore the job table");
+
+    assert!(scheduler::try_enqueue_tick(&db.pool, &schedule, occurrence)
+        .await
+        .expect("queue the job"));
+    assert_eq!(count_for_queue(&db.pool, "job", queue).await, 1);
 }
 
 /// A transient database failure during a tick must not kill the schedule: the
@@ -400,6 +432,29 @@ async fn distinct_names_lock_independently() {
     assert_ne!(held.key(), other.key(), "distinct names share a key");
     other.release().await.expect("release b");
     held.release().await.expect("release a");
+}
+
+/// The bounded wait gives up when the lock stays held, and takes it when the holder
+/// lets go in time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bounded_wait_takes_the_lock_or_gives_up() {
+    let db = TestDb::fresh().await.expect("test database");
+    let pool = db.pool.clone();
+    let name = "bounded-wait";
+    let held = AdvisoryLock::acquire(&pool, name).await.expect("hold");
+
+    let gave_up =
+        AdvisoryLock::acquire_with_deadline(&pool, name, std::time::Duration::from_millis(200))
+            .await
+            .expect("the wait itself is no error");
+    assert!(gave_up.is_none());
+
+    let waiter = tokio::spawn(async move {
+        AdvisoryLock::acquire_with_deadline(&pool, name, std::time::Duration::from_secs(10)).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    held.release().await.expect("release");
+    assert!(waiter.await.expect("join").expect("wait").is_some());
 }
 
 /// While one guard holds the lock, a non-blocking second acquire fails fast

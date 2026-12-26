@@ -27,14 +27,14 @@ use gateway_core::api::{StorageState, UploadSigning};
 use gateway_core::chain::confirm::{
     confirm_policy, confirm_schedule, ConfirmConfig, ConfirmHandler,
 };
-use gateway_core::chain::egress::ChainEgress;
+use gateway_core::chain::egress::{ChainEgress, ProviderEgress};
 use gateway_core::chain::gateway::{
     build_failover_gateway, EitherGateway, FailoverGateway, KoiosGateway, ProviderCooldown,
+    ProviderKind,
 };
 use gateway_core::chain::params::{
     params_populate_policy, params_populate_schedule, KoiosParamsSource, ParamsPopulateHandler,
 };
-use gateway_core::chain::records::{index_tx_policy, IndexTxHandler, INDEX_TX_QUEUE};
 use gateway_core::chain::recover::{
     chain_recover_policy, chain_recover_schedule, ChainRecoverConfig, ChainRecoverHandler,
     CHAIN_RECOVER_QUEUE, DEFAULT_CHAIN_RECOVER_SCHEDULE,
@@ -50,11 +50,12 @@ use gateway_core::pricing::{
 };
 use gateway_core::runtime::Runtime;
 use gateway_core::storage::{
-    attempt_reconcile_policy, attempt_reconcile_schedule, credit_reconcile_policy,
+    attempt_recovery_policy, attempt_sweep_policy, attempt_sweep_schedule, credit_reconcile_policy,
     credit_reconcile_schedule, session_janitor_policy, staging_janitor_policy, ArLocalBackend,
-    AttemptReconcileConfig, AttemptReconcileHandler, CreditReconcileHandler, DirectArweaveBackend,
-    ReconcileConfig, SessionJanitor, StagingJanitor, StorageBackend, TurboBackend,
-    TurboPaymentClient, TurboWincProvider, ATTEMPT_RECONCILE_QUEUE, CREDIT_RECONCILE_QUEUE,
+    ArweaveNodeClient, AttemptRecoveryHandler, AttemptSweepHandler, CreditReconcileHandler,
+    DirectArweaveBackend, ReconcileConfig, SessionJanitor, StagingArea, StagingJanitor,
+    StorageBackend, TurboBackend, TurboPaymentClient, TurboWincProvider, ATTEMPT_RECOVERY_QUEUE,
+    ATTEMPT_SWEEP_QUEUE, CREDIT_RECONCILE_QUEUE, DEFAULT_ATTEMPT_SWEEP_SCHEDULE,
     SESSION_JANITOR_QUEUE, STAGING_JANITOR_QUEUE,
 };
 use gateway_core::wallet::config::WalletConfig;
@@ -74,7 +75,7 @@ use gateway_core::webhook::{
     FanoutHandler, DELIVERY_QUEUE, FANOUT_QUEUE,
 };
 
-use crate::config::{GatewayConfig, StorageBackendKind, StorageConfig};
+use crate::config::{FxSettings, GatewayConfig, RatesSettings, StorageBackendKind, StorageConfig};
 use crate::handlers::{
     lease_reaper_schedule, GatewaySubmitter, LeaseReaperHandler, LEASE_REAPER_QUEUE,
 };
@@ -88,10 +89,13 @@ use crate::handlers::{
 /// provider, validates the band's fee shape against the freshly loaded protocol
 /// parameters, then registers every handler, policy, and schedule. The returned
 /// runtime is ready to `run`; it has not started any loop yet.
+///
+/// `chain_egress` is the one request budget of the deployment ([`build_chain_egress`]).
 pub async fn build_runtime(
     pool: sqlx::PgPool,
     config: &GatewayConfig,
     keyring: Arc<UnlockedKeyring>,
+    chain_egress: &ChainEgress,
 ) -> Result<Runtime> {
     let wallet = config.wallet;
     let network = wallet.network;
@@ -103,13 +107,11 @@ pub async fn build_runtime(
     // is keyless Koios; the secondary is Blockfrost when a project id is
     // configured (so a Koios 429 fails over to it) and a second Koios instance
     // otherwise. Each pair shares the restart-survivable per-provider cooldown
-    // gate, backed by Postgres, and the SAME per-provider egress budget built
-    // here: one Postgres-accounted token bucket per provider for the whole
-    // process, so however many handler-owned pairs exist they cannot jointly
-    // exceed the configured provider request rate.
-    let chain_egress = ChainEgress::new(params_network, config.chain_egress, pool.clone());
+    // gate, backed by Postgres, and the SAME per-provider egress budget, so however
+    // many handler-owned pairs exist they cannot jointly exceed the configured
+    // provider request rate.
     let gateway = Arc::new(
-        failover_for(&pool, params_network, config, &chain_egress)
+        failover_for(&pool, params_network, config, chain_egress)
             .context("constructing the chain gateway failover pair")?,
     );
     let split_submitter = GatewaySubmitter::new(gateway.clone());
@@ -123,7 +125,8 @@ pub async fn build_runtime(
     // the gap on the very first start, when that schedule has not run yet. An
     // already-populated database makes this a cheap no-op (the populate pass finds
     // the current epoch already cached).
-    ensure_params_populated(&pool, params_network, &config.koios)
+    let koios_egress = chain_egress.provider(ProviderKind::Koios);
+    ensure_params_populated(&pool, params_network, &config.koios, &koios_egress)
         .await
         .context("populating protocol parameters on first start")?;
 
@@ -136,7 +139,8 @@ pub async fn build_runtime(
     // row (oracle down, or a cooldown already in effect with no prior row) fails the
     // boot rather than serving FX-less quotes; the orchestrator restart loop is the
     // recovery mechanism. Only runs when `[fx]` is configured.
-    if let Some(fx_config) = build_fx_refresh_config(config)? {
+    if let Some(RatesSettings::Live(fx)) = &config.rates {
+        let fx_config = build_fx_refresh_config(fx, config.storage.as_ref());
         ensure_fx_seeded(&pool, &fx_config)
             .await
             .context("seeding the live FX snapshot on first start")?;
@@ -158,7 +162,7 @@ pub async fn build_runtime(
             SUBMIT_QUEUE,
             SubmitHandler::new(
                 pool.clone(),
-                failover_for(&pool, params_network, config, &chain_egress)?,
+                failover_for(&pool, params_network, config, chain_egress)?,
                 wallet,
                 keyring.clone(),
             ),
@@ -168,7 +172,7 @@ pub async fn build_runtime(
             gateway_core::chain::confirm::CONFIRM_QUEUE,
             ConfirmHandler::new(
                 pool.clone(),
-                failover_for(&pool, params_network, config, &chain_egress)?,
+                failover_for(&pool, params_network, config, chain_egress)?,
                 network.as_str(),
                 ConfirmConfig::default(),
                 wallet,
@@ -191,22 +195,13 @@ pub async fn build_runtime(
             ChainRecoverHandler::new(pool.clone(), ChainRecoverConfig::default()),
         )
         .schedule(chain_recover_schedule(DEFAULT_CHAIN_RECOVER_SCHEDULE))
-        .queue_policy(index_tx_policy())
-        .handler(
-            INDEX_TX_QUEUE,
-            IndexTxHandler::new(
-                pool.clone(),
-                failover_for(&pool, params_network, config, &chain_egress)?,
-                params_network,
-            ),
-        )
         // --- Indexer scan loop. ---
         .queue_policy(scan_policy())
         .handler(
             gateway_core::chain::scan::SCAN_QUEUE,
             ScanHandler::new(
                 pool.clone(),
-                failover_for(&pool, params_network, config, &chain_egress)?,
+                failover_for(&pool, params_network, config, chain_egress)?,
                 params_network,
                 ScanConfig::default(),
             ),
@@ -218,7 +213,7 @@ pub async fn build_runtime(
             gateway_core::chain::params::PARAMS_POPULATE_QUEUE,
             ParamsPopulateHandler::new(
                 pool.clone(),
-                KoiosParamsSource::new(config.koios.clone())
+                KoiosParamsSource::new(config.koios.clone(), koios_egress.clone())
                     .context("constructing the Koios params source")?,
                 vec![params_network],
             ),
@@ -240,6 +235,7 @@ pub async fn build_runtime(
                 KoiosUtxoSource::new(
                     config.koios.base_url_for(params_network),
                     config.koios.api_key.clone(),
+                    koios_egress,
                 )
                 .context("constructing the replenish UTxO source")?,
                 split_submitter,
@@ -300,23 +296,18 @@ pub async fn build_runtime(
     }
 
     // --- Live FX refresh loop. The only oracle caller: every quote reads the
-    // cached snapshot it writes. Wired only when the deployment configures `[fx]`;
-    // an offline/test deployment leaves it off and prices from the static rate. The
+    // cached snapshot it writes. Wired only when the deployment configures `[fx]`. The
     // symmetric twin of the protocol-parameter populate loop and the winc-credit
     // reconcile loop. ---
-    if let Some(fx_config) = build_fx_refresh_config(config)? {
-        let refresh_schedule = config
-            .fx
-            .as_ref()
-            .map(|fx| fx.refresh_schedule.clone())
-            .unwrap_or_else(|| gateway_core::pricing::DEFAULT_FX_REFRESH_SCHEDULE.to_string());
+    if let Some(RatesSettings::Live(fx)) = &config.rates {
+        let fx_config = build_fx_refresh_config(fx, config.storage.as_ref());
         builder = builder
             .queue_policy(fx_refresh_policy())
             .handler(
                 FX_REFRESH_QUEUE,
                 FxRefreshHandler::new(pool.clone(), fx_config),
             )
-            .schedule(fx_refresh_schedule(refresh_schedule));
+            .schedule(fx_refresh_schedule(fx.refresh_schedule.clone()));
     }
 
     builder.build().await.context("building the runtime")
@@ -348,30 +339,27 @@ fn register_storage_crons(
     )
     .context("constructing the storage backend for the recovery sweep")?;
 
-    // The upload-attempt recovery sweep: it owns every `reserved` attempt past the
-    // horizon, querying the backend for the data-item status and re-POSTing the
-    // byte-identical reconstruction or releasing the hold. Backend-agnostic.
+    // The recovery of interrupted uploads: a sweep finds the attempts that are due, and a
+    // pass over each asks the backend for the item, sends it again or gives it up.
+    // Backend-agnostic.
     builder = builder
-        .queue_policy(attempt_reconcile_policy())
+        .queue_policy(attempt_sweep_policy())
         .handler(
-            ATTEMPT_RECONCILE_QUEUE,
-            AttemptReconcileHandler::new(
+            ATTEMPT_SWEEP_QUEUE,
+            AttemptSweepHandler::new(pool.clone(), storage.reconcile_horizon),
+        )
+        .schedule(attempt_sweep_schedule(DEFAULT_ATTEMPT_SWEEP_SCHEDULE))
+        .queue_policy(attempt_recovery_policy())
+        .handler(
+            ATTEMPT_RECOVERY_QUEUE,
+            AttemptRecoveryHandler::new(
                 pool.clone(),
                 backend,
                 keyring,
-                AttemptReconcileConfig {
-                    reconcile_horizon: storage.reconcile_horizon,
-                    upload_claim_lease_ttl: storage.upload_claim_lease_ttl,
-                    attempt_stuck_passes: storage.attempt_stuck_passes,
-                },
+                storage.upload_claim_lease_ttl,
+                storage.attempt_stuck_passes,
             ),
-        )
-        .schedule(attempt_reconcile_schedule(
-            // The sweep cadence is fixed; the horizon (not the cadence) bounds how
-            // long an interrupted attempt waits, and it is validated above the
-            // upload timeout at config load.
-            gateway_core::storage::DEFAULT_ATTEMPT_RECONCILE_SCHEDULE,
-        ));
+        );
 
     // The durable-staging orphan janitor: reclaims promoted staged files no live
     // reservation still points at (a crash between promotion and commit, or between
@@ -397,7 +385,11 @@ fn register_storage_crons(
         .queue_policy(session_janitor_policy())
         .handler(
             SESSION_JANITOR_QUEUE,
-            SessionJanitor::new(pool.clone(), storage.durable_staging_dir.clone()),
+            SessionJanitor::new(
+                pool.clone(),
+                storage.durable_staging_dir.clone(),
+                storage.session_limits.session_ttl_secs,
+            ),
         )
         .schedule(session_janitor_schedule());
 
@@ -409,11 +401,13 @@ fn register_storage_crons(
     if storage.backend == StorageBackendKind::Turbo {
         let provider = TurboWincProvider::new(storage.payment_url.clone())
             .map_err(|e| anyhow::anyhow!("constructing the winc-balance provider: {e}"))?;
-        // The registrar polls registered top-ups against the same payment
-        // service so a credit that lands between ticks is journalled into the
+        // Unfinished top-ups are taken forward with the same payment service and the
+        // network, so a credit that lands between ticks is journalled into the
         // believed balance before the drift comparison.
         let registrar = TurboPaymentClient::new(storage.payment_url.clone())
             .map_err(|e| anyhow::anyhow!("constructing the payment-service client: {e}"))?;
+        let node = ArweaveNodeClient::new(storage.gateway_url.clone())
+            .map_err(|e| anyhow::anyhow!("constructing the Arweave node client: {e}"))?;
         builder = builder
             .queue_policy(credit_reconcile_policy())
             .handler(
@@ -422,6 +416,7 @@ fn register_storage_crons(
                     pool.clone(),
                     provider,
                     registrar,
+                    node,
                     // The backend's persisted identifier, the same value the
                     // funding-source rows carry, so the reconcile loop scopes to its
                     // own backend's sources.
@@ -471,13 +466,27 @@ fn session_janitor_schedule() -> gateway_core::runtime::scheduler::CronSchedule 
     )
 }
 
+/// The request budget of each chain provider, counted in Postgres.
+///
+/// Built once for the process and given to everything that asks a provider, on the
+/// background plane and on the control plane, so that together they keep to the configured
+/// rate and the operator is shown every request.
+#[must_use]
+pub fn build_chain_egress(pool: &sqlx::PgPool, config: &GatewayConfig) -> ChainEgress {
+    ChainEgress::new(
+        config.wallet.network.to_params_network(),
+        config.chain_egress,
+        pool.clone(),
+    )
+}
+
 /// Construct a fresh chain-gateway failover pair for a network. Each chain handler
 /// owns its own pair (the handlers take `G` by value, not by reference), while the
 /// replenisher's submitter shares one `Arc`-wrapped pair; every pair has the same
 /// Koios primary and the same secondary (Blockfrost when a project id is
 /// configured, a second Koios instance otherwise) and shares the
-/// restart-survivable per-provider cooldown gate over the pool AND the single
-/// per-provider egress budget built once in [`build_runtime`]. Building one pair
+/// restart-survivable per-provider cooldown gate over the pool AND the one
+/// per-provider egress budget ([`build_chain_egress`]). Building one pair
 /// per handler keeps each handler's gateway owned and independent while they all
 /// agree on the provider set, the cooldown store, and the request budget.
 fn failover_for(
@@ -509,6 +518,7 @@ async fn ensure_params_populated(
     pool: &sqlx::PgPool,
     network: gateway_core::chain::params::Network,
     koios: &gateway_core::chain::params::KoiosConfig,
+    egress: &Arc<ProviderEgress>,
 ) -> Result<()> {
     if gateway_core::chain::params::load_params(pool, network)
         .await
@@ -519,7 +529,8 @@ async fn ensure_params_populated(
 
     let handler = ParamsPopulateHandler::new(
         pool.clone(),
-        KoiosParamsSource::new(koios.clone()).context("constructing the Koios params source")?,
+        KoiosParamsSource::new(koios.clone(), egress.clone())
+            .context("constructing the Koios params source")?,
         vec![network],
     );
     for (net, result) in handler.run_once().await {
@@ -631,7 +642,6 @@ pub(crate) fn build_storage_backend(
         StorageBackendKind::Turbo => Ok(Arc::new(TurboBackend::new(
             pool,
             storage.upload_url.clone(),
-            storage.gateway_url.clone(),
             storage.winc_safety_floor,
             storage.upload_timeout,
         ))),
@@ -681,12 +691,14 @@ pub fn build_storage(
     let backend = build_storage_backend(pool, storage, is_production, Arc::clone(&keyring))
         .context("constructing the storage backend")?;
 
-    let signing = UploadSigning::new(
-        keyring,
-        storage.durable_staging_dir.clone(),
-        storage.upload_timeout,
-        storage.upload_claim_lease_ttl,
-    );
+    let staging = StagingArea::open(storage.durable_staging_dir.clone(), storage.staging_limits)
+        .with_context(|| {
+            format!(
+                "storage.durable_staging_dir {} must be a directory the gateway can write to",
+                storage.durable_staging_dir.display()
+            )
+        })?;
+    let signing = UploadSigning::new(keyring, staging, storage.upload_claim_lease_ttl);
 
     Ok(StorageState::new(backend).with_signing(signing))
 }
@@ -733,12 +745,16 @@ pub fn build_control_storage(
 /// key material: only the verified address and the operator label the keyring
 /// exposes. An empty set (a hash-only or storage-only deployment) means a wallet
 /// register has no signer to back and is refused.
-pub fn wallet_keys(keyring: &UnlockedKeyring) -> Vec<gateway_core::api::ControlWalletKey> {
+pub fn wallet_keys(
+    keyring: &UnlockedKeyring,
+    network: gateway_core::wallet::config::Network,
+) -> Vec<gateway_core::api::ControlWalletKey> {
     keyring
         .wallets()
         .into_iter()
         .map(|k| gateway_core::api::ControlWalletKey {
             address: k.address,
+            network,
             label: k.label,
         })
         .collect()
@@ -792,111 +808,60 @@ pub fn build_webhook(
     })
 }
 
-/// Build the data-plane pricing seam from the resolved config and the HTTP
-/// section's FX/markup.
+/// Build the data-plane pricing seam from the rates the deployment names.
 ///
 /// The network fee is priced through the engine's canonical-fee helper against
 /// any verified operator wallet address (the fee is independent of which one), so
 /// this resolves that address from the shared unlocked keyring; the witness key
 /// is the same synthetic probe the fee-shape check uses, since the fee depends
 /// only on the record length and the protocol parameters, never on the specific
-/// key. The FX rate and markup come from the operator-configured HTTP section;
-/// the per-byte storage rate comes from `[storage]` when the deployment serves
-/// uploads (zero for a hash-only deployment, which has no storage cost to
-/// forecast).
+/// key. The markup comes from `[http]` either way.
 pub fn build_pricing(
     pool: sqlx::PgPool,
     config: &GatewayConfig,
     http: &crate::config::HttpConfig,
     keyring: &UnlockedKeyring,
-) -> Result<crate::pricing::BinaryPricing> {
+) -> Result<Arc<dyn gateway_core::api::state::DynPricingSource>> {
     let wallets = keyring.wallets();
     let probe = wallets
         .first()
         .context("the operator keyring holds no wallet, so the data plane cannot price a quote")?;
-    let margin = rust_decimal::Decimal::try_from(http.margin_pct)
-        .map_err(|e| anyhow::anyhow!("invalid margin_pct in the [http] config: {e}"))?;
-
-    // The quote forecasts the storage cost from this per-byte rate. A hash-only
-    // deployment has no storage section, so it forecasts zero storage cost.
-    let ar_usd_per_byte_femto = config
-        .storage
+    let network = config.wallet.network.to_params_network();
+    let rates = config
+        .rates
         .as_ref()
-        .map(|s| s.ar_usd_per_byte_femto)
-        .unwrap_or(0);
-
-    Ok(crate::pricing::BinaryPricing::new(
-        pool,
-        probe.address.clone(),
-        FEE_SHAPE_PROBE_VERIFICATION_KEY,
-        config.wallet,
-        config.wallet.network.to_params_network(),
-        crate::pricing::FxRates {
-            ada_usd_micros: http.ada_usd_micros,
-            ar_usd_per_byte_femto,
-        },
-        margin,
-    ))
-}
-
-/// Build the live DB-backed pricing seam from the resolved config and the HTTP
-/// section's markup.
-///
-/// The network fee is priced exactly the way the static seam prices it (the
-/// engine's canonical-fee helper against any verified operator wallet address, the
-/// synthetic probe witness key); the difference is that the two FX prices come from
-/// the newest `cw_core.fx_rate` row the FX refresh loop writes, not from static
-/// config, and the quote reports the snapshot's true age. This is the binary's live
-/// PricingSource; it is selected whenever `[fx]` is configured. The markup still
-/// comes from `[http]`.
-pub fn build_pg_pricing(
-    pool: sqlx::PgPool,
-    config: &GatewayConfig,
-    http: &crate::config::HttpConfig,
-    keyring: &UnlockedKeyring,
-) -> Result<gateway_core::pricing::PgFxPricing> {
-    let wallets = keyring.wallets();
-    let probe = wallets
-        .first()
-        .context("the operator keyring holds no wallet, so the data plane cannot price a quote")?;
-    let margin = rust_decimal::Decimal::try_from(http.margin_pct)
-        .map_err(|e| anyhow::anyhow!("invalid margin_pct in the [http] config: {e}"))?;
-
-    // The live seam is only built when `[fx]` is configured (its caller gates on
-    // `config.fx.is_some()`), so the freshness ceiling is always present here; treat
-    // its absence as a wiring error rather than inventing a default.
-    let fx = config.fx.as_ref().context(
-        "build_pg_pricing requires the [fx] section: it is the live pricing seam, selected only \
-         when live FX is configured",
-    )?;
-
-    Ok(gateway_core::pricing::PgFxPricing::new(
-        pool,
-        probe.address.clone(),
-        FEE_SHAPE_PROBE_VERIFICATION_KEY,
-        config.wallet,
-        config.wallet.network.to_params_network(),
-        margin,
-        fx.max_fx_snapshot_age_seconds,
-    ))
+        .context("the HTTP plane has no rates to price a quote at")?;
+    Ok(match rates {
+        RatesSettings::Live(fx) => Arc::new(gateway_core::pricing::PgFxPricing::new(
+            pool,
+            probe.address.clone(),
+            FEE_SHAPE_PROBE_VERIFICATION_KEY,
+            config.wallet,
+            network,
+            http.margin_pct,
+            fx.max_fx_snapshot_age_seconds,
+        )),
+        RatesSettings::Static(rates) => {
+            tracing::warn!("quotes are priced at the fixed numbers of [static_rates]");
+            Arc::new(crate::pricing::BinaryPricing::new(
+                pool,
+                probe.address.clone(),
+                FEE_SHAPE_PROBE_VERIFICATION_KEY,
+                config.wallet,
+                network,
+                *rates,
+                http.margin_pct,
+            ))
+        }
+    })
 }
 
 /// Build the FX refresh loop's oracle configuration from `[fx]` and `[storage]`.
 ///
-/// Returns `None` when `[fx]` is absent (the offline/test deployment): no oracle
-/// loop runs and the binary prices from the static `[http]` rate. When `[fx]` is
-/// present the per-byte oracles need the storage service URLs (the Turbo payment
-/// service for the primary oracle, the Arweave gateway for the fallback), so a
-/// `[fx]` section without `[storage]` is a configuration error rather than a loop
-/// with nowhere to read the per-byte price.
-pub fn build_fx_refresh_config(config: &GatewayConfig) -> Result<Option<FxRefreshConfig>> {
-    let Some(fx) = config.fx.as_ref() else {
-        return Ok(None);
-    };
-    let storage = config.storage.as_ref().context(
-        "the [fx] live-pricing section requires [storage]: the per-byte price oracles read the \
-         Turbo payment-service and Arweave gateway URLs the storage subsystem configures",
-    )?;
+/// The per-byte oracles read the storage service URLs: the Turbo payment service for the
+/// primary one, the Arweave gateway for the fallback. A hash-only deployment prices no bytes,
+/// and still needs the rate for a whole snapshot, so it reads the public Arweave gateway.
+fn build_fx_refresh_config(fx: &FxSettings, storage: Option<&StorageConfig>) -> FxRefreshConfig {
     // Build the coin-price provider chain: CoinGecko first when a key is configured
     // (validated at config load), then the keyless CoinPaprika default, which is
     // always present as the sole provider or the fallback — so the chain is never
@@ -909,17 +874,36 @@ pub fn build_fx_refresh_config(config: &GatewayConfig) -> Result<Option<FxRefres
         }));
     }
     coin_price_providers.push(CoinPriceProvider::CoinPaprika);
-    Ok(Some(FxRefreshConfig {
+    FxRefreshConfig {
         coin_price_providers,
-        turbo_payment_url: storage.payment_url.clone(),
-        arweave_gateway_url: storage.gateway_url.clone(),
-    }))
+        turbo_payment_url: storage.map_or_else(String::new, |s| s.payment_url.clone()),
+        arweave_gateway_url: storage.map_or_else(crate::config::default_gateway_url, |s| {
+            s.gateway_url.clone()
+        }),
+        // Refused by the configuration unless it is positive.
+        max_snapshot_age: std::time::Duration::from_secs(
+            fx.max_fx_snapshot_age_seconds.unsigned_abs(),
+        ),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// Mainnet takes live rates only, so a deployment that stores nothing has to get them too.
+    #[test]
+    fn a_hash_only_deployment_reads_live_rates() {
+        let fx = FxSettings {
+            coingecko: None,
+            refresh_schedule: String::new(),
+            max_fx_snapshot_age_seconds: 3_600,
+        };
+        let config = build_fx_refresh_config(&fx, None);
+        assert_eq!(config.arweave_gateway_url, "https://arweave.net");
+        assert_eq!(config.coin_price_providers.len(), 1);
+    }
 
     /// A storage config for a given backend, with plausible non-zero values and the
     /// timeout ordering invariants satisfied. The backend-specific URLs are filled
@@ -931,10 +915,10 @@ mod tests {
             payment_url: "https://payment.example".to_string(),
             gateway_url: "https://arweave.net".to_string(),
             arlocal_endpoint: "http://localhost:1984".to_string(),
-            staging_dir: std::env::temp_dir(),
             durable_staging_dir: std::env::temp_dir().join("durable"),
+            staging_limits: gateway_core::storage::StagingLimits::default(),
+            upload_idle_timeout: Duration::from_secs(120),
             free_storage_bytes: 102_400,
-            ar_usd_per_byte_femto: 1_500,
             winc_refresh_schedule: "0 */5 * * * *".to_string(),
             winc_safety_floor: rust_decimal::Decimal::from(5_000),
             winc_drift_alert_threshold: rust_decimal::Decimal::from(100_000),

@@ -4,7 +4,7 @@
 //! These suites seed a real `reserved` attempt (the USD hold + the believed winc
 //! charge placed by `reserve_attempt`, the data item signed once by the fixture
 //! keyring, the content promoted to a durable staged file) and drive the recovery
-//! sweep through a scripted stub backend that controls the provider data-item status
+//! through a scripted stub backend that controls the provider data-item status
 //! and counts every POST. They assert the converged terminal state, the net ledger
 //! effect, and the emitted events for every (provider-status, staged-file,
 //! contender) cell:
@@ -21,7 +21,8 @@
 //!   - a fresh (within-horizon) attempt is NEVER swept;
 //!   - a sweep that races a live handler's commit settles exactly ONCE (the CAS);
 //!   - two sweep workers on one `Absent`+staged attempt issue exactly ONE re-POST
-//!     (the claim-lease admits one).
+//!     (the claim-lease admits one);
+//!   - content that never gets through is sent less and less often, and then given up on.
 //!
 //! Gated behind `pg-tests` so the default `cargo test` never needs a database.
 
@@ -34,14 +35,17 @@ use std::time::Duration;
 
 use age::secrecy::SecretString;
 use ans104::{Ans104Signer, ArweaveJwkSigner, SignedEnvelope, Tag};
+use gateway_core::ledger::charge::Charge;
+use gateway_core::runtime::enqueue::{enqueue, EnqueueOptions};
+use gateway_core::runtime::Runtime;
 use gateway_core::storage::{
-    insert_credit_entry, load_attempt, persist_receipt, promote_to_durable, reserve_attempt,
-    stage_stream, AttemptReconcileConfig, AttemptReconcileHandler, AttemptReconcileSummary,
-    AttemptState, AuthorizedFunding, CreditEntry, CreditKind, DataItemStatus, ReleaseReason,
-    ReserveOutcome, ReserveSpec, StorageBackendExt, StorageError, StorageReceipt,
-    ATTEMPT_STUCK_EVENT, STORAGE_UPLOAD_FAILED_EVENT,
+    attempt_recovery_policy, attempt_sweep_policy, due_attempts, insert_credit_entry, load_attempt,
+    reserve_attempt, AttemptRecoveryHandler, AttemptState, AttemptSweepHandler, AuthorizedFunding,
+    CreditCost, CreditEntry, CreditKind, DataItemStatus, Recovery, ReleaseReason, ReserveOutcome,
+    ReserveSpec, StorageBackendExt, StorageError, StorageReceipt, ATTEMPT_RECOVERY_QUEUE,
+    ATTEMPT_STUCK_EVENT, ATTEMPT_SWEEP_QUEUE, MAX_SENDS, STORAGE_UPLOAD_FAILED_EVENT,
 };
-use gateway_core::testsupport::TestDb;
+use gateway_core::testsupport::{stage, staging_area, TestDb};
 use gateway_core::wallet::config::Network;
 use gateway_core::wallet::keyring::{arweave_address, unlock, UnlockedKeyring};
 use rust_decimal::Decimal;
@@ -110,6 +114,8 @@ enum UploadReply {
     Definite,
     /// An ambiguous transport failure (the POST may have been accepted).
     Ambiguous,
+    /// A fault of this instance: it could not read the staged file.
+    LocalFault,
 }
 
 /// A scripted storage backend: it answers `lookup_data_item` with a fixed reply,
@@ -123,6 +129,8 @@ struct StubBackend {
     /// overlap on the same attempt and the lease (not timing) is what serializes the
     /// POST.
     delay: Option<Duration>,
+    /// Whether the first POST never ends.
+    first_hangs: bool,
 }
 
 impl StubBackend {
@@ -132,11 +140,17 @@ impl StubBackend {
             upload,
             posts: AtomicUsize::new(0),
             delay: None,
+            first_hangs: false,
         }
     }
 
     fn with_delay(mut self, delay: Duration) -> Self {
         self.delay = Some(delay);
+        self
+    }
+
+    fn first_one_hangs(mut self) -> Self {
+        self.first_hangs = true;
         self
     }
 
@@ -157,7 +171,10 @@ impl StorageBackendExt for StubBackend {
         _owner: &[u8],
         _staged_path: &Path,
     ) -> Result<StorageReceipt, StorageError> {
-        self.posts.fetch_add(1, Ordering::SeqCst);
+        let earlier = self.posts.fetch_add(1, Ordering::SeqCst);
+        if self.first_hangs && earlier == 0 {
+            std::future::pending::<()>().await;
+        }
         if let Some(delay) = self.delay {
             tokio::time::sleep(delay).await;
         }
@@ -169,10 +186,12 @@ impl StorageBackendExt for StubBackend {
                     data_item_id,
                     raw_receipt: serde_json::json!({ "backend": "stub" }),
                     root_tx_id: None,
+                    winc: None,
                 })
             }
             UploadReply::Definite => Err(StorageError::InsufficientCredit),
             UploadReply::Ambiguous => Err(StorageError::Unavailable("connection reset".into())),
+            UploadReply::LocalFault => Err(StorageError::Io("too many open files".into())),
         }
     }
 
@@ -284,11 +303,8 @@ struct StagedAttempt {
     #[allow(dead_code)]
     sha256: [u8; 32],
     charged_usd_micros: i64,
-    // The durable directory holds the promoted staged file the recovery sweep
-    // re-POSTs from; the scratch directory backed the pre-promotion staging. Both
-    // are kept alive for the duration of the test by these guards.
-    _durable: tempfile::TempDir,
-    _scratch: tempfile::TempDir,
+    // Holds the promoted staged file the recovery sweep re-POSTs from.
+    durable: tempfile::TempDir,
 }
 
 /// Build a real `reserved` attempt for `content`: stage the bytes, sign the data
@@ -304,18 +320,9 @@ async fn reserve(
     source: Uuid,
     content: &[u8],
 ) -> StagedAttempt {
-    let scratch = tempfile::tempdir().expect("scratch dir");
     let durable = tempfile::tempdir().expect("durable dir");
-
-    // Stage the content to a tmpfs scratch file with a rolling hash.
-    let chunk = content.to_vec();
-    let staged = stage_stream(
-        scratch.path(),
-        1 << 20,
-        futures_util::stream::iter(vec![Ok::<Vec<u8>, std::convert::Infallible>(chunk)]),
-    )
-    .await
-    .expect("stage the content");
+    let area = staging_area(durable.path());
+    let staged = stage(&area, content).await;
     let sha256 = staged.sha256;
     let bytes = staged.bytes;
 
@@ -338,9 +345,12 @@ async fn reserve(
     // still reads the stored `staged_path`, but the name now equals the row id, which
     // is what the orphan janitor and operator debugging rely on).
     let attempt_id = Uuid::now_v7();
-    let staged_path = promote_to_durable(staged, durable.path(), attempt_id)
+    let staged_path = area
+        .promote(staged, attempt_id)
         .await
-        .expect("promote staged to durable");
+        .expect("promote staged to durable")
+        .path()
+        .to_path_buf();
     let staged_path_str = staged_path.to_string_lossy().into_owned();
 
     // chargeable bytes = the whole content here (no free window in this seed); price
@@ -355,37 +365,38 @@ async fn reserve(
         sha256,
         bytes,
         chargeable_bytes: bytes,
-        charged_usd_micros,
-        estimated_winc: Decimal::from(bytes.max(1)),
+        charge: Charge {
+            cost_usd_micros: charged_usd_micros,
+            service_usd_micros: 0,
+        },
+        margin_pct: Decimal::ZERO,
+        credit_cost: CreditCost {
+            winc: Decimal::from(bytes),
+            floor: None,
+        },
         data_item_id: &envelope.id_b64url,
         data_item_signature: &envelope.signature,
         data_item_anchor: envelope.anchor.as_ref().map(|a| a.as_slice()),
         data_item_tag_bytes: &envelope.tag_bytes,
         staged_path: &staged_path_str,
         request_id: None,
+        session: None,
+        // The test takes the lease itself.
+        lease_ttl: Duration::ZERO,
     };
 
     match reserve_attempt(pool, &spec).await.expect("reserve") {
         // The reservation uses the id the spec carries, so the claimed attempt id is
         // the one that named the durable file.
-        ReserveOutcome::Claimed(attempt) => assert_eq!(attempt.id, attempt_id),
-        ReserveOutcome::Attached(_) => {
-            panic!("a fresh reservation must claim, not attach to an existing live attempt")
-        }
-        ReserveOutcome::Deduplicated(_) => {
-            panic!("a fresh reservation must claim, not dedup against a prior receipt")
-        }
-        ReserveOutcome::InsufficientFunds => {
-            panic!("the seeded account balance must cover the storage hold")
-        }
+        ReserveOutcome::Claimed(lease) => assert_eq!(lease.attempt_id(), attempt_id),
+        other => panic!("a fresh reservation must claim, got {other:?}"),
     };
 
     StagedAttempt {
         attempt_id,
         sha256,
         charged_usd_micros,
-        _durable: durable,
-        _scratch: scratch,
+        durable,
     }
 }
 
@@ -407,8 +418,7 @@ async fn attempt_state(pool: &sqlx::PgPool, attempt_id: Uuid) -> AttemptState {
 async fn net_storage_micros(pool: &sqlx::PgPool, account_id: Uuid) -> i64 {
     sqlx::query_scalar(
         "SELECT coalesce(sum(amount_micros), 0)::bigint FROM cw_core.balance_ledger \
-         WHERE account_id = $1 \
-           AND kind IN ('storage_hold', 'storage_hold_release', 'storage_upload', 'storage_refund')",
+         WHERE account_id = $1 AND kind LIKE 'storage%'",
     )
     .bind(account_id)
     .fetch_one(pool)
@@ -447,21 +457,55 @@ async fn receipt_count(pool: &sqlx::PgPool, account_id: Uuid) -> i64 {
         .expect("count receipts")
 }
 
-fn config(stuck_passes: u32) -> AttemptReconcileConfig {
-    AttemptReconcileConfig {
-        // A zero horizon makes a freshly-inserted attempt immediately eligible.
-        reconcile_horizon: Duration::from_secs(0),
-        upload_claim_lease_ttl: Duration::from_secs(60),
-        attempt_stuck_passes: stuck_passes,
+/// The recovery as the gateway runs it, minus the job queue between its two halves.
+struct Sweeper {
+    pool: sqlx::PgPool,
+    horizon: Duration,
+    recovery: AttemptRecoveryHandler<StubBackend>,
+}
+
+impl Sweeper {
+    /// A zero horizon makes a freshly-inserted attempt due at once.
+    fn new(pool: &sqlx::PgPool, backend: &Arc<StubBackend>) -> Self {
+        Self::with(pool, backend, Duration::from_secs(60), 12)
+    }
+
+    fn with(
+        pool: &sqlx::PgPool,
+        backend: &Arc<StubBackend>,
+        lease_ttl: Duration,
+        stuck_passes: u32,
+    ) -> Self {
+        Self {
+            pool: pool.clone(),
+            horizon: Duration::ZERO,
+            recovery: AttemptRecoveryHandler::new(
+                pool.clone(),
+                backend.clone(),
+                unlocked_keyring(),
+                lease_ttl,
+                stuck_passes,
+            ),
+        }
+    }
+
+    /// One pass over every attempt that is due.
+    async fn sweep(&self) -> Vec<Recovery> {
+        let mut outcomes = Vec::new();
+        for attempt_id in due_attempts(&self.pool, self.horizon).await.expect("due") {
+            outcomes.push(self.recovery.recover(attempt_id).await.expect("a pass"));
+        }
+        outcomes
     }
 }
 
-fn handler(
-    pool: sqlx::PgPool,
-    backend: Arc<StubBackend>,
-    config: AttemptReconcileConfig,
-) -> AttemptReconcileHandler<StubBackend> {
-    AttemptReconcileHandler::new(pool, backend, unlocked_keyring(), config)
+/// Skip the wait before the next send.
+async fn end_wait(pool: &sqlx::PgPool, attempt_id: Uuid) {
+    sqlx::query("UPDATE cw_core.storage_upload_attempt SET next_send_at = now() WHERE id = $1")
+        .bind(attempt_id)
+        .execute(pool)
+        .await
+        .expect("end the wait");
 }
 
 // ---------------------------------------------------------------------------
@@ -480,10 +524,8 @@ async fn present_commits_with_one_charge_and_no_repost() {
     let seeded = reserve(&db.pool, &keyring, op, account, source, b"present payload").await;
 
     let backend = Arc::new(StubBackend::new(LookupReply::Present, UploadReply::Ok));
-    let h = handler(db.pool.clone(), backend.clone(), config(12));
-    let summary = h.run_once().await.expect("sweep pass");
-
-    assert_eq!(summary.committed, 1, "the present attempt committed");
+    let h = Sweeper::new(&db.pool, &backend);
+    assert_eq!(h.sweep().await, [Recovery::Committed]);
     assert_eq!(
         backend.post_count(),
         0,
@@ -505,6 +547,45 @@ async fn present_commits_with_one_charge_and_no_repost() {
         1,
         "one receipt landed"
     );
+}
+
+/// A file that costs nothing is recovered like any other, whichever way it ends, and moves
+/// no money on the way. An empty one has nothing beyond the free window.
+#[tokio::test]
+async fn a_free_file_is_recovered_without_moving_money() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (op, account) = seed_account(&db.pool).await;
+    let source = seed_funded_source(&db.pool, op).await;
+    let keyring = unlocked_keyring();
+
+    let refused = reserve(&db.pool, &keyring, op, account, source, b"").await;
+    let backend = StubBackend::new(LookupReply::Absent, UploadReply::Definite);
+    let h = Sweeper::new(&db.pool, &Arc::new(backend));
+    let rejected = Recovery::Released(ReleaseReason::ProviderRejected);
+    assert_eq!(h.sweep().await, [rejected]);
+    assert_eq!(
+        attempt_state(&db.pool, refused.attempt_id).await,
+        AttemptState::Released
+    );
+
+    let stored = reserve(&db.pool, &keyring, op, account, source, b"").await;
+    let backend = StubBackend::new(LookupReply::Absent, UploadReply::Ok);
+    let h = Sweeper::new(&db.pool, &Arc::new(backend));
+    assert_eq!(h.sweep().await, [Recovery::Resent]);
+    assert_eq!(
+        attempt_state(&db.pool, stored.attempt_id).await,
+        AttemptState::Committed
+    );
+    assert_eq!(receipt_count(&db.pool, account).await, 1);
+
+    let moved: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM cw_core.balance_ledger) \
+              + (SELECT count(*) FROM cw_core.storage_credit_ledger)",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("count the movements");
+    assert_eq!(moved, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -531,10 +612,8 @@ async fn absent_with_staged_content_reposts_then_commits() {
     .await;
 
     let backend = Arc::new(StubBackend::new(LookupReply::Absent, UploadReply::Ok));
-    let h = handler(db.pool.clone(), backend.clone(), config(12));
-    let summary = h.run_once().await.expect("sweep pass");
-
-    assert_eq!(summary.reposted, 1, "the recoverable attempt was re-POSTed");
+    let h = Sweeper::new(&db.pool, &backend);
+    assert_eq!(h.sweep().await, [Recovery::Resent]);
     assert_eq!(
         backend.post_count(),
         1,
@@ -579,12 +658,12 @@ async fn absent_with_staged_content_gone_releases_unrecoverable() {
         .expect("delete the staged file");
 
     let backend = Arc::new(StubBackend::new(LookupReply::Absent, UploadReply::Ok));
-    let h = handler(db.pool.clone(), backend.clone(), config(12));
-    let summary = h.run_once().await.expect("sweep pass");
-
+    let h = Sweeper::new(&db.pool, &backend);
     assert_eq!(
-        summary.released_unrecoverable, 1,
-        "the unrecoverable attempt was released"
+        h.sweep().await,
+        [Recovery::Released(
+            ReleaseReason::UnrecoverableStagedContentLost
+        )]
     );
     assert_eq!(
         backend.post_count(),
@@ -632,103 +711,12 @@ async fn absent_with_staged_content_gone_releases_unrecoverable() {
     assert_eq!(refunds, 1, "the believed winc charge was refunded");
 }
 
-/// A dedup loser whose refund (release_attempt) FAILED is left `reserved`, but the
-/// upload route deletes its staged file FIRST (before the release), so the loser is
-/// `reserved`-without-a-staged-file. The recovery sweep must NOT re-POST it even
-/// though a committed winner receipt already holds these exact bytes: re-POSTing
-/// would transmit already-deduped bytes to the provider a second time (the
-/// double-POST this delete-first ordering prevents). With the staged file gone the
-/// sweep releases the loser as unrecoverable and POSTs nothing, and the winner's
-/// receipt is left intact. This pins the no-double-POST invariant for the failed-
-/// release dedup branch: the leaked hold is reconciled (released) here, never by a
-/// re-POST.
-#[tokio::test]
-async fn a_dedup_loser_reserved_without_its_staged_file_is_never_re_posted() {
-    let db = TestDb::fresh().await.expect("fresh db");
-    let (op, account) = seed_account(&db.pool).await;
-    let source = seed_funded_source(&db.pool, op).await;
-    fund_credit(&db.pool, source, 1_000_000).await;
-    fund_balance(&db.pool, account, 1_000_000).await;
-    let keyring = unlocked_keyring();
-
-    // The loser's reservation: a real reserved attempt with a hold + believed winc.
-    let content = b"deduped payload";
-    let seeded = reserve(&db.pool, &keyring, op, account, source, content).await;
-
-    // A concurrent WINNER already committed these exact bytes: a storage_upload
-    // receipt holds (account, backend, sha256). This is what the loser deduped
-    // against.
-    let winner = StorageReceipt {
-        uri: "ar://winner-committed".to_string(),
-        data_item_id: "winner-committed".to_string(),
-        raw_receipt: serde_json::json!({ "backend": "stub" }),
-        root_tx_id: None,
-    };
-    let persisted = persist_receipt(
-        &db.pool,
-        account,
-        &seeded.sha256,
-        content.len() as u64,
-        BACKEND,
-        &winner,
-    )
-    .await
-    .expect("seed the winner receipt");
-    assert!(!persisted.deduped, "the winner receipt is a fresh insert");
-
-    // The post-fix loser state on a FAILED release: the route deleted the staged
-    // file BEFORE the release, so even though the release failed (the row is still
-    // `reserved`), no staged file remains for the sweep to re-POST from.
-    let staged_path: String =
-        sqlx::query_scalar("SELECT staged_path FROM cw_core.storage_upload_attempt WHERE id = $1")
-            .bind(seeded.attempt_id)
-            .fetch_one(&db.pool)
-            .await
-            .expect("read staged path");
-    tokio::fs::remove_file(&staged_path)
-        .await
-        .expect("delete the loser's staged file");
-
-    // The loser's distinct data item is not on the provider (only the winner's is),
-    // so the sweep's lookup is Absent. With the staged file gone it MUST release as
-    // unrecoverable, never re-POST.
-    let backend = Arc::new(StubBackend::new(LookupReply::Absent, UploadReply::Ok));
-    let h = handler(db.pool.clone(), backend.clone(), config(12));
-    let summary = h.run_once().await.expect("sweep pass");
-
-    assert_eq!(
-        backend.post_count(),
-        0,
-        "an already-deduped loser with no staged file is NEVER re-POSTed (no double-POST)"
-    );
-    assert_eq!(
-        summary.released_unrecoverable, 1,
-        "the fileless reserved loser is released, resolving the leaked hold"
-    );
-    assert_eq!(
-        attempt_state(&db.pool, seeded.attempt_id).await,
-        AttemptState::Released,
-        "the loser reaches a terminal released state via the sweep"
-    );
-
-    // The winner's receipt is untouched: exactly one receipt for the logical file.
-    let receipts: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM cw_core.storage_upload WHERE account_id = $1 AND sha256 = $2",
-    )
-    .bind(account)
-    .bind(seeded.sha256.as_slice())
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
-    assert_eq!(receipts, 1, "the winner's single receipt is intact");
-}
-
 // ---------------------------------------------------------------------------
 // Unavailable: stay reserved; alert after N consecutive passes.
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn unavailable_stays_reserved_and_alerts_after_n_passes() {
+async fn an_unreachable_provider_never_ends_an_upload_and_alerts_once() {
     let db = TestDb::fresh().await.expect("fresh db");
     let (op, account) = seed_account(&db.pool).await;
     let source = seed_funded_source(&db.pool, op).await;
@@ -739,14 +727,21 @@ async fn unavailable_stays_reserved_and_alerts_after_n_passes() {
     let seeded = reserve(&db.pool, &keyring, op, account, source, b"stuck payload").await;
 
     let backend = Arc::new(StubBackend::new(LookupReply::Unavailable, UploadReply::Ok));
-    // Alert on the THIRD consecutive unresolved pass.
-    let h = handler(db.pool.clone(), backend.clone(), config(3));
+    let h = Sweeper::with(&db.pool, &backend, Duration::from_secs(60), 3);
+    let alerts = || async {
+        let events = funding_events(&db.pool, source).await;
+        events.iter().filter(|e| *e == ATTEMPT_STUCK_EVENT).count()
+    };
+    // Even an attempt that has used up its sends: the provider may hold the bytes.
+    sqlx::query("UPDATE cw_core.storage_upload_attempt SET sends = $1")
+        .bind(MAX_SENDS)
+        .execute(&db.pool)
+        .await
+        .expect("use up the sends");
 
-    // Passes 1 and 2: stay reserved, no alert yet.
-    for pass in 1..=2 {
-        let summary = h.run_once().await.expect("sweep pass");
-        assert_eq!(summary.left_reserved, 1, "pass {pass} leaves it reserved");
-        assert_eq!(summary.stuck_emitted, 0, "no alert before the threshold");
+    for alerted in [0, 0, 1, 1] {
+        assert_eq!(h.sweep().await, [Recovery::Unsettled]);
+        assert_eq!(alerts().await, alerted, "one alert, on the third pass");
         assert_eq!(
             attempt_state(&db.pool, seeded.attempt_id).await,
             AttemptState::Reserved,
@@ -754,35 +749,40 @@ async fn unavailable_stays_reserved_and_alerts_after_n_passes() {
         );
     }
 
-    // Pass 3 crosses the threshold: alert fires exactly once.
-    let summary = h.run_once().await.expect("third pass");
-    assert_eq!(summary.stuck_emitted, 1, "the stuck alert fires on pass 3");
-    assert_eq!(
-        attempt_state(&db.pool, seeded.attempt_id).await,
-        AttemptState::Reserved,
-        "the attempt is still reserved, never abandoned"
-    );
-
-    // Pass 4 does not re-alert (the alert fires only on the crossing pass).
-    let summary = h.run_once().await.expect("fourth pass");
-    assert_eq!(
-        summary.stuck_emitted, 0,
-        "the alert does not re-fire each pass"
-    );
-
-    let events = funding_events(&db.pool, source).await;
-    let stuck = events.iter().filter(|e| *e == ATTEMPT_STUCK_EVENT).count();
-    assert_eq!(
-        stuck, 1,
-        "exactly one storage.attempt.stuck event, got {events:?}"
-    );
-
     // The hold is never leaked: it remains held while reserved.
     assert_eq!(
         net_storage_micros(&db.pool, account).await,
         -seeded.charged_usd_micros,
         "the hold is still in place (returned only on a terminal settlement)"
     );
+}
+
+/// A lease that lapsed says that whoever was sending the content is gone. The attempt is taken
+/// up then, however young it is: its client is waiting.
+#[tokio::test]
+async fn an_attempt_whose_sender_is_gone_is_due_at_once() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (op, account) = seed_account(&db.pool).await;
+    let source = seed_funded_source(&db.pool, op).await;
+    fund_credit(&db.pool, source, 1_000_000).await;
+    fund_balance(&db.pool, account, 1_000_000).await;
+    let keyring = unlocked_keyring();
+    let seeded = reserve(&db.pool, &keyring, op, account, source, b"left behind").await;
+    let held = async |until: &str| {
+        let hold = format!(
+            "UPDATE cw_core.storage_upload_attempt SET sends = 1, \
+                    upload_claim_token = gen_random_uuid(), \
+                    upload_claim_expires_at = now() + interval '{until}'"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(hold))
+            .execute(&db.pool)
+            .await
+            .expect("hold the lease");
+        let horizon = Duration::from_secs(3600);
+        due_attempts(&db.pool, horizon).await.expect("due")
+    };
+    assert!(held("1 minute").await.is_empty());
+    assert_eq!(held("-1 second").await, [seeded.attempt_id]);
 }
 
 // ---------------------------------------------------------------------------
@@ -807,23 +807,20 @@ async fn an_attempt_within_the_horizon_is_never_swept() {
         b"in-flight payload",
     )
     .await;
+    // Its handler has given the lease back, and nothing says when the next send is due.
+    sqlx::query(
+        "UPDATE cw_core.storage_upload_attempt \
+            SET upload_claim_token = NULL, upload_claim_expires_at = NULL",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("give the lease back");
 
-    // A horizon far in the future: the just-inserted attempt is younger than it, so
-    // a live upload is never swept out from under its handler.
+    // The attempt is younger than the horizon, so it is left alone.
     let backend = Arc::new(StubBackend::new(LookupReply::Absent, UploadReply::Ok));
-    let cfg = AttemptReconcileConfig {
-        reconcile_horizon: Duration::from_secs(3600),
-        upload_claim_lease_ttl: Duration::from_secs(60),
-        attempt_stuck_passes: 12,
-    };
-    let h = handler(db.pool.clone(), backend.clone(), cfg);
-    let summary = h.run_once().await.expect("sweep pass");
-
-    assert_eq!(
-        summary,
-        AttemptReconcileSummary::default(),
-        "no attempt past the horizon, so the pass does nothing"
-    );
+    let mut h = Sweeper::new(&db.pool, &backend);
+    h.horizon = Duration::from_secs(3600);
+    assert_eq!(h.sweep().await, []);
     assert_eq!(
         backend.post_count(),
         0,
@@ -861,6 +858,7 @@ async fn a_sweep_that_races_a_committed_attempt_settles_once() {
         data_item_id: "raced-id".into(),
         raw_receipt: serde_json::json!({ "by": "live-handler" }),
         root_tx_id: None,
+        winc: None,
     };
     let settle = gateway_core::storage::commit_attempt(&db.pool, seeded.attempt_id, &receipt, None)
         .await
@@ -877,8 +875,7 @@ async fn a_sweep_that_races_a_committed_attempt_settles_once() {
     // reserved, so the horizon scan does not even pick it up). Either way it must not
     // double-charge.
     let backend = Arc::new(StubBackend::new(LookupReply::Present, UploadReply::Ok));
-    let h = handler(db.pool.clone(), backend.clone(), config(12));
-    h.run_once().await.expect("sweep pass");
+    assert_eq!(Sweeper::new(&db.pool, &backend).sweep().await, []);
 
     assert_eq!(
         net_storage_micros(&db.pool, account).await,
@@ -926,38 +923,18 @@ async fn two_sweep_workers_issue_exactly_one_repost() {
         StubBackend::new(LookupReply::Absent, UploadReply::Ok)
             .with_delay(Duration::from_millis(200)),
     );
-    let h1 = Arc::new(handler(db.pool.clone(), backend.clone(), config(12)));
-    let h2 = Arc::new(handler(db.pool.clone(), backend.clone(), config(12)));
-
-    let (s1, s2) = tokio::join!(
-        {
-            let h = h1.clone();
-            async move { h.run_once().await }
-        },
-        {
-            let h = h2.clone();
-            async move { h.run_once().await }
-        },
-    );
-    let s1 = s1.expect("worker 1 pass");
-    let s2 = s2.expect("worker 2 pass");
+    let first = Sweeper::new(&db.pool, &backend);
+    let second = Sweeper::new(&db.pool, &backend);
+    let (mut outcomes, others) = tokio::join!(first.sweep(), second.sweep());
+    outcomes.extend(others);
 
     assert_eq!(
         backend.post_count(),
         1,
         "the claim-lease admits exactly ONE re-POST among the two sweep workers"
     );
-    // Exactly one worker re-POSTed; the other skipped (could not claim the lease).
-    assert_eq!(
-        s1.reposted + s2.reposted,
-        1,
-        "exactly one worker performed the re-POST"
-    );
-    assert_eq!(
-        s1.skipped + s2.skipped,
-        1,
-        "the other worker skipped (it could not claim the POST window)"
-    );
+    let resent = outcomes.iter().filter(|o| **o == Recovery::Resent).count();
+    assert_eq!(resent, 1, "exactly one worker performed the re-POST");
 
     assert_eq!(
         attempt_state(&db.pool, seeded.attempt_id).await,
@@ -971,11 +948,48 @@ async fn two_sweep_workers_issue_exactly_one_repost() {
     assert_eq!(receipt_count(&db.pool, account).await, 1);
 }
 
+/// A send that takes longer than its lease lasts is still one send: a pass that starts in
+/// the middle of it leaves the attempt alone.
+#[tokio::test]
+async fn a_repost_that_outlasts_its_lease_is_not_repeated() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (op, account) = seed_account(&db.pool).await;
+    let source = seed_funded_source(&db.pool, op).await;
+    fund_credit(&db.pool, source, 1_000_000).await;
+    fund_balance(&db.pool, account, 1_000_000).await;
+    let seeded = reserve(
+        &db.pool,
+        &unlocked_keyring(),
+        op,
+        account,
+        source,
+        b"a large file",
+    )
+    .await;
+
+    let backend = Arc::new(
+        StubBackend::new(LookupReply::Absent, UploadReply::Ok).with_delay(Duration::from_secs(3)),
+    );
+    let short_lease = || Sweeper::with(&db.pool, &backend, Duration::from_secs(1), 12);
+    let (first, second) = (short_lease(), short_lease());
+    let (first, second) = tokio::join!(first.sweep(), async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        second.sweep().await
+    });
+
+    assert_eq!(first, [Recovery::Resent]);
+    assert_eq!(second, []);
+    assert_eq!(backend.post_count(), 1);
+    assert_eq!(
+        net_storage_micros(&db.pool, account).await,
+        -seeded.charged_usd_micros
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Absent + staged present, but the re-POST is definitively refused: release as a
-// provider rejection, zero net charge, no terminal upload-failed event (the bytes
-// could still be re-uploaded; this is the same disposition the live handler's
-// definite-failure path uses).
+// provider rejection, zero net charge, and tell the client, whose request was answered
+// long ago.
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -990,10 +1004,11 @@ async fn a_definitely_refused_repost_releases_as_provider_rejected() {
     let seeded = reserve(&db.pool, &keyring, op, account, source, b"refused payload").await;
 
     let backend = Arc::new(StubBackend::new(LookupReply::Absent, UploadReply::Definite));
-    let h = handler(db.pool.clone(), backend.clone(), config(12));
-    let summary = h.run_once().await.expect("sweep pass");
-
-    assert_eq!(summary.released_rejected, 1, "the refused re-POST released");
+    let h = Sweeper::new(&db.pool, &backend);
+    assert_eq!(
+        h.sweep().await,
+        [Recovery::Released(ReleaseReason::ProviderRejected)]
+    );
     assert_eq!(backend.post_count(), 1, "it did re-POST once");
     let attempt = load_attempt(&db.pool, seeded.attempt_id)
         .await
@@ -1010,56 +1025,299 @@ async fn a_definitely_refused_repost_releases_as_provider_rejected() {
         0,
         "the released attempt charges nothing"
     );
-    // A provider rejection is NOT a terminal upload-failed event.
     let events = account_events(&db.pool, account).await;
-    assert!(
-        !events.contains(&STORAGE_UPLOAD_FAILED_EVENT.to_string()),
-        "a provider rejection does not emit the terminal upload-failed event"
-    );
+    assert!(events.contains(&STORAGE_UPLOAD_FAILED_EVENT.to_string()));
 }
 
 // ---------------------------------------------------------------------------
 // Absent + staged present, but the re-POST is ambiguous: leave reserved.
 // ---------------------------------------------------------------------------
 
+/// A fault of this instance is no verdict on the content. The hold and the file are kept
+/// for a pass that can send it.
 #[tokio::test]
-async fn an_ambiguous_repost_leaves_the_attempt_reserved() {
+async fn a_local_fault_does_not_end_the_upload() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (op, account) = seed_account(&db.pool).await;
+    let source = seed_funded_source(&db.pool, op).await;
+    fund_credit(&db.pool, source, 1_000_000).await;
+    fund_balance(&db.pool, account, 1_000_000).await;
+    let seeded = reserve(
+        &db.pool,
+        &unlocked_keyring(),
+        op,
+        account,
+        source,
+        b"kept content",
+    )
+    .await;
+
+    let backend = Arc::new(StubBackend::new(
+        LookupReply::Absent,
+        UploadReply::LocalFault,
+    ));
+    assert_eq!(
+        Sweeper::new(&db.pool, &backend).sweep().await,
+        [Recovery::Unsettled]
+    );
+    assert_eq!(
+        attempt_state(&db.pool, seeded.attempt_id).await,
+        AttemptState::Reserved
+    );
+    let kept = seeded.durable.path().read_dir().expect("staging").count();
+    assert_eq!(kept, 1, "the content is still there to send");
+}
+
+/// A disk that cannot be read says nothing about whether the content is still on it.
+#[tokio::test]
+async fn content_that_cannot_be_looked_at_is_not_taken_for_lost() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (op, account) = seed_account(&db.pool).await;
+    let source = seed_funded_source(&db.pool, op).await;
+    fund_credit(&db.pool, source, 1_000_000).await;
+    fund_balance(&db.pool, account, 1_000_000).await;
+    let seeded = reserve(
+        &db.pool,
+        &unlocked_keyring(),
+        op,
+        account,
+        source,
+        b"out of sight",
+    )
+    .await;
+    let not_a_directory = seeded.durable.path().join("file");
+    std::fs::write(&not_a_directory, b"").expect("write a file");
+    sqlx::query("UPDATE cw_core.storage_upload_attempt SET staged_path = $1")
+        .bind(not_a_directory.join("content").to_string_lossy())
+        .execute(&db.pool)
+        .await
+        .expect("move the content out of reach");
+
+    let backend = Arc::new(StubBackend::new(LookupReply::Absent, UploadReply::Ok));
+    let h = Sweeper::new(&db.pool, &backend);
+    assert_eq!(h.sweep().await, [Recovery::Unsettled]);
+    assert_eq!(
+        attempt_state(&db.pool, seeded.attempt_id).await,
+        AttemptState::Reserved
+    );
+    assert_eq!(h.sweep().await, [Recovery::Unsettled], "the lease is free");
+}
+
+/// Content that does not get through is sent again after a wait that grows each time, and a
+/// limited number of times. Then the money goes back and the client is told.
+#[tokio::test]
+async fn content_that_never_gets_through_is_given_up_on() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (op, account) = seed_account(&db.pool).await;
+    let source = seed_funded_source(&db.pool, op).await;
+    fund_credit(&db.pool, source, 1_000_000).await;
+    fund_balance(&db.pool, account, 1_000_000).await;
+    let seeded = reserve(
+        &db.pool,
+        &unlocked_keyring(),
+        op,
+        account,
+        source,
+        b"never through",
+    )
+    .await;
+    let backend = Arc::new(StubBackend::new(
+        LookupReply::Absent,
+        UploadReply::Ambiguous,
+    ));
+    let h = Sweeper::new(&db.pool, &backend);
+
+    let mut waits = Vec::new();
+    for sent in 1..=MAX_SENDS {
+        assert_eq!(h.sweep().await, [Recovery::Unsettled]);
+        assert_eq!(backend.post_count(), sent as usize);
+        assert_eq!(h.sweep().await, [], "nothing is due during the wait");
+        let (wait, error): (f64, String) = sqlx::query_as(
+            "SELECT extract(epoch FROM next_send_at - now())::float8, last_error \
+             FROM cw_core.storage_upload_attempt",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .expect("read the wait");
+        waits.push((wait / 60.0).ceil() as i32);
+        assert!(error.contains("connection reset"), "{error}");
+        // The bytes may have landed, so the money stays held.
+        assert_eq!(
+            net_storage_micros(&db.pool, account).await,
+            -seeded.charged_usd_micros
+        );
+        end_wait(&db.pool, seeded.attempt_id).await;
+    }
+    assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60, 60, 60]);
+
+    assert_eq!(
+        h.sweep().await,
+        [Recovery::Released(ReleaseReason::SendsExhausted)]
+    );
+    assert_eq!(backend.post_count(), MAX_SENDS as usize);
+    assert_eq!(net_storage_micros(&db.pool, account).await, 0);
+    let kept = seeded.durable.path().read_dir().expect("staging").count();
+    assert_eq!(kept, 0, "nobody needs the content any more");
+    let told: serde_json::Value = sqlx::query_scalar(
+        "SELECT payload FROM cw_core.subject_event WHERE event_type = $1 AND subject_id = $2",
+    )
+    .bind(STORAGE_UPLOAD_FAILED_EVENT)
+    .bind(account.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .expect("one event");
+    assert_eq!(told["reason"], "sends_exhausted");
+    assert_eq!(told["sha256"], hex::encode(seeded.sha256));
+}
+
+/// A process that died while sending says nothing about the provider, which may still be
+/// putting the item together. So the last send gets its wait too before the money goes back.
+#[tokio::test]
+async fn an_interrupted_last_send_is_waited_for_before_the_upload_is_given_up_on() {
     let db = TestDb::fresh().await.expect("fresh db");
     let (op, account) = seed_account(&db.pool).await;
     let source = seed_funded_source(&db.pool, op).await;
     fund_credit(&db.pool, source, 1_000_000).await;
     fund_balance(&db.pool, account, 1_000_000).await;
     let keyring = unlocked_keyring();
-
-    let seeded = reserve(
-        &db.pool,
-        &keyring,
-        op,
-        account,
-        source,
-        b"ambiguous payload",
+    let seeded = reserve(&db.pool, &keyring, op, account, source, b"cut short").await;
+    sqlx::query(
+        "UPDATE cw_core.storage_upload_attempt \
+            SET sends = $1, next_send_at = now() - interval '1 hour', \
+                upload_claim_token = gen_random_uuid(), \
+                upload_claim_expires_at = now() - interval '1 second'",
     )
-    .await;
+    .bind(MAX_SENDS)
+    .execute(&db.pool)
+    .await
+    .expect("leave a lapsed lease behind");
+    let backend = Arc::new(StubBackend::new(LookupReply::Absent, UploadReply::Ok));
+    let h = Sweeper::new(&db.pool, &backend);
 
+    assert_eq!(h.sweep().await, [Recovery::Unsettled]);
+    assert_eq!(h.sweep().await, [], "nothing is due during the wait");
+    assert_eq!(
+        net_storage_micros(&db.pool, account).await,
+        -seeded.charged_usd_micros
+    );
+    end_wait(&db.pool, seeded.attempt_id).await;
+    assert_eq!(
+        h.sweep().await,
+        [Recovery::Released(ReleaseReason::SendsExhausted)]
+    );
+    assert_eq!(backend.post_count(), 0);
+}
+
+/// The sweep names the attempts that are due, and the pass over one of them may come much
+/// later, after another one put the attempt off.
+#[tokio::test]
+async fn a_pass_that_comes_late_does_not_cut_the_wait_short() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (op, account) = seed_account(&db.pool).await;
+    let source = seed_funded_source(&db.pool, op).await;
+    fund_credit(&db.pool, source, 1_000_000).await;
+    fund_balance(&db.pool, account, 1_000_000).await;
+    let keyring = unlocked_keyring();
+    let seeded = reserve(&db.pool, &keyring, op, account, source, b"put off").await;
     let backend = Arc::new(StubBackend::new(
         LookupReply::Absent,
         UploadReply::Ambiguous,
     ));
-    let h = handler(db.pool.clone(), backend.clone(), config(12));
-    let summary = h.run_once().await.expect("sweep pass");
+    let h = Sweeper::new(&db.pool, &backend);
 
-    assert_eq!(
-        summary.left_reserved, 1,
-        "an ambiguous re-POST leaves the attempt reserved (the bytes may have landed)"
-    );
+    assert_eq!(h.sweep().await, [Recovery::Unsettled]);
+    let late = h.recovery.recover(seeded.attempt_id).await.expect("a pass");
+    assert_eq!(late, Recovery::NotOurs);
+    assert_eq!(backend.post_count(), 1);
+}
+
+/// An operator who moves a database to another storage backend must not have the unfinished
+/// uploads of the old one sent to the new one, nor its word taken for whether they are stored.
+#[tokio::test]
+async fn an_upload_is_recovered_through_its_own_backend_only() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (op, account) = seed_account(&db.pool).await;
+    let source = seed_funded_source(&db.pool, op).await;
+    fund_credit(&db.pool, source, 1_000_000).await;
+    fund_balance(&db.pool, account, 1_000_000).await;
+    let keyring = unlocked_keyring();
+    let seeded = reserve(&db.pool, &keyring, op, account, source, b"emulated").await;
+    for table in ["storage_funding_source", "storage_upload_attempt"] {
+        let moved = format!("UPDATE cw_core.{table} SET backend = 'arlocal'");
+        sqlx::query(sqlx::AssertSqlSafe(moved))
+            .execute(&db.pool)
+            .await
+            .expect("make it another backend's");
+    }
+    for lookup in [LookupReply::Absent, LookupReply::Present] {
+        let backend = Arc::new(StubBackend::new(lookup, UploadReply::Ok));
+        let outcomes = Sweeper::new(&db.pool, &backend).sweep().await;
+        assert_eq!(outcomes, [Recovery::Unsettled], "{lookup:?}");
+        assert_eq!(backend.post_count(), 0);
+    }
     assert_eq!(
         attempt_state(&db.pool, seeded.attempt_id).await,
-        AttemptState::Reserved,
-        "the hold is not released on an ambiguous re-POST"
+        AttemptState::Reserved
     );
-    assert_eq!(
-        net_storage_micros(&db.pool, account).await,
-        -seeded.charged_usd_micros,
-        "the hold stays in place for the next pass"
+}
+
+/// The sweep hands every due attempt to a job of its own, so a large file that takes long to
+/// send does not keep the others waiting.
+#[tokio::test]
+async fn a_long_send_does_not_hold_up_the_other_uploads() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (op, account) = seed_account(&db.pool).await;
+    let source = seed_funded_source(&db.pool, op).await;
+    fund_credit(&db.pool, source, 1_000_000).await;
+    fund_balance(&db.pool, account, 1_000_000).await;
+    let keyring = unlocked_keyring();
+    let mut seeded = Vec::new();
+    for n in 0..6 {
+        let content = format!("file {n}");
+        seeded.push(reserve(&db.pool, &keyring, op, account, source, content.as_bytes()).await);
+    }
+
+    // The first send never ends while the test looks.
+    let backend =
+        Arc::new(StubBackend::new(LookupReply::Absent, UploadReply::Ok).first_one_hangs());
+    let runtime = Arc::new(
+        Runtime::builder(db.pool.clone())
+            .worker_id("worker")
+            .queue_policy(attempt_sweep_policy())
+            .handler(
+                ATTEMPT_SWEEP_QUEUE,
+                AttemptSweepHandler::new(db.pool.clone(), Duration::ZERO),
+            )
+            .queue_policy(attempt_recovery_policy())
+            .handler(
+                ATTEMPT_RECOVERY_QUEUE,
+                Sweeper::new(&db.pool, &backend).recovery,
+            )
+            .poll_interval(Duration::from_millis(50))
+            .build()
+            .await
+            .expect("build the runtime"),
     );
+    enqueue(
+        &db.pool,
+        ATTEMPT_SWEEP_QUEUE,
+        &serde_json::Value::Null,
+        EnqueueOptions::default(),
+    )
+    .await
+    .expect("enqueue a sweep");
+    let running = tokio::spawn({
+        let runtime = runtime.clone();
+        async move { runtime.run().await }
+    });
+    let done = async {
+        while receipt_count(&db.pool, account).await < 5 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), done)
+        .await
+        .expect("the other five are stored");
+    assert_eq!(backend.post_count(), 6);
+    running.abort();
 }

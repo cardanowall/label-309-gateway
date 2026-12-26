@@ -57,8 +57,8 @@ pub const ERROR_REGISTRY: &[ErrorSpec] = &[
         code: "invalid-body",
         status: 400,
         title: "Invalid request body",
-        description: "The request body was not valid JSON or could not be parsed.",
-        remediation: "Send a syntactically valid JSON body that matches the endpoint's request schema, then retry.",
+        description: "The request body was not valid JSON, or it or a part of the path could not be parsed.",
+        remediation: "Send what the endpoint's request schema describes, then retry.",
     },
     ErrorSpec {
         code: "validation-failed",
@@ -145,6 +145,13 @@ pub const ERROR_REGISTRY: &[ErrorSpec] = &[
         remediation: "Top up the funding source's prepaid credit (the control-plane storage top-up), or upload smaller content.",
     },
     ErrorSpec {
+        code: "storage-rejected",
+        status: 422,
+        title: "Storage provider refused the content",
+        description: "The storage provider examined the content and refused it. Nothing was stored and nothing was charged.",
+        remediation: "Do not retry the same content unchanged; the detail carries the provider's reason.",
+    },
+    ErrorSpec {
         code: "unsupported-storage-target",
         status: 400,
         title: "Unsupported storage target",
@@ -208,11 +215,54 @@ pub const ERROR_REGISTRY: &[ErrorSpec] = &[
         remediation: "Register a different wallet address; a global on-chain identity binds to exactly one operator.",
     },
     ErrorSpec {
+        code: "transaction-not-replaceable",
+        status: 409,
+        title: "Transaction not replaceable",
+        description: "The transaction cannot be replaced: it is not stuck (it may have landed since), its replacement has been asked for already, or it publishes no record.",
+        remediation: "List the stuck transactions again; replace one that is listed with a record and without a pending replacement.",
+    },
+    ErrorSpec {
+        code: "upload-not-closable",
+        status: 409,
+        title: "Upload not closable",
+        description: "The upload cannot be closed: its content is being sent right now, or it is not unsettled (it may have been stored or given up on since).",
+        remediation: "List the unsettled uploads again; close one that is listed and is not being sent.",
+    },
+    ErrorSpec {
+        code: "source-in-use",
+        status: 409,
+        title: "Funding source in use",
+        description: "The funding source has live grants, so uploads draw from it. Draining it would refuse them all.",
+        remediation: "Transfer its grants to another active source, or revoke them, and drain it then.",
+    },
+    ErrorSpec {
+        code: "source-not-active",
+        status: 409,
+        title: "Funding source not active",
+        description: "The funding source is draining or retired and takes no new uploads, so it can be given no grant.",
+        remediation: "Name an active source of the same backend, or register one.",
+    },
+    ErrorSpec {
+        code: "grant-held-by-another-source",
+        status: 409,
+        title: "Grant held by another source",
+        description: "Another funding source of yours serves this scope. A backend has one source per scope.",
+        remediation: "Transfer the grants of that source to this one, or revoke the grant there first.",
+    },
+    ErrorSpec {
         code: "last-live-root",
         status: 409,
         title: "Last live root credential",
-        description: "The revocation targeted the operator's only live root credential. Revoking it would leave the operator with no way to mint tokens or rotate. Rotate the root instead (the rotation revokes it while minting its successor atomically), or provision an additional root credential first.",
-        remediation: "Rotate the root instead (the rotation revokes it while minting its successor atomically), or provision an additional root credential first.",
+        description: "The revocation targeted the operator's only live root credential. Revoking it would leave the operator with no way to mint tokens or rotate. Rotate the root instead (its successor revokes it when it takes over), or provision an additional root credential first.",
+        remediation: "Rotate the root instead (its successor revokes it when it takes over), or provision an additional root credential first.",
+    },
+    ErrorSpec {
+        code: "rotation-not-committed",
+        status: 409,
+        title: "Root rotation not committed",
+        description:
+            "The presented root credential has yet to take over from the one that it replaces.",
+        remediation: "Commit the rotation with this credential, then rotate it.",
     },
     ErrorSpec {
         code: "rate-limited",
@@ -220,6 +270,13 @@ pub const ERROR_REGISTRY: &[ErrorSpec] = &[
         title: "Rate limited",
         description: "The per-key request budget for the current window is exhausted.",
         remediation: "Wait the Retry-After window, then retry; spread bursts or mint a credential with a higher per-minute budget.",
+    },
+    ErrorSpec {
+        code: "request-timeout",
+        status: 408,
+        title: "Request timeout",
+        description: "The request was not finished in the time the gateway gives it. Whether it had an effect is not known.",
+        remediation: "Try again; repeat a publish with the same Idempotency-Key.",
     },
     ErrorSpec {
         code: "envelope-too-large",
@@ -309,14 +366,21 @@ pub const ERROR_REGISTRY: &[ErrorSpec] = &[
         code: "too-many-open-sessions",
         status: 429,
         title: "Too many open upload sessions",
-        description: "The account already has the maximum number of concurrently open resumable upload sessions.",
-        remediation: "Complete or abandon an open session before creating another.",
+        description: "The account already has the maximum number of open resumable upload sessions, or the maximum number of bytes in uploads under way.",
+        remediation: "Complete or abandon an open session, or wait for a running upload to finish, before starting another.",
+    },
+    ErrorSpec {
+        code: "too-many-webhooks",
+        status: 409,
+        title: "Too many webhook subscriptions",
+        description: "The account or operator already has the maximum number of webhook subscriptions.",
+        remediation: "Delete a subscription that is no longer used, or change the URL or event filter of an existing one.",
     },
     ErrorSpec {
         code: "service-unavailable",
         status: 503,
         title: "Service unavailable",
-        description: "A dependency the request needs (pricing snapshot, indexer, database) is temporarily unavailable.",
+        description: "A dependency the request needs (pricing snapshot, indexer, database, disk space for uploads) is temporarily unavailable.",
         remediation: "Retry after a short backoff; the dependency outage is transient.",
     },
     ErrorSpec {
@@ -370,6 +434,8 @@ struct ProblemExtras {
     extensions: serde_json::Map<String, Value>,
     /// Seconds a client should wait before retrying (only emitted on 429).
     retry_after_secs: Option<u64>,
+    /// What went wrong in here. It is for the log and never for the caller.
+    cause: Option<String>,
 }
 
 impl Problem {
@@ -409,6 +475,14 @@ impl Problem {
         self
     }
 
+    /// Name what went wrong, for the operator. The caller is only shown the detail, and finds
+    /// the line in the log by the trace id of its answer.
+    #[must_use]
+    pub fn caused_by(mut self, cause: &dyn std::fmt::Display) -> Self {
+        self.extras_mut().cause = Some(cause.to_string());
+        self
+    }
+
     /// Set the `Retry-After` window (only meaningful on a 429).
     #[must_use]
     pub fn with_retry_after(mut self, secs: u64) -> Self {
@@ -427,6 +501,9 @@ impl Problem {
         let extras = self
             .extras
             .map_or_else(ProblemExtras::default, |boxed| *boxed);
+        if let Some(cause) = extras.cause {
+            tracing::error!(%trace_id, code = self.code, detail = self.detail, cause, "a request failed");
+        }
         let type_uri = if type_base.is_empty() {
             format!("#{}", self.code)
         } else {
@@ -472,10 +549,26 @@ impl Problem {
     }
 }
 
+/// For the log: the answer it would be, and what is behind it.
+impl std::fmt::Display for Problem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.detail)?;
+        match self
+            .extras
+            .as_ref()
+            .and_then(|extras| extras.cause.as_ref())
+        {
+            Some(cause) => write!(f, " ({cause})"),
+            None => Ok(()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::body::to_bytes;
+    use std::sync::Mutex;
 
     #[test]
     fn registry_codes_are_unique() {
@@ -494,6 +587,24 @@ mod tests {
                 spec.code
             );
         }
+    }
+
+    #[tokio::test]
+    async fn the_cause_of_a_failure_is_in_the_log_and_not_in_the_answer() {
+        let (log, writer) = std::io::pipe().unwrap();
+        let subscriber = tracing_subscriber::fmt().with_writer(Mutex::new(writer));
+        let trace = Uuid::now_v7();
+        let resp = tracing::subscriber::with_default(subscriber.finish(), || {
+            Problem::of("service-unavailable", "try again")
+                .caused_by(&"no connection to db-7")
+                .into_response_with("", trace)
+        });
+        let body = to_bytes(resp.into_body(), 4096).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(!body.contains("db-7"), "{body}");
+        let log = std::io::read_to_string(log).unwrap();
+        assert!(log.contains("no connection to db-7"), "{log}");
+        assert!(log.contains(&trace.to_string()), "{log}");
     }
 
     #[tokio::test]

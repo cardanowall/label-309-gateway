@@ -18,7 +18,7 @@
 //!
 //! # Wake-hint + poll fallback
 //!
-//! One shared [`PgListener`] per instance LISTENs on the `subject_event` NOTIFY
+//! One shared listener per instance LISTENs on the `subject_event` NOTIFY
 //! channel and fans every notification out to the live streams as a unit
 //! wake-hint over a broadcast channel — a stream never holds a Postgres
 //! connection of its own, so ten thousand streams still cost exactly one
@@ -26,6 +26,12 @@
 //! stream also polls the durable log on a fixed interval, so a dropped, lagged,
 //! or coalesced wake-hint only adds latency. A ping is emitted every 30 seconds
 //! to keep intermediaries from closing an idle connection.
+//!
+//! # Access
+//!
+//! A stream outlives the request that opened it, so the credential is asked for its rights
+//! again: before each event, and every [`SseLimits::recheck_after`] while there is none. A
+//! revoked or expired credential, or a disabled account, ends the stream.
 //!
 //! # Live-stream caps
 //!
@@ -39,7 +45,7 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
@@ -47,9 +53,9 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use futures_util::stream::{self, Stream};
-use sqlx::postgres::PgListener;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::api::ids::decode_poe_id;
 use crate::api::middleware::scope;
@@ -84,10 +90,13 @@ pub const DEFAULT_SSE_MAX_STREAMS: u32 = 1024;
 /// room while keeping any single credential from monopolising the instance cap.
 pub const DEFAULT_SSE_MAX_STREAMS_PER_ACCOUNT: u32 = 32;
 
-/// The caps on concurrently live SSE streams.
+/// How long an idle stream goes on without asking again whether its credential still holds.
+pub const DEFAULT_SSE_RECHECK_AFTER: Duration = Duration::from_secs(30);
+
+/// What bounds the live SSE streams.
 ///
 /// Both ceilings exist because a stream's cost is CONCURRENCY, not request
-/// rate: the sliding-window limiter meters only the open. The per-account cap
+/// rate: the limiter meters only the open. The per-account cap
 /// stops one credential from monopolising the instance; the instance cap bounds
 /// the aggregate even across many accounts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +105,9 @@ pub struct SseLimits {
     pub max_streams: u32,
     /// The per-account ceiling on concurrently live streams.
     pub max_streams_per_account: u32,
+    /// How long an idle stream goes on without asking again whether its credential still
+    /// holds.
+    pub recheck_after: Duration,
 }
 
 impl Default for SseLimits {
@@ -103,6 +115,7 @@ impl Default for SseLimits {
         Self {
             max_streams: DEFAULT_SSE_MAX_STREAMS,
             max_streams_per_account: DEFAULT_SSE_MAX_STREAMS_PER_ACCOUNT,
+            recheck_after: DEFAULT_SSE_RECHECK_AFTER,
         }
     }
 }
@@ -128,6 +141,8 @@ struct SseShared {
     /// `AppState::new` construction site (a test building state synchronously)
     /// does not have.
     wake: OnceLock<broadcast::Sender<()>>,
+    /// Whether the instance is stopping.
+    stopping: watch::Sender<bool>,
 }
 
 /// The live-stream counts the caps are enforced against.
@@ -175,8 +190,15 @@ impl SseState {
                 limits,
                 registry: Mutex::new(SseRegistry::default()),
                 wake: OnceLock::new(),
+                stopping: watch::Sender::new(false),
             }),
         }
+    }
+
+    /// End every stream, now and from now on. A server that is stopping waits for its
+    /// connections, and a stream never ends by itself. The clients reconnect and resume.
+    pub fn stop(&self) {
+        self.inner.stopping.send_replace(true);
     }
 
     /// Reserve a live-stream slot for an account, or `None` when either ceiling
@@ -202,6 +224,16 @@ impl SseState {
         })
     }
 
+    /// Take the credential a stream is opened with, to ask it for its rights again later.
+    fn hold_credential(&self, headers: &HeaderMap, scope: &'static str) -> StreamCredential {
+        StreamCredential {
+            secret: Zeroizing::new(guard::bearer_secret(headers).unwrap_or_default().to_owned()),
+            scope,
+            recheck_after: self.inner.limits.recheck_after,
+            checked_at: Instant::now(),
+        }
+    }
+
     /// Subscribe to the shared NOTIFY fan-out, starting its listener task on the
     /// first call. Every subscriber shares the one listener connection; a
     /// subscriber that lags simply misses coalesced wake-hints, which the poll
@@ -214,44 +246,49 @@ impl SseState {
     }
 }
 
+/// The credential a stream was opened with.
+struct StreamCredential {
+    secret: Zeroizing<String>,
+    scope: &'static str,
+    recheck_after: Duration,
+    checked_at: Instant,
+}
+
+impl StreamCredential {
+    /// Ask again whether the credential may read the stream, when an event is about to be sent
+    /// or the last answer has grown old. `Err` holds why the stream has to end.
+    async fn still_holds(
+        &mut self,
+        pool: &sqlx::PgPool,
+        event_is_due: bool,
+    ) -> std::result::Result<(), Problem> {
+        if event_is_due || self.checked_at.elapsed() >= self.recheck_after {
+            guard::admit(pool, &self.secret, self.scope).await?;
+            self.checked_at = Instant::now();
+        }
+        Ok(())
+    }
+}
+
 /// Start the one-per-instance NOTIFY listener task and return its fan-out
 /// sender.
 ///
-/// The task holds the instance's single listener connection, LISTENs on the
-/// subject-event channel, and forwards every notification as a unit wake-hint.
-/// It is deliberately indestructible: a connect or listen failure backs off one
-/// poll interval and retries, and while it is down every stream still makes
-/// progress on the poll fallback — the wake-hint is an optimisation, never a
-/// correctness dependency.
+/// The task holds the instance's single listener connection and forwards every notification
+/// as a unit hint. The notification names a subject, but each stream re-reads its own slice
+/// of the log on any wake, so the subject is not forwarded: an unrelated wake costs one
+/// query.
 fn spawn_shared_listener(pool: sqlx::PgPool) -> broadcast::Sender<()> {
     // A small buffer is enough: the hint carries no data, and a lagged receiver
     // just re-reads the log once, exactly as it would on a poll tick.
     let (sender, _) = broadcast::channel(64);
     let fan_out = sender.clone();
-    tokio::spawn(async move {
-        loop {
-            let mut listener = match PgListener::connect_with(&pool).await {
-                Ok(l) => l,
-                Err(_) => {
-                    tokio::time::sleep(POLL_INTERVAL).await;
-                    continue;
-                }
-            };
-            if listener.listen(SUBJECT_EVENT_CHANNEL).await.is_err() {
-                tokio::time::sleep(POLL_INTERVAL).await;
-                continue;
-            }
-            // Fan every NOTIFY out as a unit hint. The notification names a
-            // subject, but each stream re-reads its own slice of the log on any
-            // wake, so the subject is not forwarded (an unrelated wake costs one
-            // extra query, the same trade the per-stream listener made).
-            while let Ok(_notification) = listener.recv().await {
-                let _ = fan_out.send(());
-            }
-            // recv failed: the connection was lost. Back off a beat and rebuild.
-            tokio::time::sleep(POLL_INTERVAL).await;
-        }
-    });
+    tokio::spawn(crate::notify::listen(
+        pool,
+        SUBJECT_EVENT_CHANNEL,
+        move |_subject| {
+            let _ = fan_out.send(());
+        },
+    ));
     sender
 }
 
@@ -276,10 +313,11 @@ pub async fn poe_events(
     let trace = guard::new_trace_id();
     let base = &state.config.problem_type_base;
 
-    let viewer = match guard::authorize(&state, &headers, scope::SCOPE_POE_READ, 1, trace).await {
-        Ok((v, _)) => v,
-        Err(resp) => return resp,
-    };
+    let (viewer, decision) =
+        match guard::authorize(&state, &headers, scope::SCOPE_POE_READ, 1, trace).await {
+            Ok(admitted) => admitted,
+            Err(resp) => return resp,
+        };
 
     let Some(record_uuid) = decode_poe_id(&poe_id) else {
         return Problem::of("invalid-poe-id", "the PoE id could not be decoded")
@@ -302,11 +340,12 @@ pub async fn poe_events(
         Ok(None) => {
             return Problem::of("not-found", "no such PoE record").into_response_with(base, trace);
         }
-        Err(_) => {
+        Err(e) => {
             return Problem::of(
                 "service-unavailable",
                 "the record lookup is temporarily unavailable",
             )
+            .caused_by(&e)
             .into_response_with(base, trace);
         }
     }
@@ -316,8 +355,10 @@ pub async fn poe_events(
     };
 
     let last_event_id = parse_last_event_id(&headers);
-    open_stream(
+    let credential = state.sse.hold_credential(&headers, scope::SCOPE_POE_READ);
+    let mut response = open_stream(
         state,
+        credential,
         SubjectStream::Poe {
             record_uuid,
             account_id: viewer.account_id,
@@ -327,7 +368,9 @@ pub async fn poe_events(
         last_event_id,
         slot,
     )
-    .into_response()
+    .into_response();
+    guard::apply_rate_headers(&mut response, &decision);
+    response
 }
 
 /// `GET /api/v1/account/balance/events` — stream the account's balance changes.
@@ -338,11 +381,11 @@ pub async fn balance_events(State(state): State<AppState>, headers: HeaderMap) -
     let trace = guard::new_trace_id();
     let base = &state.config.problem_type_base;
 
-    let viewer = match guard::authorize(&state, &headers, scope::SCOPE_ACCOUNT_READ, 1, trace).await
-    {
-        Ok((v, _)) => v,
-        Err(resp) => return resp,
-    };
+    let (viewer, decision) =
+        match guard::authorize(&state, &headers, scope::SCOPE_ACCOUNT_READ, 1, trace).await {
+            Ok(admitted) => admitted,
+            Err(resp) => return resp,
+        };
 
     let Some(slot) = state.sse.try_acquire(viewer.account_id) else {
         return stream_cap_reached(base, trace);
@@ -350,14 +393,20 @@ pub async fn balance_events(State(state): State<AppState>, headers: HeaderMap) -
 
     let last_event_id = parse_last_event_id(&headers);
     let account_id = viewer.account_id;
-    open_stream(
+    let credential = state
+        .sse
+        .hold_credential(&headers, scope::SCOPE_ACCOUNT_READ);
+    let mut response = open_stream(
         state,
+        credential,
         SubjectStream::Balance { account_id },
         account_id.to_string(),
         last_event_id,
         slot,
     )
-    .into_response()
+    .into_response();
+    guard::apply_rate_headers(&mut response, &decision);
+    response
 }
 
 /// The 429 a stream open receives when a live-stream ceiling is already
@@ -420,6 +469,7 @@ impl SubjectStream {
 /// disconnect path (client drop, read error, completion) frees the slot.
 fn open_stream(
     state: AppState,
+    credential: StreamCredential,
     kind: SubjectStream,
     subject_id: String,
     resume_after: Option<i64>,
@@ -430,6 +480,7 @@ fn open_stream(
     // state event has been sent, and the live-stream slot (held only for its Drop).
     struct StreamState {
         pool: sqlx::PgPool,
+        credential: StreamCredential,
         kind: SubjectStream,
         subject_kind: &'static str,
         subject_id: String,
@@ -437,6 +488,7 @@ fn open_stream(
         last_seq: i64,
         sent_initial: bool,
         wake: broadcast::Receiver<()>,
+        stopping: watch::Receiver<bool>,
         _slot: SseSlot,
     }
 
@@ -444,10 +496,12 @@ fn open_stream(
     // committed between the initial snapshot and the first wait still hints; the
     // poll fallback covers it regardless.
     let wake = state.sse.subscribe(&state.pool);
+    let stopping = state.sse.inner.stopping.subscribe();
 
     let subject_kind = kind.subject_kind();
     let seed = StreamState {
         pool: state.pool.clone(),
+        credential,
         kind,
         subject_kind,
         subject_id,
@@ -455,6 +509,7 @@ fn open_stream(
         last_seq: 0,
         sent_initial: false,
         wake,
+        stopping,
         _slot: slot,
     };
 
@@ -468,30 +523,39 @@ fn open_stream(
             // a default-0 resume floor would replay the subject's entire event
             // history. Ending the connection lets the client reconnect and re-read a
             // real high-water mark instead.
-            let high_water = match current_max_seq(&st.pool, st.subject_kind, &st.subject_id).await
-            {
+            let high_water = match last_given_seq(&st.pool, st.subject_kind, &st.subject_id).await {
                 Ok(seq) => seq,
-                Err(_) => return None,
+                Err(e) => return broken_off(&e),
             };
             // Replay from where the client left off; a fresh connection starts at
-            // the current high-water mark so it streams only NEW events.
-            st.last_seq = st.resume_after.unwrap_or(high_water);
+            // the current high-water mark so it streams only NEW events. The `state`
+            // event carries this position and not the high-water mark: a client that
+            // is cut off before the replay comes back with the id it saw last, and
+            // must not skip what it was never sent.
+            st.last_seq = st
+                .resume_after
+                .map_or(high_water, |seen| seen.min(high_water));
 
             // A snapshot read failure ends the stream rather than emitting a
             // fabricated state payload (a false zero balance, or a stripped id-only
             // PoE row). The client reconnects and re-reads the true snapshot.
             let payload = match build_state_payload(&st.pool, &st.kind).await {
                 Ok(payload) => payload,
-                Err(_) => return None,
+                Err(e) => return broken_off(&e),
             };
             let ev = Event::default()
-                .id(high_water.to_string())
+                .id(st.last_seq.to_string())
                 .event("state")
                 .data(payload.to_string());
             return Some((Ok(ev), st));
         }
 
         loop {
+            // Also when there is always a next event.
+            if *st.stopping.borrow() {
+                return None;
+            }
+
             // Re-read the durable log for the next event past the last delivered. A
             // read failure ends the stream (the client reconnects and resumes from
             // its Last-Event-ID) rather than silently stalling past the failure.
@@ -507,8 +571,12 @@ fn open_stream(
             .await
             {
                 Ok(row) => row,
-                Err(_) => return None,
+                Err(e) => return broken_off(&e),
             };
+
+            if let Err(refused) = st.credential.still_holds(&st.pool, next.is_some()).await {
+                return broken_off(&refused);
+            }
 
             if let Some((seq, event_type, payload)) = next {
                 st.last_seq = seq;
@@ -529,7 +597,7 @@ fn open_stream(
                 let data =
                     match build_event_payload(&st.pool, &st.kind, &event_type, &payload).await {
                         Ok(data) => data,
-                        Err(_) => return None,
+                        Err(e) => return broken_off(&e),
                     };
                 let ev = Event::default()
                     .id(seq.to_string())
@@ -541,7 +609,10 @@ fn open_stream(
             // No new event: wait for a wake-hint or the poll interval, then
             // re-check. The keep-alive layer emits pings independently so the
             // connection stays open while we wait.
-            wait_for_wake(&mut st.wake).await;
+            tokio::select! {
+                () = wait_for_wake(&mut st.wake) => {}
+                _ = st.stopping.wait_for(|stopping| *stopping) => return None,
+            }
         }
     });
 
@@ -550,6 +621,12 @@ fn open_stream(
             .interval(PING_INTERVAL)
             .event(Event::default().event("ping").data("{}")),
     )
+}
+
+/// The end of a stream that cannot go on. Its client reconnects and resumes.
+fn broken_off<T>(cause: &dyn std::fmt::Display) -> Option<T> {
+    tracing::warn!(cause = %cause, "an event stream is ended");
+    None
 }
 
 /// Wait for the next wake: a hint from the shared NOTIFY fan-out, or the poll
@@ -569,26 +646,29 @@ async fn wait_for_wake(wake: &mut broadcast::Receiver<()>) {
     }
 }
 
-/// The subject's current maximum `subject_seq`, or 0 when it has no events yet.
+/// The last `subject_seq` the subject has given out, or 0 when it has no events yet.
+///
+/// It is read from the counter and not from the events themselves, which are deleted after a
+/// while: a client that has seen the last one of a quiet subject has not seen too many.
 ///
 /// A DB error returns `Err` rather than collapsing to 0: a high-water read failure
 /// must not be indistinguishable from a genuinely empty subject, or a fresh
 /// connection would resume from seq 0 and replay the subject's entire history. Only
 /// a successful query with no rows (an empty subject) yields `Ok(0)`.
-async fn current_max_seq(
+async fn last_given_seq(
     pool: &sqlx::PgPool,
     subject_kind: &str,
     subject_id: &str,
 ) -> crate::Result<i64> {
-    let max: Option<i64> = sqlx::query_scalar::<_, Option<i64>>(
-        "SELECT max(subject_seq) FROM cw_core.subject_event \
+    let last: Option<i64> = sqlx::query_scalar(
+        "SELECT next_seq - 1 FROM cw_core.subject_seq \
          WHERE subject_kind = $1 AND subject_id = $2",
     )
     .bind(subject_kind)
     .bind(subject_id)
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await?;
-    Ok(max.unwrap_or(0))
+    Ok(last.unwrap_or(0))
 }
 
 /// Build the initial `state` event payload from the current DB row.

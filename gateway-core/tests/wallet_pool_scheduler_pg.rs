@@ -5,7 +5,6 @@
 //! seeds operators, wallets, and per-UTxO rows directly in SQL, then drives the
 //! `pool` API. These assert real behaviour the submit path relies on: the
 //! least-loaded ordering (fewest in-flight wins), cross-operator isolation, that
-//! `FOR UPDATE SKIP LOCKED` hands two concurrent pickers different wallets, that
 //! a draining wallet is excluded from picks but its in-flight work still counts,
 //! and that decay/retire move the right rows.
 
@@ -14,7 +13,8 @@
 use gateway_core::testsupport::TestDb;
 use gateway_core::wallet::config::Network;
 use gateway_core::wallet::pool::{
-    self, decay_submission_counters, pick_wallet, record_submission, sweep_drained_wallets,
+    self, decay_submission_counters, record_submission, spendable_wallets, sweep_drained_wallets,
+    WalletCandidate,
 };
 use uuid::Uuid;
 
@@ -40,6 +40,16 @@ impl Default for WalletSeed {
             in_flight: 0,
         }
     }
+}
+
+/// The wallet a submit tries first, if any can take it.
+async fn pick_wallet(
+    pool: &sqlx::PgPool,
+    operator_id: Uuid,
+    network: Network,
+) -> gateway_core::Result<Option<WalletCandidate>> {
+    let wallets = spendable_wallets(pool, operator_id, network).await?;
+    Ok(wallets.into_iter().next())
 }
 
 /// Insert an operator, returning its id.
@@ -369,68 +379,6 @@ async fn pick_wallet_filters_by_network() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn for_update_skip_locked_hands_concurrent_pickers_different_wallets() {
-    let db = TestDb::fresh().await.expect("test database");
-    let operator = seed_operator(&db.pool, "active").await;
-
-    // Two equally-ranked ready wallets. Two pickers, each holding its own
-    // transaction across the SELECT ... FOR UPDATE SKIP LOCKED, must end up with
-    // distinct wallets: the first locks the best row, the second skips it.
-    let w1 = seed_wallet(&db.pool, operator, "w1", WalletSeed::default()).await;
-    let w2 = seed_wallet(&db.pool, operator, "w2", WalletSeed::default()).await;
-
-    // Picker one starts a transaction and picks, then holds the lock by NOT
-    // committing while picker two picks on a separate connection.
-    let mut tx1 = db.pool.begin().await.expect("begin tx1");
-    let picked1 = sqlx::query_scalar::<_, Uuid>(
-        "SELECT w.id FROM cw_core.operator_wallet w \
-         JOIN cw_core.operator o ON o.id = w.registrar_operator_id \
-         JOIN LATERAL ( \
-             SELECT count(*) FILTER (WHERE u.state = 'available' AND u.canonical) AS ready \
-             FROM cw_core.wallet_utxo u WHERE u.wallet_id = w.id \
-         ) c ON true \
-         WHERE w.registrar_operator_id = $1 AND w.network = 'preprod' AND w.status = 'active' \
-           AND o.status = 'active' AND c.ready > 0 \
-         ORDER BY w.id \
-         FOR UPDATE OF w SKIP LOCKED LIMIT 1",
-    )
-    .bind(operator)
-    .fetch_one(&mut *tx1)
-    .await
-    .expect("picker one picks a wallet");
-
-    // Picker two, on a fresh connection, must skip the row picker one holds.
-    let picked2 = sqlx::query_scalar::<_, Uuid>(
-        "SELECT w.id FROM cw_core.operator_wallet w \
-         JOIN cw_core.operator o ON o.id = w.registrar_operator_id \
-         JOIN LATERAL ( \
-             SELECT count(*) FILTER (WHERE u.state = 'available' AND u.canonical) AS ready \
-             FROM cw_core.wallet_utxo u WHERE u.wallet_id = w.id \
-         ) c ON true \
-         WHERE w.registrar_operator_id = $1 AND w.network = 'preprod' AND w.status = 'active' \
-           AND o.status = 'active' AND c.ready > 0 \
-         ORDER BY w.id \
-         FOR UPDATE OF w SKIP LOCKED LIMIT 1",
-    )
-    .bind(operator)
-    .fetch_one(&db.pool)
-    .await
-    .expect("picker two picks a different wallet");
-
-    assert_ne!(
-        picked1, picked2,
-        "two concurrent pickers must get different wallets"
-    );
-    let mut got = [picked1, picked2];
-    got.sort();
-    let mut want = [w1, w2];
-    want.sort();
-    assert_eq!(got, want, "between them the pickers cover both wallets");
-
-    tx1.rollback().await.expect("release picker one's lock");
-}
-
 #[tokio::test]
 async fn record_submission_bumps_the_counter_and_stamps_last_used() {
     let db = TestDb::fresh().await.expect("test database");
@@ -532,6 +480,31 @@ async fn retire_sweep_retires_only_fully_drained_wallets() {
         },
     )
     .await;
+    // A draining wallet with a transaction that may still land, and may have to be
+    // replaced: must NOT retire either.
+    let still_watched = seed_wallet(
+        &db.pool,
+        operator,
+        "still-watched",
+        WalletSeed {
+            status: "draining",
+            canonical_available: 0,
+            in_flight: 0,
+            ..WalletSeed::default()
+        },
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO cw_core.chain_attempt \
+           (id, kind, wallet_id, tx_hash, signed_tx, fee_lovelace, spent_inputs, status) \
+         VALUES ($1, 'split', $2, $3, '\\x00', 0, '[]', 'stuck')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(still_watched)
+    .bind(unique_tx_hash())
+    .execute(&db.pool)
+    .await
+    .expect("insert a stuck attempt");
     // An active wallet: never touched by the retire sweep.
     let active = seed_wallet(&db.pool, operator, "active", WalletSeed::default()).await;
 
@@ -544,6 +517,7 @@ async fn retire_sweep_retires_only_fully_drained_wallets() {
         "draining",
         "a draining wallet with in-flight work keeps draining"
     );
+    assert_eq!(status_of(&db.pool, still_watched).await, "draining");
     assert_eq!(status_of(&db.pool, active).await, "active");
 
     // The retired wallet got a retired_at stamp.

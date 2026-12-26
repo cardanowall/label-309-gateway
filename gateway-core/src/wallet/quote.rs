@@ -14,7 +14,9 @@
 //! the whole band, and a spread of record sizes, the real build fee equals this
 //! canonical quote fee.
 
-use cardano_poe_tx::{build_poe_tx, BuildRequest, ProtocolParams, Utxo};
+use cardano_poe_tx::{
+    build_poe_tx, ensure_record_can_fit, BuildError, BuildRequest, ProtocolParams, Utxo,
+};
 
 use super::config::WalletConfig;
 use crate::{Error, Result};
@@ -41,6 +43,8 @@ pub struct FeeQuote {
 /// wallet shape; in practice the quote can use any wallet's address since the fee
 /// is address-shape invariant, but the caller passes the concrete values so the
 /// synthetic build is a faithful stand-in.
+///
+/// A length no transaction can carry is refused before a record of it is created.
 pub fn quote_fee(
     record_len: usize,
     params: &ProtocolParams,
@@ -48,6 +52,11 @@ pub fn quote_fee(
     verification_key: [u8; 32],
     config: &WalletConfig,
 ) -> Result<FeeQuote> {
+    let build_failed = |e: BuildError| {
+        Error::WalletBuild(format!("pricing the canonical quote shape failed: {e}"))
+    };
+    ensure_record_can_fit(record_len, params).map_err(build_failed)?;
+
     // A record whose only property the fee depends on is its length: the fee is
     // metered over the serialised transaction, and the auxiliary data grows with
     // the record bytes, so any `record_len`-byte filler produces the canonical
@@ -62,9 +71,7 @@ pub fn quote_fee(
         config,
     );
 
-    let built = build_poe_tx(&request).map_err(|e| {
-        Error::WalletBuild(format!("pricing the canonical quote shape failed: {e}"))
-    })?;
+    let built = build_poe_tx(&request).map_err(build_failed)?;
 
     Ok(FeeQuote {
         fee: built.fee,

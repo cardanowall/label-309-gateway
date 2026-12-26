@@ -26,7 +26,7 @@ use std::sync::Arc;
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use chrono::{Duration, Utc};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{json, Value};
 use sha2::Sha256;
 use tower::ServiceExt;
@@ -184,14 +184,16 @@ async fn firehose_fans_out_across_accounts_and_operator_subjects() {
     let firehose = create_endpoint(&pool, &wrap(), &operator_endpoint(operator))
         .await
         .expect("operator firehose")
+        .expect("below the limit")
         .id;
     let other_firehose = create_endpoint(&pool, &wrap(), &operator_endpoint(other_operator))
         .await
         .expect("other firehose")
+        .expect("below the limit")
         .id;
 
     // An event on a record under account A, one under account B, and an
-    // operator-plane-only storage refund on a funding source the operator owns.
+    // alert about a funding source the operator owns.
     let record_a = seed_poe_record(&pool, operator, Some(account_a)).await;
     let record_b = seed_poe_record(&pool, operator, Some(account_b)).await;
     let funding = seed_funding_source(&pool, operator).await;
@@ -202,7 +204,7 @@ async fn firehose_fans_out_across_accounts_and_operator_subjects() {
         &pool,
         "storage_funding_source",
         &funding.to_string(),
-        "storage.refund-intent",
+        "storage.credit.low",
     )
     .await;
 
@@ -218,8 +220,8 @@ async fn firehose_fans_out_across_accounts_and_operator_subjects() {
         "the firehose carries the poe events from both accounts"
     );
     assert!(
-        types.contains(&"storage.refund-intent".to_string()),
-        "the firehose carries the operator-plane-only storage refund"
+        types.contains(&"storage.credit.low".to_string()),
+        "the firehose carries the alert only the operator gets"
     );
 
     // The second operator's firehose saw none of them (cross-operator isolation).
@@ -253,6 +255,7 @@ async fn firehose_event_filter_is_on_the_wire_name() {
     )
     .await
     .expect("filtered firehose")
+    .expect("below the limit")
     .id;
 
     // A poe status change (filtered out) and a balance change (matched).
@@ -515,6 +518,30 @@ async fn http_firehose_register_with_insecure_http_keeps_the_range_block() {
     assert!(created["secret"].as_str().is_some());
 }
 
+/// The firehose is bounded like the subscriptions of an account are.
+#[tokio::test]
+async fn http_firehose_subscriptions_are_bounded_in_number_and_size() {
+    let db = TestDb::fresh().await.expect("db");
+    let pool = db.pool.clone();
+    let router = gateway_core::api::control_router(control_state(pool.clone()));
+    let operator = seed_operator(&pool, "op").await;
+    let token = operator_token(&pool, operator).await;
+    let create = |label: String| {
+        let body = json!({ "url": "https://127.0.0.1/firehose", "label": label });
+        call(&router, post_json("/control/v1/webhooks", &token, body))
+    };
+    assert_eq!(
+        create("x".repeat(201)).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    for _ in 0..20 {
+        assert_eq!(create("fh".into()).await.0, StatusCode::CREATED);
+    }
+    let (status, problem) = create("fh".into()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(problem["code"], "too-many-webhooks");
+}
+
 /// The full operator-firehose lifecycle over the control router: register (secret
 /// shown once), list (fingerprint only), get, pause via PATCH, then delete.
 #[tokio::test]
@@ -605,6 +632,7 @@ async fn http_firehose_deliveries_redrive_and_rotation() {
     let endpoint = create_endpoint(&pool, &wrap(), &operator_endpoint(operator))
         .await
         .expect("create firehose")
+        .expect("below the limit")
         .id;
 
     // Seed one failed (dead-letter) and one pending delivery.
@@ -628,6 +656,22 @@ async fn http_firehose_deliveries_redrive_and_rotation() {
     assert!(items.iter().any(|d| d["state"] == "pending"));
     assert!(items.iter().all(|d| d.get("body").is_none()));
     assert!(items.iter().all(|d| d["webhook_id"].as_str().is_some()));
+
+    // The failed one is behind the pending one, and can be asked for by its state.
+    let list = format!("/control/v1/webhooks/{endpoint}/deliveries");
+    let (_, first) = call(&router, get_auth(&format!("{list}?limit=1"), &token)).await;
+    assert_eq!(first["data"][0]["state"], "pending");
+    let next = format!(
+        "{list}?limit=1&cursor={}",
+        first["next_cursor"].as_str().expect("a cursor")
+    );
+    let failed_only = format!("{list}?state=failed");
+    for path in [&next, &failed_only] {
+        let (_, page) = call(&router, get_auth(path, &token)).await;
+        assert_eq!(page["count"], 1, "{path}");
+        assert_eq!(page["data"][0]["id"], failed.to_string(), "{path}");
+        assert_eq!(page["has_more"], false, "{path}");
+    }
 
     // Redrive the failed one: 200, re-armed pending, attempts preserved.
     let (status, body) = call(

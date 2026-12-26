@@ -60,6 +60,7 @@ fn spec_for<'a>(
     sha256: [u8; 32],
     assembling_path: &'a str,
     max_open_sessions: u32,
+    max_open_bytes: u64,
 ) -> CreateSessionSpec<'a> {
     CreateSessionSpec {
         id,
@@ -74,6 +75,7 @@ fn spec_for<'a>(
         assembling_path,
         ttl_secs: 86_400,
         max_open_sessions,
+        max_open_bytes,
     }
 }
 
@@ -106,7 +108,7 @@ async fn concurrent_same_account_creates_never_overshoot_the_cap() {
             let path = format!("/tmp/{}.assembling", id.simple());
             create_session(
                 &pool,
-                &spec_for(id, account_id, operator_id, sha, &path, cap),
+                &spec_for(id, account_id, operator_id, sha, &path, cap, u64::MAX),
             )
             .await
         }));
@@ -124,6 +126,7 @@ async fn concurrent_same_account_creates_never_overshoot_the_cap() {
                 );
                 refused += 1;
             }
+            CreateSessionOutcome::BytesExceeded { .. } => panic!("no byte cap was set"),
         }
     }
 
@@ -175,7 +178,7 @@ async fn distinct_accounts_do_not_share_a_lock_key_or_a_cap() {
             let path = format!("/tmp/{}.assembling", id.simple());
             let outcome = create_session(
                 &pool,
-                &spec_for(id, account_id, operator_id, sha, &path, cap),
+                &spec_for(id, account_id, operator_id, sha, &path, cap, u64::MAX),
             )
             .await
             .expect("create_session");
@@ -217,7 +220,7 @@ async fn an_over_bound_chunk_count_is_refused_before_any_bitmap_is_sized() {
 
     let id = Uuid::now_v7();
     let path = format!("/tmp/{}.assembling", id.simple());
-    let mut spec = spec_for(id, account_id, operator_id, [0x5A; 32], &path, 8);
+    let mut spec = spec_for(id, account_id, operator_id, [0x5A; 32], &path, 8, u64::MAX);
     spec.chunk_count = gateway_core::storage::MAX_SESSION_CHUNKS + 1;
 
     let err = create_session(&db.pool, &spec)
@@ -233,4 +236,51 @@ async fn an_over_bound_chunk_count_is_refused_before_any_bitmap_is_sized() {
         .await
         .expect("count sessions");
     assert_eq!(rows, 0, "no row landed for the refused spec");
+}
+
+/// The sizes an account's open sessions declare count together: concurrent creates never
+/// take them past the byte cap, and a session that ended gives its share back.
+#[tokio::test]
+async fn an_accounts_open_sessions_never_declare_more_than_its_byte_cap() {
+    let db = TestDb::fresh().await.expect("fresh test db");
+    let pool = db.pool_with(16).await.expect("pool");
+    let operator_id = seed_operator(&pool).await;
+    let account_id = seed_account(&pool, operator_id).await;
+
+    // Every spec declares 64 bytes, so the cap has room for two of them.
+    let create = |id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            let mut sha = [0u8; 32];
+            sha[..16].copy_from_slice(id.as_bytes());
+            let path = format!("/tmp/{}.assembling", id.simple());
+            create_session(
+                &pool,
+                &spec_for(id, account_id, operator_id, sha, &path, 100, 191),
+            )
+            .await
+            .expect("create_session")
+        }
+    };
+    let mut created = 0;
+    let burst: Vec<_> = (0..10)
+        .map(|_| tokio::spawn(create(Uuid::now_v7())))
+        .collect();
+    for outcome in burst {
+        match outcome.await.expect("join") {
+            CreateSessionOutcome::Created => created += 1,
+            CreateSessionOutcome::BytesExceeded { open_bytes } => assert_eq!(open_bytes, 128),
+            CreateSessionOutcome::CapExceeded { .. } => panic!("the count cap is far off"),
+        }
+    }
+    assert_eq!(created, 2);
+
+    sqlx::query(
+        "UPDATE cw_core.storage_upload_session SET state = 'expired' \
+         WHERE id = (SELECT id FROM cw_core.storage_upload_session LIMIT 1)",
+    )
+    .execute(&pool)
+    .await
+    .expect("end one session");
+    assert_eq!(create(Uuid::now_v7()).await, CreateSessionOutcome::Created);
 }

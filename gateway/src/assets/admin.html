@@ -1476,6 +1476,13 @@
           ).toString();
         }
 
+        // A name for one request that moves funds. It works without a secure context, where
+        // `crypto.randomUUID` is not there.
+        function newKey() {
+          const bytes = crypto.getRandomValues(new Uint8Array(16));
+          return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+        }
+
         function groupDigits(s) {
           return String(s).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
         }
@@ -1763,6 +1770,19 @@
           return json;
         }
 
+        /** Every row of a list, page by page. */
+        async function apiAll(path) {
+          const rows = [];
+          let cursor = null;
+          do {
+            const next = cursor ? '&cursor=' + encodeURIComponent(cursor) : '';
+            const page = await api('GET', path + '?limit=500' + next);
+            rows.push(...page.data);
+            cursor = page.next_cursor;
+          } while (cursor);
+          return rows;
+        }
+
         /* ------------------------------------------------------------------
          * Global delegated handlers: copy-to-clipboard, panel dismiss, and
          * "use this minted token for the session".
@@ -1883,40 +1903,25 @@
         /* ------------------------------------------------------------------
          * Scope catalogue + shared account cache.
          * ---------------------------------------------------------------- */
-        let SCOPES = [
-          'account:read',
-          'billing:read',
-          'poe:create',
-          'poe:read',
-          'webhooks:read',
-          'webhooks:write',
-        ];
+        let SCOPES = [];
         let ACCOUNTS = [];
 
         async function loadScopeCatalogue() {
-          try {
-            const res = await fetch('/control/v1/openapi.json');
-            if (!res.ok) return;
-            const doc = await res.json();
-            if (doc && doc.info && doc.info.version) {
-              $('#cp-version').textContent = 'control plane v' + doc.info.version;
-            }
-            const items =
-              doc &&
-              doc.paths &&
-              doc.paths['/control/v1/accounts/{account_id}/keys'] &&
-              doc.paths['/control/v1/accounts/{account_id}/keys'].post.requestBody.content[
-                'application/json'
-              ].schema.properties.scopes.items;
-            if (items && Array.isArray(items.enum) && items.enum.length) SCOPES = items.enum;
-          } catch {
-            /* the hardcoded core catalogue stands in */
-          }
+          const data = await api('GET', '/scopes');
+          SCOPES = data.data.map((s) => s.scope);
+          scopeCheckboxes('key-scope-boxes');
+          scopeCheckboxes('tok-scope-boxes');
+        }
+
+        async function showVersion() {
+          const res = await fetch('/control/v1/openapi.json');
+          if (!res.ok) return;
+          const doc = await res.json();
+          $('#cp-version').textContent = 'control plane v' + doc.info.version;
         }
 
         async function loadAccounts() {
-          const data = await api('GET', '/accounts?limit=200');
-          ACCOUNTS = data.data || [];
+          ACCOUNTS = await apiAll('/accounts');
         }
 
         function accountOptions(selected) {
@@ -2038,10 +2043,8 @@
             connEl.textContent = 'Operator connected';
             loadedTabs.clear();
             loadedTabs.add(currentTab);
-            loadScopeCatalogue().then(() => {
-              scopeCheckboxes('key-scope-boxes');
-              scopeCheckboxes('tok-scope-boxes');
-            });
+            loadScopeCatalogue().catch((e) => reportProblem('key-flash', e));
+            showVersion().catch(() => {});
             TAB_LOADERS[currentTab]();
           } catch (e) {
             const st = e.problem && e.problem.status;
@@ -2213,8 +2216,9 @@
               '<small>Negative = debit</small></label>' +
               '<label class="field grow" style="flex:1 1 220px"><span>Reason (recorded in the ledger)</span>' +
               '<input name="reason" required minlength="3" placeholder="e.g. welcome grant"></label>' +
-              '<label class="field"><span>Idempotency ref (optional)</span>' +
-              '<input name="ref" placeholder="auto"></label>' +
+              '<label class="field"><span>Ref (names the event)</span>' +
+              '<input name="ref" required placeholder="e.g. invoice-1042">' +
+              '<small>A repeat with the same ref moves nothing</small></label>' +
               '<button type="submit" class="sm">Apply adjustment</button>' +
               '<p class="form-note preview" aria-live="polite">Amount is entered in dollars and sent as micro-USD.</p>' +
               '<div class="flash"></div></form>',
@@ -2251,9 +2255,8 @@
               const body = {
                 amount_usd_micros: m,
                 reason: form.elements.reason.value.trim(),
+                ref: form.elements.ref.value.trim(),
               };
-              const ref = form.elements.ref.value.trim();
-              if (ref) body.ref = ref;
               try {
                 const out = await api('POST', '/accounts/' + id + '/ledger-adjustment', body);
                 await renderAccounts();
@@ -2372,8 +2375,8 @@
           setStatus('key', 'Loading keys…');
           sweepFlash('key-flash');
           try {
-            const data = await api('GET', '/accounts/' + acc + '/keys?limit=200');
-            const rows = (data.data || []).map((k) => {
+            const keys = await apiAll('/accounts/' + acc + '/keys');
+            const rows = keys.map((k) => {
               const revoked = !!k.revoked_at;
               return (
                 '<tr data-id="' +
@@ -2583,8 +2586,8 @@
           setStatus('wal', 'Loading wallets…');
           setFlash('wal-flash', '');
           try {
-            const data = await api('GET', '/wallets?limit=200');
-            const rows = (data.data || []).map(
+            const wallets = await apiAll('/wallets');
+            const rows = wallets.map(
               (w) =>
                 '<tr data-id="' +
                 esc(w.wallet_id) +
@@ -2897,8 +2900,7 @@
 
         async function renderSources() {
           try {
-            const data = await api('GET', '/storage/sources?limit=200');
-            STORAGE_SOURCES = data.data || [];
+            STORAGE_SOURCES = await apiAll('/storage/sources');
           } catch (e) {
             STORAGE_SOURCES = [];
             if (!isStorageNotConfigured(e)) showProblem('sto-flash', e);
@@ -2975,8 +2977,10 @@
               }
             });
           });
-          // Top-up source picker follows the active sources.
-          const active = STORAGE_SOURCES.filter((s) => s.status === 'active');
+          // Only Turbo sells credits for AR.
+          const active = STORAGE_SOURCES.filter(
+            (s) => s.status === 'active' && s.backend === 'turbo',
+          );
           $('#topup-form').elements.source.innerHTML = active.length
             ? active
                 .map(
@@ -2995,8 +2999,8 @@
 
         async function renderTopups() {
           try {
-            const data = await api('GET', '/storage/top-ups?limit=50');
-            const rows = (data.data || []).map(
+            const topups = await apiAll('/storage/top-ups');
+            const rows = topups.map(
               (t) =>
                 '<tr data-id="' +
                 esc(t.topup_id) +
@@ -3029,7 +3033,7 @@
                   : esc(fmtInt(t.registered_winc)) + ' winc') +
                 '</td>' +
                 '<td class="actions">' +
-                (t.status !== 'registered'
+                (t.status !== 'registered' && t.status !== 'credited'
                   ? '<button type="button" class="ghost sm" data-act="retry">Retry forward</button>'
                   : '') +
                 '</td></tr>',
@@ -3061,6 +3065,11 @@
         {
           const form = $('#topup-form');
           const preview = $('#topup-preview');
+          // The name of a conversion is kept until its outcome is known, so that a second try
+          // after a lost answer continues it and never signs another transfer. The answer may
+          // be lost with the page, so the page is not where the name is kept.
+          const pendingKey = (body) =>
+            'gateway-topup:' + body.funding_source_id + ':' + body.ar_amount_winston;
           form.elements.ar.addEventListener('input', () => {
             const w = arToWinston(form.elements.ar.value);
             preview.textContent =
@@ -3088,12 +3097,22 @@
                 ar_amount_winston: arToWinston(form.elements.ar.value),
                 funding_source_id: form.elements.source.value,
               };
+              const pending = pendingKey(body);
+              const earlier = localStorage.getItem(pending);
+              body.idempotency_key = earlier || newKey();
+              localStorage.setItem(pending, body.idempotency_key);
               try {
                 const out = await api('POST', '/storage/top-up', body);
+                if (!out || !out.topup_id) throw new Error('The answer names no top-up.');
+                // The answer may be late, and the name kept by then that of the next top-up.
+                if (localStorage.getItem(pending) === body.idempotency_key)
+                  localStorage.removeItem(pending);
                 setFlash(
                   'topup-flash',
                   notice(
-                    'Top-up recorded: ' +
+                    (earlier
+                      ? 'Recorded as one with your earlier request for this top-up: '
+                      : 'Top-up recorded: ') +
                       badge(out.status) +
                       ' · tx ' +
                       idCell(out.tx_id, 'Copy transaction id') +
@@ -3106,6 +3125,7 @@
                 form.elements.ar.value = '';
                 renderStorage();
               } catch (e) {
+                // The name stays kept, also after a refusal: another request may have used it.
                 setFlash('topup-flash', problemHtml(e));
               }
             },
@@ -3138,8 +3158,14 @@
                   (out.created ? 'registered' : 're-asserted') +
                   ': ' +
                   idCell(out.source_id, 'Copy source id') +
-                  ' · auto-issued grant ' +
-                  idCell(out.grant_id, 'Copy grant id'),
+                  (out.grant_id
+                    ? ' · auto-issued grant ' + idCell(out.grant_id, 'Copy grant id')
+                    : out.serving_source_id
+                      ? ' · uploads still draw from source ' +
+                        idCell(out.serving_source_id, 'Copy source id') +
+                        '. Top the new one up, then run <code>gateway admin storage source ' +
+                        'transfer</code>.'
+                      : ' · it is not active and has no grant.'),
                 'ok',
               ),
             );
@@ -3154,9 +3180,7 @@
          * Webhooks.
          * ================================================================ */
         function isWebhooksDisabled(e) {
-          return (
-            e && e.problem && (e.problem.code === 'webhooks-disabled' || e.problem.status === 503)
-          );
+          return e && e.problem && e.problem.code === 'webhooks-disabled';
         }
 
         async function renderWebhooks() {
@@ -3188,8 +3212,13 @@
 
         async function renderWebhookHealth() {
           try {
-            const data = await api('GET', '/webhooks/health?limit=100');
-            const rows = (data.data || []).map(
+            const endpoints = await apiAll('/webhooks/health');
+            endpoints.sort(
+              (a, b) =>
+                b.dead_deliveries - a.dead_deliveries ||
+                b.pending_deliveries - a.pending_deliveries,
+            );
+            const rows = endpoints.map(
               (h) =>
                 '<tr>' +
                 '<td data-th="Endpoint">' +
@@ -3557,6 +3586,11 @@
                 badge(r.actor_kind) +
                 (r.actor_id
                   ? '<span class="cell-sub">' + idCell(r.actor_id, 'Copy actor id') + '</span>'
+                  : '') +
+                (r.credential_id
+                  ? '<span class="cell-sub">with ' +
+                    idCell(r.credential_id, 'Copy credential id') +
+                    '</span>'
                   : '') +
                 '</td>' +
                 '<td data-th="Action"><code>' +

@@ -17,6 +17,8 @@
 //! - A finite-budget price key answers an exhausted quota with HTTP 429. The loop
 //!   NEVER retries into the quota: it arms a restart-survivable cooldown and
 //!   returns cleanly. Subsequent ticks read the cooldown before any call.
+//! - A price far from the previous one is not taken at once: a feed that misplaces a
+//!   digit answers like any other, and every quote would follow it.
 //! - On a fresh database with no row, a single cold-start seed runs at boot. If it
 //!   cannot seed (oracle down, or a cooldown is already in effect with no prior
 //!   row), the deployment reports the pricing dependency unavailable rather than
@@ -39,6 +41,10 @@ use crate::{Error, Result};
 /// blip recovers on its own.
 const COOLDOWN_DURATION: chrono::Duration = chrono::Duration::hours(1);
 
+/// How many times a price may differ from the one of the previous snapshot. The market
+/// does not get that far in a few minutes, a feed that is wrong does.
+const MAX_PRICE_STEP: i64 = 2;
+
 /// The configuration one refresh tick reads its oracles through.
 ///
 /// All of it is operator config the binary supplies: the coin-price provider chain
@@ -57,6 +63,8 @@ pub struct FxRefreshConfig {
     /// The Arweave gateway base URL the fallback per-byte oracle reads
     /// `/price/{n}` from.
     pub arweave_gateway_url: String,
+    /// The age up to which a snapshot prices quotes.
+    pub max_snapshot_age: std::time::Duration,
 }
 
 /// What one refresh tick did.
@@ -87,6 +95,8 @@ pub enum SkipReason {
     CoinPricesUnavailable,
     /// Both per-byte oracles failed; the previous row keeps serving quotes.
     PerByteOraclesUnavailable,
+    /// A price is too far from the previous row, which keeps serving quotes.
+    ImplausiblePrice,
 }
 
 impl SkipReason {
@@ -96,6 +106,7 @@ impl SkipReason {
         match self {
             SkipReason::CoinPricesUnavailable => "coin_prices_unavailable",
             SkipReason::PerByteOraclesUnavailable => "per_byte_oracles_unavailable",
+            SkipReason::ImplausiblePrice => "implausible_price",
         }
     }
 }
@@ -300,29 +311,130 @@ pub async fn fx_refresh(pool: &sqlx::PgPool, config: &FxRefreshConfig) -> Result
     // which feeds produced the row (e.g. `turbo+coinpaprika`, `turbo+coingecko-pro`).
     let source = compose_source(per_byte_source, &price_source);
 
-    let fx_rate_id: i64 = sqlx::query_scalar(
-        "INSERT INTO cw_core.fx_rate (ada_usd_micros, ar_usd_per_byte_femto, source, raw_response) \
-         VALUES ($1, $2, $3, $4) RETURNING id",
-    )
-    .bind(ada_usd_micros)
-    .bind(ar_usd_per_byte_femto_value)
-    .bind(&source)
-    .bind(&raw)
-    .fetch_one(pool)
-    .await?;
+    let reading = FxReading {
+        ada_usd_micros,
+        ar_usd_per_byte_femto: ar_usd_per_byte_femto_value,
+        source,
+        raw,
+    };
+    record_reading(pool, &reading, config.max_snapshot_age).await
+}
 
+/// What the oracles answered in one tick.
+#[derive(Debug, Clone)]
+pub struct FxReading {
+    /// The ADA/USD price, in micro-USD.
+    pub ada_usd_micros: i64,
+    /// The price of storing a byte, in femto-USD.
+    pub ar_usd_per_byte_femto: i64,
+    /// The feeds it was read from.
+    pub source: String,
+    /// The answers themselves, for the operator to look into.
+    pub raw: serde_json::Value,
+}
+
+impl FxReading {
+    /// Whether neither price is further than one step from that of another reading.
+    fn is_near(&self, (ada_usd_micros, ar_usd_per_byte_femto): (i64, i64)) -> bool {
+        let near = |a: i64, b: i64| {
+            i128::from(a.max(b)) <= i128::from(a.min(b)) * i128::from(MAX_PRICE_STEP)
+        };
+        near(self.ada_usd_micros, ada_usd_micros)
+            && near(self.ar_usd_per_byte_femto, ar_usd_per_byte_femto)
+    }
+}
+
+/// Make a reading the snapshot that quotes are priced from, unless one of its prices is far
+/// from that of the snapshot before: more than twice as high, or less than half as high.
+///
+/// Such a price may be real, so it is only put off. The snapshot before vouches for half of
+/// `max_snapshot_age`. After that the price is taken when the reading before this one has said
+/// the same: a feed that is wrong for once has nobody to agree with.
+pub async fn record_reading(
+    pool: &sqlx::PgPool,
+    reading: &FxReading,
+    max_snapshot_age: std::time::Duration,
+) -> Result<FxRefreshOutcome> {
+    let FxReading {
+        ada_usd_micros,
+        ar_usd_per_byte_femto,
+        ref source,
+        ref raw,
+    } = *reading;
+    let mut txn = pool.begin().await?;
+    // A pass that has lost its lease can still be running next to the one after it. Each
+    // reading is compared with what the one before has written.
+    sqlx::query("LOCK TABLE cw_core.fx_rate_put_off IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *txn)
+        .await?;
+    let put_off: Option<(i64, i64)> = sqlx::query_as(
+        "DELETE FROM cw_core.fx_rate_put_off RETURNING ada_usd_micros, ar_usd_per_byte_femto",
+    )
+    .fetch_optional(&mut *txn)
+    .await?;
+    let previous: Option<(i64, i64, bool)> = sqlx::query_as(
+        "SELECT ada_usd_micros, ar_usd_per_byte_femto, \
+                fetched_at > now() - make_interval(secs => $1) \
+           FROM cw_core.fx_rate ORDER BY id DESC LIMIT 1",
+    )
+    .bind(max_snapshot_age.as_secs_f64() / 2.0)
+    .fetch_optional(&mut *txn)
+    .await?;
+    let plausible = previous.is_none_or(|(ada, ar, vouches)| {
+        reading.is_near((ada, ar))
+            || (!vouches && put_off.is_some_and(|before| reading.is_near(before)))
+    });
+    let written: Option<i64> = if plausible {
+        let id = sqlx::query_scalar(
+            "INSERT INTO cw_core.fx_rate \
+               (ada_usd_micros, ar_usd_per_byte_femto, source, raw_response) \
+             VALUES ($1, $2, $3, $4) RETURNING id",
+        )
+        .bind(ada_usd_micros)
+        .bind(ar_usd_per_byte_femto)
+        .bind(source)
+        .bind(raw)
+        .fetch_one(&mut *txn)
+        .await?;
+        Some(id)
+    } else {
+        sqlx::query(
+            "INSERT INTO cw_core.fx_rate_put_off (ada_usd_micros, ar_usd_per_byte_femto) \
+             VALUES ($1, $2) \
+             ON CONFLICT (only_row) DO UPDATE \
+               SET ada_usd_micros = EXCLUDED.ada_usd_micros, \
+                   ar_usd_per_byte_femto = EXCLUDED.ar_usd_per_byte_femto, read_at = now()",
+        )
+        .bind(ada_usd_micros)
+        .bind(ar_usd_per_byte_femto)
+        .execute(&mut *txn)
+        .await?;
+        None
+    };
+    txn.commit().await?;
+    let Some(fx_rate_id) = written else {
+        tracing::error!(
+            ada_usd_micros,
+            ar_usd_per_byte_femto,
+            source = %source,
+            "fx refresh: a price is more than {MAX_PRICE_STEP} times away from the previous \
+             one; serving the previous row for now"
+        );
+        return Ok(FxRefreshOutcome::Skipped {
+            reason: SkipReason::ImplausiblePrice,
+        });
+    };
     tracing::info!(
         fx_rate_id,
         ada_usd_micros,
-        ar_usd_per_byte_femto = ar_usd_per_byte_femto_value,
+        ar_usd_per_byte_femto,
         source = %source,
         "fx refresh wrote a new snapshot"
     );
-
     Ok(FxRefreshOutcome::Wrote {
         fx_rate_id,
         ada_usd_micros,
-        ar_usd_per_byte_femto: ar_usd_per_byte_femto_value,
+        ar_usd_per_byte_femto,
     })
 }
 

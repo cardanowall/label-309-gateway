@@ -17,9 +17,9 @@
 //! # Presence-based fan-out (no cursor)
 //!
 //! [`fanout`] drains `delivery_outbox` rows whose `fanned_out_at IS NULL` as a
-//! set: the order within a drain pass does not affect completeness, because every
-//! un-fanned row is visited on some pass and stamped exactly once. There is no
-//! global ordering key and no cursor. The mid-stream-subscribe boundary falls out
+//! set, oldest first, so that no event overtakes an earlier one of its subject:
+//! every un-fanned row is visited on some pass and stamped exactly once. There is
+//! no global sequence and no cursor. The mid-stream-subscribe boundary falls out
 //! of this directly: the fan-out reader matches an outbox row only against the
 //! subscriptions that exist when it explodes that row, then stamps the row, so a
 //! subscription created at time T receives exactly the events fanned out after it
@@ -40,8 +40,7 @@ pub mod signer;
 pub mod worker;
 
 pub use delivery::{
-    claim_due, explode_outbox_row, load_for_delivery, record_failure, record_success,
-    release_for_custody_retry, ClaimedDelivery, DeliveryPolicy, FailureOutcome,
+    claim_endpoints, explode_outbox_row, ClaimedDelivery, DeliveryPolicy, EndpointLease,
 };
 pub use egress::{deliver, DeliveryError, DeliveryResponse, EgressConfig};
 pub use fanout::{claim_unfanned, stamp_fanned_out, ClaimedOutboxRow};

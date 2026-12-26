@@ -14,45 +14,52 @@
 //! It is the operator-facing twin of the user's USD
 //! [`crate::ledger::journal::insert_ledger_entry`]: a `charge` (negative) is
 //! appended in the upload reserve transaction recording believed consumption, a
+//! `settlement` (signed) brings it to the amount the provider's receipt names, a
 //! `reconcile` (signed) is appended by the reconcile loop after reading the
-//! authoritative live balance, a `refund` (positive) records a rare
-//! provider-side reversal, and a `topup` (positive) records an operator top-up
+//! authoritative live balance, a `refund` (positive) undoes the charge of an
+//! upload that was not stored, and a `topup` (positive) records an operator top-up
 //! whose provider credit landed (appended by the register/poll step in the same
 //! transaction that marks the `cw_core.storage_topup` row credited). Idempotency
 //! is on `(funding_source_id, kind, ref)`, so a retried append that collides
 //! with an existing row reports success without writing a second delta, the
 //! same discipline the USD journal uses on `(kind, ref)`.
 //!
-//! # The cached-credit affordability read
+//! # What an upload costs
 //!
-//! [`affords`] reads the materialized `storage_credit` row, never the provider, so
-//! the request path makes zero provider calls regardless of concurrency. A missing
-//! row is treated as unfunded (the first reconcile has not stamped the balance
-//! yet), so the gateway never silently assumes solvency.
+//! The reconcile loop reads the provider's price next to the balance, and
+//! [`credit_covers`] prices an upload from the materialized `storage_credit`
+//! row. The request path makes zero provider calls regardless of concurrency. A
+//! source whose balance or price is not known yet pays for nothing, so the gateway
+//! never silently assumes solvency.
 //!
 //! # The reconcile loop
 //!
 //! [`CreditReconcileHandler`] is the only winc network caller in the whole engine.
-//! On each tick it first absorbs the source's landed top-ups
-//! ([`super::absorb_credited_topups`]: a `registered` top-up whose provider
+//! On each tick it first takes the source's unfinished top-ups forward
+//! ([`super::settle_topups`]: one whose provider
 //! credit arrived is journalled into the believed balance, so an operator's own
 //! funding never reads as drift), then reads the authoritative live balance
-//! through a [`WincBalanceProvider`], appends a `reconcile` delta that brings the
-//! believed balance back to the live value, and surfaces two operator-facing
+//! through a [`WincBalanceProvider`], appends a `reconcile` delta when the believed
+//! balance is wrong, and surfaces two operator-facing
 //! signals: `storage.credit.low` when the live balance has fallen below the safety
 //! floor, and `storage.credit.drift` when the live balance moved by more than the
 //! gateway's own journalled activity explains (the backstop for a provider that,
-//! in a crash tail, charged twice for one upload). A provider that is unreachable
+//! in a crash tail, charged twice for one upload). An upload under way is believed
+//! spent from its reservation on, while the provider takes the credit at some point
+//! of the send, so a live balance that is higher by no more than those uploads is
+//! what is expected. A provider that is unreachable
 //! writes a stale-visibility marker and keeps serving the prior row, so a
 //! transient outage never blanks the balance a quote reads.
 
 use chrono::{DateTime, Utc};
+use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use serde_json::json;
 use uuid::Uuid;
 
 use crate::storage::backend::StorageError;
-use crate::storage::topup::{absorb_credited_topups, FundTxRegistrar};
+use crate::storage::node::ArweaveNodeClient;
+use crate::storage::topup::{settle_topups, FundTxRegistrar};
 use crate::{Error, Result};
 
 /// The subject kind an operator-facing storage-credit event is recorded under.
@@ -77,15 +84,17 @@ pub const CREDIT_DRIFT_EVENT: &str = "storage.credit.drift";
 /// A winc-credit journal kind.
 ///
 /// The wire spelling matches the `storage_credit_ledger.kind` CHECK constraint
-/// exactly, so the enum is the single source of truth for the four kinds.
+/// exactly, so the enum is the single source of truth for the kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreditKind {
     /// Believed consumption appended in the upload reserve transaction (negative).
     Charge,
+    /// The difference between that and the amount the provider's receipt names.
+    Settlement,
     /// A signed correction appended by the reconcile loop after reading the live
     /// balance.
     Reconcile,
-    /// A rare provider-side reversal (positive).
+    /// The believed consumption of an upload that was not stored, given back (positive).
     Refund,
     /// An operator top-up whose provider credit landed (positive), appended in
     /// the same transaction that marks the `storage_topup` row credited.
@@ -98,6 +107,7 @@ impl CreditKind {
     pub fn as_str(self) -> &'static str {
         match self {
             CreditKind::Charge => "charge",
+            CreditKind::Settlement => "settlement",
             CreditKind::Reconcile => "reconcile",
             CreditKind::Refund => "refund",
             CreditKind::Topup => "topup",
@@ -110,7 +120,7 @@ impl CreditKind {
 /// `winc_delta` is a signed winston-credit delta and must be nonzero (the
 /// database CHECK rejects a zero delta, so an append always carries information).
 /// `ref` is the idempotency / cross-reference key: the upload-attempt id for a
-/// `charge`/`refund`, the reconcile tick id for a `reconcile`, the
+/// `charge`/`settlement`/`refund`, the reconcile tick id for a `reconcile`, the
 /// `storage_topup` id for a `topup`. An entry that carries a `ref` is idempotent
 /// on `(funding_source_id, kind, ref)`.
 #[derive(Debug, Clone)]
@@ -137,48 +147,105 @@ pub enum CreditOutcome {
     AlreadyApplied,
 }
 
+/// What a provider asks for storing content, in winc for a GiB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoragePrice(Decimal);
+
+impl StoragePrice {
+    /// The amount of content the price is for.
+    pub const UNIT_BYTES: u64 = 1 << 30;
+
+    /// A price of `winc_per_gib`, or `None` when that is no price.
+    #[must_use]
+    pub fn per_gib(winc_per_gib: Decimal) -> Option<Self> {
+        (winc_per_gib > Decimal::ZERO).then_some(Self(winc_per_gib))
+    }
+
+    /// What storing `bytes` costs, rounded up to a whole winc.
+    #[must_use]
+    pub fn of(self, bytes: u64) -> Decimal {
+        let unit = Decimal::from(Self::UNIT_BYTES);
+        let bytes = Decimal::from(bytes);
+        // Multiplying first keeps the result exact, wherever it fits.
+        match self.0.checked_mul(bytes) {
+            Some(scaled) => {
+                let part = scaled % unit;
+                let whole = (scaled - part) / unit;
+                if part.is_zero() {
+                    whole
+                } else {
+                    whole + Decimal::ONE
+                }
+            }
+            None => (self.0 / unit).saturating_mul(bytes).ceil(),
+        }
+    }
+
+    /// How many bytes `winc` pays for.
+    #[must_use]
+    pub fn bytes_for(self, winc: Decimal) -> i64 {
+        let winc = winc.max(Decimal::ZERO);
+        let unit = Decimal::from(Self::UNIT_BYTES);
+        // Multiplying first keeps the result exact, wherever it fits.
+        let bytes = match winc.checked_mul(unit) {
+            Some(scaled) => scaled / self.0,
+            None => (winc / self.0).saturating_mul(unit),
+        };
+        bytes.to_i64().unwrap_or(i64::MAX)
+    }
+}
+
 /// The materialized winc balance for a funding source, as maintained by the
-/// `storage_credit_apply` trigger.
-///
-/// A missing row (no journal activity yet) reads as [`None`] from
-/// [`load_credit`], which [`affords`] treats as unfunded.
+/// `storage_credit_apply` trigger, with what the last reconcile read next to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StorageCredit {
     /// The believed winc balance: the sum of every journal delta for the source.
     pub winc_balance: Decimal,
-    /// The provider-reported bytes the current balance can fund, when the last
-    /// reconcile carried it; `None` until a reconcile stamps it.
-    pub fundable_bytes: Option<i64>,
+    /// The provider's price; `None` until a reconcile has read it.
+    pub price: Option<StoragePrice>,
     /// The believed balance at the last reconcile, for drift diagnostics.
     pub last_reconciled_winc: Option<Decimal>,
-    /// When the last reconcile stamped this row.
+    /// When the balance was last compared with the provider's.
     pub last_reconciled_at: Option<DateTime<Utc>>,
     /// A human-readable marker set when the last refresh attempt failed, so an
     /// operator sees a stale balance rather than a silent one.
     pub last_error: Option<String>,
 }
 
-/// The verdict of an affordability check against the cached credit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AffordVerdict {
-    /// The cached balance covers the chargeable bytes and clears the safety floor.
-    Affordable,
-    /// No materialized balance exists yet (the first reconcile has not stamped
-    /// it), so solvency is unknown and the upload is refused until it has.
-    Unfunded,
-    /// The believed balance is at or below the configured safety floor.
-    BelowSafetyFloor,
-    /// The provider-reported fundable byte ceiling cannot cover the chargeable
-    /// bytes.
-    InsufficientForBytes,
+impl StorageCredit {
+    /// How many bytes the balance pays for, when the price is known.
+    #[must_use]
+    pub fn fundable_bytes(&self) -> Option<i64> {
+        Some(self.price?.bytes_for(self.winc_balance))
+    }
+
+    /// Whether the balance pays for storing files of `sizes` and still has `floor` left.
+    #[must_use]
+    pub fn covers(&self, sizes: &[u64], floor: Decimal) -> CreditCover {
+        let Some(price) = self.price else {
+            return CreditCover::Unknown;
+        };
+        let cost = sizes.iter().fold(Decimal::ZERO, |sum, &bytes| {
+            sum.saturating_add(price.of(bytes))
+        });
+        if self.winc_balance - floor >= cost {
+            CreditCover::Enough { cost }
+        } else {
+            CreditCover::TooLittle
+        }
+    }
 }
 
-impl AffordVerdict {
-    /// Whether the verdict permits the upload to proceed.
-    #[must_use]
-    pub fn is_affordable(self) -> bool {
-        matches!(self, AffordVerdict::Affordable)
-    }
+/// Whether the credit of a source pays for an upload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreditCover {
+    /// It does, and the upload takes `cost` winc.
+    Enough { cost: Decimal },
+    /// It does not.
+    TooLittle,
+    /// Nobody can say yet: the first reconcile of the source has not read its balance and the
+    /// provider's price.
+    Unknown,
 }
 
 /// Append one winc-credit journal entry, idempotently on its
@@ -195,7 +262,7 @@ impl AffordVerdict {
 /// upload charge against the same attempt id, be a benign no-op.
 ///
 /// A same-ref collision whose EXISTING row carries a different delta is judged
-/// per kind. For `charge`/`refund`/`topup` it is a hard error, mirroring the
+/// per kind. For every kind but `reconcile` it is a hard error, mirroring the
 /// USD journal's amount-mismatch guard: those deltas are fixed by the attempt
 /// or top-up they reference, so a faithful retry can only ever carry the same
 /// value and a mismatch is a caller bug, never to be silently absorbed. For
@@ -296,7 +363,7 @@ pub async fn load_credit(
     funding_source_id: Uuid,
 ) -> Result<Option<StorageCredit>> {
     let row: Option<CreditRow> = sqlx::query_as(
-        "SELECT winc_balance, fundable_bytes, last_reconciled_winc, last_reconciled_at, last_error \
+        "SELECT winc_balance, winc_per_gib, last_reconciled_winc, last_reconciled_at, last_error \
          FROM cw_core.storage_credit WHERE funding_source_id = $1",
     )
     .bind(funding_source_id)
@@ -305,52 +372,19 @@ pub async fn load_credit(
     Ok(row.map(Into::into))
 }
 
-/// Decide whether the cached credit for a source can afford `chargeable_bytes`.
+/// Whether the source's credit pays for storing files of `sizes` without going below the
+/// `floor` that is never spent.
 ///
-/// `chargeable_bytes` is the size already netted of the free-storage window by the
-/// caller, so a free-window upload never reaches here. The read is purely against
-/// the materialized `storage_credit` row; it makes no provider call, so a thousand
-/// concurrent quotes add zero provider traffic. The verdicts, in order of the
-/// gate they fail:
-///
-///   - no materialized row at all → [`AffordVerdict::Unfunded`] (unknown is
-///     unfunded; the first reconcile has not stamped a balance);
-///   - believed balance at or below `winc_safety_floor` →
-///     [`AffordVerdict::BelowSafetyFloor`];
-///   - a provider-reported `fundable_bytes` ceiling that cannot cover the
-///     chargeable bytes → [`AffordVerdict::InsufficientForBytes`];
-///   - otherwise [`AffordVerdict::Affordable`].
-pub async fn affords(
+/// The read is purely against the materialized `storage_credit` row; it makes no provider
+/// call, so a thousand concurrent quotes add zero provider traffic.
+pub async fn credit_covers(
     pool: &sqlx::PgPool,
     funding_source_id: Uuid,
-    chargeable_bytes: u64,
-    winc_safety_floor: Decimal,
-) -> Result<AffordVerdict> {
-    let Some(credit) = load_credit(pool, funding_source_id).await? else {
-        return Ok(AffordVerdict::Unfunded);
-    };
-    Ok(verdict(&credit, chargeable_bytes, winc_safety_floor))
-}
-
-/// The pure affordability decision over a loaded credit row, factored out so it is
-/// unit-testable without a database.
-#[must_use]
-pub fn verdict(
-    credit: &StorageCredit,
-    chargeable_bytes: u64,
-    winc_safety_floor: Decimal,
-) -> AffordVerdict {
-    if credit.winc_balance <= winc_safety_floor {
-        return AffordVerdict::BelowSafetyFloor;
-    }
-    if let Some(fundable) = credit.fundable_bytes {
-        // A negative provider-reported ceiling means it cannot fund anything; a
-        // chargeable size above the ceiling cannot be covered.
-        if fundable < 0 || chargeable_bytes > u64::try_from(fundable).unwrap_or(0) {
-            return AffordVerdict::InsufficientForBytes;
-        }
-    }
-    AffordVerdict::Affordable
+    sizes: &[u64],
+    floor: Decimal,
+) -> Result<CreditCover> {
+    let credit = load_credit(pool, funding_source_id).await?;
+    Ok(credit.map_or(CreditCover::Unknown, |credit| credit.covers(sizes, floor)))
 }
 
 /// The live authoritative winc balance a [`WincBalanceProvider`] reports for one
@@ -359,15 +393,15 @@ pub fn verdict(
 pub struct WincBalance {
     /// The provider's authoritative winc balance for the address.
     pub winc: Decimal,
-    /// The bytes the provider says that balance can fund, when it reports them.
-    pub fundable_bytes: Option<i64>,
+    /// What the provider asks for storing content at the moment.
+    pub price: StoragePrice,
 }
 
 /// The seam the reconcile loop reads the live winc balance through.
 ///
 /// This is the ONLY winc network call in the engine: the request path never reads
-/// the provider (it reads the cached `storage_credit` row through [`affords`]), so
-/// a thousand concurrent quotes add zero provider traffic. A backend with no notion
+/// the provider (it reads the cached `storage_credit` row through
+/// [`credit_covers`]), so a thousand concurrent quotes add zero provider traffic. A backend with no notion
 /// of a remote balance (a dev backend, the direct stub) returns
 /// [`StorageError::Misconfigured`] so the reconcile loop can skip it cleanly rather
 /// than invent a balance.
@@ -393,8 +427,8 @@ pub trait WincBalanceProvider: Send + Sync {
 /// method on a wallet: the reconcile loop reads balances, the upload backend signs
 /// and POSTs content, and the two call different provider endpoints. The base URL
 /// is operator config (no provider is hardcoded), matching how the upload URL is
-/// supplied to the upload backend. The address is sent as a query parameter; the
-/// response carries the winc balance as a decimal string, which is parsed exactly.
+/// supplied to the upload backend. The service names every amount as a decimal
+/// string, which is parsed exactly.
 pub struct TurboWincProvider {
     client: reqwest::Client,
     base_url: String,
@@ -445,87 +479,92 @@ impl WincBalanceProvider for TurboWincProvider {
             // The address is a base64url Arweave address (the URL-safe alphabet
             // A-Za-z0-9_-), so it embeds in the query string without escaping,
             // matching the chain providers' format!-built request URLs.
-            let url = format!(
-                "{}/v1/account/balance/arweave?address={address}",
-                self.base_url.trim_end_matches('/')
-            );
-            let response = self
-                .client
-                .get(&url)
-                .send()
-                .await
-                .map_err(|e| StorageError::Unavailable(format!("reading winc balance: {e}")))?;
-
-            let status = response.status();
-            // A 404 is the payment service's authoritative "this address has no
-            // account yet" — a zero balance, not an outage. Mapping it to an
-            // error would mark a fresh, never-funded source permanently stale
-            // instead of stamping the true zero the affordability read needs.
-            if status.as_u16() == 404 {
-                return Ok(WincBalance {
-                    winc: Decimal::ZERO,
-                    fundable_bytes: None,
-                });
-            }
-            if !status.is_success() {
-                return Err(StorageError::Unavailable(format!(
-                    "winc-balance service returned {status}"
-                )));
-            }
-
-            let body: WincBalanceBody =
-                crate::http::read_capped_json(response, crate::http::JSON_BODY_CEILING)
-                    .await
-                    .map_err(|e| {
-                        StorageError::Unavailable(format!("decoding winc balance: {e}"))
-                    })?;
-            body.into_balance()
-        })
-    }
-}
-
-/// The winc-balance response body. The winc figure is a decimal STRING in the wire
-/// form (winc can exceed a JSON-safe integer), parsed exactly into a [`Decimal`].
-#[derive(serde::Deserialize)]
-struct WincBalanceBody {
-    winc: String,
-    #[serde(default)]
-    fundable_bytes: Option<i64>,
-}
-
-impl WincBalanceBody {
-    fn into_balance(self) -> std::result::Result<WincBalance, StorageError> {
-        let winc =
-            self.winc.trim().parse::<Decimal>().map_err(|e| {
-                StorageError::Unavailable(format!("winc balance is not a number: {e}"))
+            let balance = format!("account/balance/arweave?address={address}");
+            let price = format!("price/bytes/{}", StoragePrice::UNIT_BYTES);
+            let (balance, price) = tokio::try_join!(self.read(&balance), self.read(&price))?;
+            let price = price.and_then(StoragePrice::per_gib).ok_or_else(|| {
+                StorageError::Unavailable("the payment service names no storage price".into())
             })?;
-        Ok(WincBalance {
-            winc,
-            fundable_bytes: self.fundable_bytes,
+            Ok(WincBalance {
+                // An address the service does not know has no account yet: a zero balance,
+                // not an outage. An error would mark a fresh, never-funded source
+                // permanently stale.
+                winc: balance.unwrap_or(Decimal::ZERO),
+                price,
+            })
         })
     }
 }
 
-/// One active funding source the reconcile loop refreshes.
+impl TurboWincProvider {
+    /// Read the amount of winc a resource of the payment service names, or `None` when the
+    /// service has no such resource.
+    async fn read(&self, resource: &str) -> std::result::Result<Option<Decimal>, StorageError> {
+        #[derive(serde::Deserialize)]
+        struct Amount {
+            winc: String,
+        }
+        let unavailable = |what: String| {
+            let resource = resource.split('?').next().unwrap_or_default();
+            StorageError::Unavailable(format!("payment service, {resource}: {what}"))
+        };
+        let url = format!("{}/v1/{resource}", self.base_url.trim_end_matches('/'));
+        let response = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| unavailable(e.without_url().to_string()))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(unavailable(format!("it answered {status}")));
+        }
+        let amount: Amount =
+            crate::http::read_capped_json(response, crate::http::JSON_BODY_CEILING)
+                .await
+                .map_err(|e| unavailable(e.to_string()))?;
+        let winc = amount.winc.trim().parse();
+        winc.map(Some)
+            .map_err(|e| unavailable(format!("{:?} is no amount: {e}", amount.winc)))
+    }
+}
+
+/// Where the reconcile loop reads and settles the credit of a source.
+pub struct CreditRemote<'a, P, R> {
+    /// Names the live balance and the price.
+    pub balances: &'a P,
+    /// Takes the transfers that buy credit.
+    pub payments: &'a R,
+    /// Carries those transfers to the network.
+    pub node: &'a ArweaveNodeClient,
+}
+
+/// A funding source the reconcile loop refreshes.
 #[derive(Debug, Clone, sqlx::FromRow)]
-pub struct ActiveFundingSource {
+pub struct ReconciledSource {
     /// The source id.
     pub id: Uuid,
     /// The source's verified Arweave address (the provider balance key).
     pub arweave_address: String,
     /// The backend the source draws from.
     pub backend: String,
+    /// Whether new uploads are charged to the source.
+    pub active: bool,
 }
 
-/// Read every active funding source for a backend, the set the reconcile loop
-/// refreshes each tick.
-pub async fn active_funding_sources(
+/// Read the funding sources of a backend that the reconcile loop refreshes each tick: the ones
+/// in service, and the draining ones, whose uploads and top-ups are still to settle.
+pub async fn reconciled_sources(
     pool: &sqlx::PgPool,
     backend: &str,
-) -> Result<Vec<ActiveFundingSource>> {
-    let rows = sqlx::query_as::<_, ActiveFundingSource>(
-        "SELECT id, arweave_address, backend FROM cw_core.storage_funding_source \
-         WHERE backend = $1 AND status = 'active' \
+) -> Result<Vec<ReconciledSource>> {
+    let rows = sqlx::query_as(
+        "SELECT id, arweave_address, backend, status = 'active' AS active \
+         FROM cw_core.storage_funding_source \
+         WHERE backend = $1 AND status IN ('active', 'draining') \
          ORDER BY created_at",
     )
     .bind(backend)
@@ -548,7 +587,7 @@ pub enum SourceReconcileOutcome {
     ProviderUnavailable,
 }
 
-/// The aggregate result of one reconcile pass over every active source.
+/// The aggregate result of one reconcile pass.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ReconcileSummary {
     /// Sources whose believed balance already matched the live balance.
@@ -570,7 +609,7 @@ pub struct ReconcileSummary {
 /// thresholds without a code change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReconcileConfig {
-    /// Below this believed winc balance, `affords` refuses; the reconcile loop
+    /// No upload may bring the believed balance below this; the reconcile loop
     /// emits `storage.credit.low` when the live balance crosses it.
     pub winc_safety_floor: Decimal,
     /// When `|live - believed|` exceeds this, the reconcile loop emits
@@ -607,25 +646,25 @@ pub async fn mark_reconcile_unavailable(
 
 /// Reconcile one source's believed balance against its live provider balance.
 ///
-/// First absorbs the source's landed top-ups ([`absorb_credited_topups`]
-/// through `registrar`): a `registered` top-up whose provider credit arrived is
-/// journalled into the believed balance HERE, before the comparison, so an
+/// First takes the source's unfinished top-ups forward ([`settle_topups`]): one whose
+/// provider credit arrived is journalled into the believed balance HERE, before the comparison, so an
 /// operator's own funding is explained movement rather than drift. Then reads
-/// the live balance through `provider`, computes `delta = live - believed`,
-/// and, when the delta is nonzero, appends a `reconcile` journal row keyed on
-/// `tick_id` (so two sources reconciled in the same tick never collide, because the
-/// idempotency key includes the source id) that moves the believed balance to the
-/// live value. A `|delta|` beyond `config.winc_drift_alert_threshold` emits
-/// `storage.credit.drift` — only when this pass actually appended the
+/// the live balance and compares. When the believed balance
+/// cannot be right, a `reconcile` journal row keyed on `tick_id` corrects it (two
+/// sources reconciled in the same tick never collide, because the idempotency key
+/// includes the source id). A correction beyond `config.winc_drift_alert_threshold`
+/// emits `storage.credit.drift`, unless it is the first one: before that there was
+/// no belief to be wrong. It is emitted only when this pass actually appended the
 /// correction, so a retried tick never duplicates the alert. A live balance at
-/// or below `config.winc_safety_floor` emits `storage.credit.low`. A provider
+/// or below `config.winc_safety_floor` emits `storage.credit.low` for a source in service, when
+/// it gets there and once a day while it stays.
+/// A provider
 /// that is unreachable writes the stale-visibility marker and keeps serving the
 /// prior row.
 pub async fn reconcile_source<P: WincBalanceProvider, R: FundTxRegistrar>(
     pool: &sqlx::PgPool,
-    provider: &P,
-    registrar: &R,
-    source: &ActiveFundingSource,
+    remote: &CreditRemote<'_, P, R>,
+    source: &ReconciledSource,
     tick_id: &str,
     config: &ReconcileConfig,
     summary: &mut ReconcileSummary,
@@ -635,9 +674,14 @@ pub async fn reconcile_source<P: WincBalanceProvider, R: FundTxRegistrar>(
     // acceptance, and without this the credit's arrival would read as an
     // unexplained live-balance jump. A poll failure is recorded on the top-up
     // row, never propagated, so it cannot mask the balance read below.
-    summary.topups_credited += absorb_credited_topups(pool, registrar, source.id).await?;
+    summary.topups_credited += settle_topups(pool, remote.node, remote.payments, source.id).await?;
 
-    let live = match provider.get_winc_balance(&source.arweave_address).await {
+    let asked_at: DateTime<Utc> = sqlx::query_scalar("SELECT now()").fetch_one(pool).await?;
+    let live = match remote
+        .balances
+        .get_winc_balance(&source.arweave_address)
+        .await
+    {
         Ok(live) => live,
         Err(e) => {
             // Unreachable / indeterminate: keep serving the prior row, record the
@@ -648,25 +692,17 @@ pub async fn reconcile_source<P: WincBalanceProvider, R: FundTxRegistrar>(
         }
     };
 
-    let believed = load_credit(pool, source.id)
-        .await?
-        .map(|c| c.winc_balance)
-        .unwrap_or(Decimal::ZERO);
-    let delta = live.winc - believed;
-
+    // One transaction: the alert about a correction that has been made cannot get lost, as a
+    // pass that is repeated finds nothing left to correct.
+    let mut txn = pool.begin().await?;
+    let belief = belief_since(&mut txn, source.id, asked_at).await?;
+    let delta = belief.correction(live.winc);
     let outcome = if delta.is_zero() {
-        // Already in sync; refresh the provider-reported fundable bytes (and clear
-        // any stale-error marker) without moving the balance.
-        stamp_fundable_bytes(pool, source.id, live.fundable_bytes).await?;
         summary.unchanged += 1;
         SourceReconcileOutcome::Unchanged
     } else {
-        // The believed balance is wrong: append a reconcile delta that brings it to
-        // the live value. The trigger stamps the last-reconciled diagnostics; this
-        // call additionally records the provider-reported fundable bytes and clears
-        // any stale-error marker.
         let appended = insert_credit_entry(
-            pool,
+            &mut *txn,
             &CreditEntry {
                 funding_source_id: source.id,
                 kind: CreditKind::Reconcile,
@@ -675,27 +711,24 @@ pub async fn reconcile_source<P: WincBalanceProvider, R: FundTxRegistrar>(
             },
         )
         .await?;
-        stamp_fundable_bytes(pool, source.id, live.fundable_bytes).await?;
         summary.corrected += 1;
 
-        // Drift: the live balance moved more than the gateway's own journalled
-        // activity explains. The reconcile row above already self-corrects the
-        // believed balance; this only alerts the operator to an unexpected
-        // provider-side spend, which is the only consequence of a crash-tail
-        // duplicate provider POST (the user is never double-charged). Emitted
-        // only when THIS pass appended the correction: on a retried tick the
-        // append is an idempotent no-op (the first attempt's row keeps the
-        // ref), so the retry neither duplicates the first attempt's alert nor
+        // On a retried tick the append is an idempotent no-op (the first attempt's row
+        // keeps the ref), so the retry neither duplicates the first attempt's alert nor
         // fabricates one from a delta the journal did not absorb.
-        if appended == CreditOutcome::Inserted && delta.abs() > config.winc_drift_alert_threshold {
+        if appended == CreditOutcome::Inserted
+            && belief.reconciled
+            && delta.abs() > config.winc_drift_alert_threshold
+        {
             emit_credit_event(
-                pool,
+                &mut txn,
                 source.id,
                 CREDIT_DRIFT_EVENT,
                 &json!({
                     "funding_source_id": source.id,
                     "backend": source.backend,
-                    "believed_winc": believed.to_string(),
+                    "believed_winc": belief.winc.to_string(),
+                    "under_way_winc": belief.under_way.to_string(),
                     "live_winc": live.winc.to_string(),
                     "delta_winc": delta.to_string(),
                 }),
@@ -706,13 +739,15 @@ pub async fn reconcile_source<P: WincBalanceProvider, R: FundTxRegistrar>(
 
         SourceReconcileOutcome::Corrected
     };
+    stamp_reconciled(&mut txn, source.id, live.price).await?;
 
     // Low credit: the authoritative live balance is below the floor uploads need.
     // Emitted off the LIVE balance (not the believed one), so it fires the moment a
     // provider read shows the operator must top up, regardless of drift.
-    if live.winc <= config.winc_safety_floor {
+    let low = source.active && live.winc <= config.winc_safety_floor;
+    if low_alert_due(&mut txn, source.id, low).await? {
         emit_credit_event(
-            pool,
+            &mut txn,
             source.id,
             CREDIT_LOW_EVENT,
             &json!({
@@ -726,10 +761,85 @@ pub async fn reconcile_source<P: WincBalanceProvider, R: FundTxRegistrar>(
         summary.low_emitted += 1;
     }
 
+    txn.commit().await?;
     Ok(outcome)
 }
 
-/// Run one reconcile pass over every active source for a backend.
+/// What the journal says about a source while its live balance is being read.
+#[derive(sqlx::FromRow)]
+struct Belief {
+    /// The believed balance.
+    winc: Decimal,
+    /// What nobody can say whether the provider had taken for uploads, or credited for
+    /// top-ups, when it was asked.
+    under_way: Decimal,
+    /// What was credited for top-ups after the provider was asked, or at that very moment:
+    /// it is believed, and may be missing from the answer.
+    just_credited: Decimal,
+    /// Whether a top-up is on its way whose amount the provider has not named yet.
+    unnamed_top_up: bool,
+    /// Whether the balance has ever been compared with the provider's.
+    reconciled: bool,
+}
+
+impl Belief {
+    /// What makes the belief agree with a live balance: nothing while the live one is ahead by
+    /// no more than what is under way, or behind by no more than what has just been credited.
+    /// Nor while it is ahead and a top-up of unknown size may be the reason: that is journalled
+    /// under its own name once the provider says how much it is, and must not count twice.
+    fn correction(&self, live: Decimal) -> Decimal {
+        let ahead = live - self.winc;
+        if ahead < Decimal::ZERO {
+            (ahead + self.just_credited).min(Decimal::ZERO)
+        } else if self.unnamed_top_up {
+            Decimal::ZERO
+        } else {
+            (ahead - self.under_way).max(Decimal::ZERO)
+        }
+    }
+}
+
+/// Read, in one snapshot, the believed balance of a source, what its uploads that were not
+/// settled at `asked_at` have been charged in it, what its unfinished top-ups add to it, and
+/// what those that were credited since `asked_at` have added. The provider names the amount
+/// when it accepts a transfer, and may have added it already even if it has lost sight of the
+/// transfer since.
+async fn belief_since(
+    conn: &mut sqlx::PgConnection,
+    funding_source_id: Uuid,
+    asked_at: DateTime<Utc>,
+) -> Result<Belief> {
+    let belief = sqlx::query_as(
+        "SELECT coalesce(c.winc_balance, 0) AS winc, \
+                (SELECT coalesce(sum(a.estimated_winc), 0) \
+                   FROM cw_core.storage_upload_attempt a \
+                  WHERE a.funding_source_id = s.id \
+                    AND (a.state = 'reserved' OR a.settled_at >= $2)) \
+                + (SELECT coalesce(sum(t.registered_winc), 0) \
+                     FROM cw_core.storage_topup t \
+                    WHERE t.funding_source_id = s.id \
+                      AND t.status <> 'credited' AND t.given_up_at IS NULL) AS under_way, \
+                (SELECT coalesce(sum(t.registered_winc), 0) \
+                   FROM cw_core.storage_topup t \
+                  WHERE t.funding_source_id = s.id AND t.credited_at >= $2 \
+                    AND t.given_up_at IS NULL) AS just_credited, \
+                EXISTS (SELECT 1 FROM cw_core.storage_topup t \
+                         WHERE t.funding_source_id = s.id AND t.registered_winc IS NULL \
+                           AND t.status <> 'credited' AND t.given_up_at IS NULL) \
+                  AS unnamed_top_up, \
+                c.last_reconciled_at IS NOT NULL AS reconciled \
+           FROM cw_core.storage_funding_source s \
+           LEFT JOIN cw_core.storage_credit c ON c.funding_source_id = s.id \
+          WHERE s.id = $1",
+    )
+    .bind(funding_source_id)
+    .bind(asked_at)
+    .fetch_one(conn)
+    .await?;
+    Ok(belief)
+}
+
+/// Run one reconcile pass over the [`reconciled_sources`] of a backend.
 ///
 /// `tick_id` is the deterministic instant of the cron occurrence, the same id the
 /// scheduler dedupes on, so a `reconcile` row's `ref` is stable per occurrence and
@@ -738,51 +848,59 @@ pub async fn reconcile_source<P: WincBalanceProvider, R: FundTxRegistrar>(
 /// the loop moves on, so one unreachable address never starves the rest.
 pub async fn run_reconcile<P: WincBalanceProvider, R: FundTxRegistrar>(
     pool: &sqlx::PgPool,
-    provider: &P,
-    registrar: &R,
+    remote: &CreditRemote<'_, P, R>,
     backend: &str,
     tick_id: &str,
     config: &ReconcileConfig,
 ) -> Result<ReconcileSummary> {
-    let sources = active_funding_sources(pool, backend).await?;
+    let sources = reconciled_sources(pool, backend).await?;
     let mut summary = ReconcileSummary::default();
     for source in &sources {
-        reconcile_source(
-            pool,
-            provider,
-            registrar,
-            source,
-            tick_id,
-            config,
-            &mut summary,
-        )
-        .await?;
+        reconcile_source(pool, remote, source, tick_id, config, &mut summary).await?;
     }
     Ok(summary)
 }
 
-/// Record the provider-reported fundable bytes on the materialized row and clear
-/// any stale-error marker, without moving the balance.
-///
-/// The `storage_credit_apply` trigger maintains `winc_balance`; the
-/// provider-reported `fundable_bytes` and the stale-error clearing are diagnostics
-/// that live outside the journal, so they are written here directly. A source with
-/// no materialized row yet (a brand-new source whose first live read matched its
-/// zero believed balance) gets a minimal row so the diagnostics are visible.
-async fn stamp_fundable_bytes(
-    pool: &sqlx::PgPool,
+/// Whether the operator is to be told now that the credit of a source is low: when it has
+/// become low, and once a day while it stays so. Records the answer.
+async fn low_alert_due(
+    conn: &mut sqlx::PgConnection,
     funding_source_id: Uuid,
-    fundable_bytes: Option<i64>,
-) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO cw_core.storage_credit (funding_source_id, winc_balance, fundable_bytes, last_error) \
-         VALUES ($1, 0, $2, NULL) \
-         ON CONFLICT (funding_source_id) DO UPDATE \
-           SET fundable_bytes = EXCLUDED.fundable_bytes, last_error = NULL, updated_at = now()",
+    low: bool,
+) -> Result<bool> {
+    let recorded = sqlx::query(
+        "UPDATE cw_core.storage_credit SET low_alerted_at = CASE WHEN $2 THEN now() END \
+          WHERE funding_source_id = $1 \
+            AND CASE WHEN $2 \
+                     THEN coalesce(low_alerted_at <= now() - interval '1 day', true) \
+                     ELSE low_alerted_at IS NOT NULL END",
     )
     .bind(funding_source_id)
-    .bind(fundable_bytes)
-    .execute(pool)
+    .bind(low)
+    .execute(conn)
+    .await?;
+    Ok(low && recorded.rows_affected() > 0)
+}
+
+/// Record that the source's balance was compared with the provider's, at which price the
+/// provider stores, and that no refresh failure is outstanding.
+async fn stamp_reconciled(
+    conn: &mut sqlx::PgConnection,
+    funding_source_id: Uuid,
+    price: StoragePrice,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO cw_core.storage_credit AS c \
+           (funding_source_id, winc_balance, winc_per_gib, last_reconciled_winc, \
+            last_reconciled_at) \
+         VALUES ($1, 0, $2, 0, now()) \
+         ON CONFLICT (funding_source_id) DO UPDATE \
+           SET winc_per_gib = EXCLUDED.winc_per_gib, last_reconciled_winc = c.winc_balance, \
+               last_reconciled_at = now(), last_error = NULL, updated_at = now()",
+    )
+    .bind(funding_source_id)
+    .bind(price.0)
+    .execute(conn)
     .await?;
     Ok(())
 }
@@ -796,13 +914,13 @@ async fn stamp_fundable_bytes(
 /// funding-source subject has no client SSE projection, so a customer never sees an
 /// operator's funding signal.
 async fn emit_credit_event(
-    pool: &sqlx::PgPool,
+    conn: &mut sqlx::PgConnection,
     funding_source_id: Uuid,
     event_type: &str,
     payload: &serde_json::Value,
 ) -> Result<()> {
     crate::events::append_subject_event(
-        pool,
+        conn,
         FUNDING_SOURCE_SUBJECT_KIND,
         &funding_source_id.to_string(),
         event_type,
@@ -816,7 +934,7 @@ async fn emit_credit_event(
 #[derive(sqlx::FromRow)]
 struct CreditRow {
     winc_balance: Decimal,
-    fundable_bytes: Option<i64>,
+    winc_per_gib: Option<Decimal>,
     last_reconciled_winc: Option<Decimal>,
     last_reconciled_at: Option<DateTime<Utc>>,
     last_error: Option<String>,
@@ -826,7 +944,7 @@ impl From<CreditRow> for StorageCredit {
     fn from(r: CreditRow) -> Self {
         Self {
             winc_balance: r.winc_balance,
-            fundable_bytes: r.fundable_bytes,
+            price: r.winc_per_gib.and_then(StoragePrice::per_gib),
             last_reconciled_winc: r.last_reconciled_winc,
             last_reconciled_at: r.last_reconciled_at,
             last_error: r.last_error,
@@ -883,9 +1001,9 @@ pub fn credit_reconcile_schedule(
 ///
 /// Register it on the runtime against [`CREDIT_RECONCILE_QUEUE`] with
 /// [`credit_reconcile_policy`] and [`credit_reconcile_schedule`]. It owns its pool,
-/// the winc-balance provider it reads each active source through (the only winc
-/// network call), the fund-transaction registrar it polls each source's
-/// registered top-ups through (so a landed credit is journalled before the
+/// the winc-balance provider it reads each source through (the only winc
+/// network call), the payment service and the Arweave node it takes unfinished
+/// top-ups forward with (so a landed credit is journalled before the
 /// drift comparison), the backend whose sources it reconciles, and the
 /// floor/drift-threshold config. Every pass is idempotent on the tick id, so the
 /// at-least-once delivery the runtime guarantees is harmless.
@@ -893,17 +1011,19 @@ pub struct CreditReconcileHandler<P: WincBalanceProvider, R: FundTxRegistrar> {
     pool: sqlx::PgPool,
     provider: P,
     registrar: R,
+    node: ArweaveNodeClient,
     backend: String,
     config: ReconcileConfig,
 }
 
 impl<P: WincBalanceProvider, R: FundTxRegistrar> CreditReconcileHandler<P, R> {
     /// Build a reconcile handler for a backend against a pool, a winc-balance
-    /// provider, and a fund-transaction registrar.
+    /// provider, a fund-transaction registrar, and an Arweave node.
     pub fn new(
         pool: sqlx::PgPool,
         provider: P,
         registrar: R,
+        node: ArweaveNodeClient,
         backend: impl Into<String>,
         config: ReconcileConfig,
     ) -> Self {
@@ -911,6 +1031,7 @@ impl<P: WincBalanceProvider, R: FundTxRegistrar> CreditReconcileHandler<P, R> {
             pool,
             provider,
             registrar,
+            node,
             backend: backend.into(),
             config,
         }
@@ -920,15 +1041,12 @@ impl<P: WincBalanceProvider, R: FundTxRegistrar> CreditReconcileHandler<P, R> {
     /// integration tests that drive the loop directly. `tick_id` correlates the
     /// `reconcile` rows of one occurrence and makes a re-run an idempotent no-op.
     pub async fn run_once(&self, tick_id: &str) -> Result<ReconcileSummary> {
-        run_reconcile(
-            &self.pool,
-            &self.provider,
-            &self.registrar,
-            &self.backend,
-            tick_id,
-            &self.config,
-        )
-        .await
+        let remote = CreditRemote {
+            balances: &self.provider,
+            payments: &self.registrar,
+            node: &self.node,
+        };
+        run_reconcile(&self.pool, &remote, &self.backend, tick_id, &self.config).await
     }
 }
 
@@ -971,10 +1089,15 @@ impl<P: WincBalanceProvider + 'static, R: FundTxRegistrar + 'static> crate::runt
 mod tests {
     use super::*;
 
-    fn credit(balance: i64, fundable: Option<i64>) -> StorageCredit {
+    /// What Turbo asks for a GiB, about 10 356 winc for a byte.
+    fn price() -> StoragePrice {
+        StoragePrice::per_gib(Decimal::from(11_120_095_783_151_i64)).expect("a price")
+    }
+
+    fn credit(balance: Decimal) -> StorageCredit {
         StorageCredit {
-            winc_balance: Decimal::from(balance),
-            fundable_bytes: fundable,
+            winc_balance: balance,
+            price: Some(price()),
             last_reconciled_winc: None,
             last_reconciled_at: None,
             last_error: None,
@@ -982,66 +1105,103 @@ mod tests {
     }
 
     #[test]
-    fn affordable_when_above_floor_and_within_fundable_bytes() {
-        let c = credit(10_000, Some(1_000_000));
+    fn an_upload_is_covered_down_to_the_floor() {
+        let bytes = 5 << 30;
+        let cost = price().of(bytes);
+        assert_eq!(cost, Decimal::from(5 * 11_120_095_783_151_i64));
+        let floor = Decimal::from(1_000);
         assert_eq!(
-            verdict(&c, 500_000, Decimal::from(1_000)),
-            AffordVerdict::Affordable
+            credit(cost + floor).covers(&[bytes], floor),
+            CreditCover::Enough { cost }
         );
+        let short = credit(cost + floor - Decimal::ONE);
+        assert_eq!(short.covers(&[bytes], floor), CreditCover::TooLittle);
+    }
+
+    /// The provider rounds each file up, so a quote that rounds the sum of them promises more
+    /// than the credit covers.
+    #[test]
+    fn the_cost_is_exact_for_each_file() {
+        let unit = u128::from(StoragePrice::UNIT_BYTES);
+        for winc_per_gib in [1_u64, 3, 1_073_741_825, 11_120_095_783_151] {
+            let price = StoragePrice::per_gib(winc_per_gib.into()).expect("a price");
+            for bytes in [
+                1,
+                107_521,
+                (1 << 30) - 1,
+                1 << 30,
+                (1 << 30) * 3,
+                5_000_000_001_u64,
+            ] {
+                let cost = (u128::from(winc_per_gib) * u128::from(bytes)).div_ceil(unit);
+                assert_eq!(
+                    price.of(bytes),
+                    Decimal::from(cost),
+                    "{winc_per_gib} {bytes}"
+                );
+            }
+        }
+        let cheap = StoragePrice::per_gib(Decimal::ONE).expect("a price");
+        let credit = StorageCredit {
+            price: Some(cheap),
+            ..credit(Decimal::TWO)
+        };
+        assert_eq!(
+            credit.covers(&[1, 1], Decimal::ZERO),
+            CreditCover::Enough { cost: Decimal::TWO }
+        );
+        let one_more = credit.covers(&[1, 1, 1], Decimal::ZERO);
+        assert_eq!(one_more, CreditCover::TooLittle);
     }
 
     #[test]
-    fn below_or_at_the_floor_is_refused() {
-        let at_floor = credit(1_000, Some(1_000_000));
-        assert_eq!(
-            verdict(&at_floor, 1, Decimal::from(1_000)),
-            AffordVerdict::BelowSafetyFloor,
-            "a balance exactly at the floor does not afford"
-        );
-        let below = credit(500, Some(1_000_000));
-        assert_eq!(
-            verdict(&below, 1, Decimal::from(1_000)),
-            AffordVerdict::BelowSafetyFloor
-        );
+    fn nobody_can_say_what_is_covered_at_an_unknown_price() {
+        let mut credit = credit(Decimal::from(i64::MAX));
+        credit.price = None;
+        assert_eq!(credit.covers(&[1], Decimal::ZERO), CreditCover::Unknown);
+        assert_eq!(credit.fundable_bytes(), None);
+        assert_eq!(StoragePrice::per_gib(Decimal::ZERO), None);
     }
 
     #[test]
-    fn chargeable_bytes_over_the_fundable_ceiling_is_refused() {
-        let c = credit(10_000, Some(100));
-        assert_eq!(
-            verdict(&c, 101, Decimal::from(1_000)),
-            AffordVerdict::InsufficientForBytes
-        );
-        // Exactly at the ceiling affords.
-        assert_eq!(
-            verdict(&c, 100, Decimal::from(1_000)),
-            AffordVerdict::Affordable
-        );
+    fn the_extremes_neither_wrap_nor_panic() {
+        assert!(price().of(u64::MAX) > Decimal::ZERO);
+        assert_eq!(credit(Decimal::from(-5)).fundable_bytes(), Some(0));
+        let cheap = StoragePrice::per_gib(Decimal::ONE).expect("a price");
+        assert_eq!(cheap.bytes_for(Decimal::MAX), i64::MAX);
+        assert_eq!(cheap.of(1), Decimal::ONE);
     }
 
     #[test]
-    fn an_unknown_fundable_ceiling_does_not_block() {
-        // fundable_bytes is None until a reconcile stamps it; the floor still
-        // guards, but the byte ceiling does not refuse what it has not measured.
-        let c = credit(10_000, None);
-        assert_eq!(
-            verdict(&c, u64::MAX, Decimal::from(1_000)),
-            AffordVerdict::Affordable
-        );
-    }
-
-    #[test]
-    fn a_negative_provider_ceiling_refuses() {
-        let c = credit(10_000, Some(-1));
-        assert_eq!(
-            verdict(&c, 0, Decimal::from(1_000)),
-            AffordVerdict::InsufficientForBytes
-        );
+    fn a_difference_is_corrected_only_beyond_what_explains_it() {
+        let belief = Belief {
+            winc: Decimal::from(70),
+            under_way: Decimal::from(30),
+            just_credited: Decimal::from(20),
+            unnamed_top_up: false,
+            reconciled: true,
+        };
+        for (live, correction) in [
+            (49, -1),
+            (50, 0),
+            (69, 0),
+            (70, 0),
+            (85, 0),
+            (100, 0),
+            (101, 1),
+        ] {
+            assert_eq!(
+                belief.correction(Decimal::from(live)),
+                Decimal::from(correction),
+                "live = {live}"
+            );
+        }
     }
 
     #[test]
     fn credit_kind_strings_match_the_check_constraint() {
         assert_eq!(CreditKind::Charge.as_str(), "charge");
+        assert_eq!(CreditKind::Settlement.as_str(), "settlement");
         assert_eq!(CreditKind::Reconcile.as_str(), "reconcile");
         assert_eq!(CreditKind::Refund.as_str(), "refund");
         assert_eq!(CreditKind::Topup.as_str(), "topup");

@@ -12,7 +12,7 @@
 //! - [`ids`] — the wire id codec (`poe_<crockford-base32-of-uuid>`).
 //! - [`wire`] — the explicit projection layer mapping engine state onto the wire
 //!   shapes (record status, event types, the quote/record/publish projections).
-//! - `middleware` — bearer auth, the sliding-window rate limiter, and
+//! - `middleware` — bearer auth, the rate limiter, and
 //!   idempotent replay.
 //! - `routes` — the route handlers, one module per resource group.
 //! - `sse` — the durable, resumable Server-Sent Events streams.
@@ -24,11 +24,30 @@
 //! contract document; a route-coverage test asserts every served route exists in
 //! the spec.
 
+/// Declares the routes of a router once, with bare paths: the inventory that the OpenAPI
+/// document is checked against, and the router that serves them, so that neither can have a
+/// route the other does not.
+macro_rules! routes {
+    (
+        $(#[$doc:meta])*
+        $vis:vis const $inventory:ident, fn $router:ident() -> Router<$state:ty>;
+        $($method:ident $path:literal => $handler:expr;)*
+    ) => {
+        $(#[$doc])*
+        $vis const $inventory: &[(&str, &str)] = &[$((stringify!($method), $path)),*];
+
+        fn $router() -> axum::Router<$state> {
+            axum::Router::new()$(.route($path, axum::routing::$method($handler)))*
+        }
+    };
+}
+
 pub mod control;
 pub mod docs;
 pub mod ids;
 pub mod problem;
 pub mod state;
+mod webhook_wire;
 pub mod wire;
 
 pub mod middleware;

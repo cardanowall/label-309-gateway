@@ -39,10 +39,20 @@ use gateway_core::wallet::grant::{
 };
 use gateway_core::wallet::keyring::derive_enterprise_address;
 use gateway_core::wallet::operator::{create_operator, register_wallet, RegisterOutcome};
-use gateway_core::wallet::pool::pick_wallet;
+use gateway_core::wallet::pool::{spendable_wallets, WalletCandidate};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 use uuid::Uuid;
+
+/// The wallet a submit tries first, if any can take it.
+async fn pick_wallet(
+    pool: &sqlx::PgPool,
+    operator_id: Uuid,
+    network: Network,
+) -> gateway_core::Result<Option<WalletCandidate>> {
+    let wallets = spendable_wallets(pool, operator_id, network).await?;
+    Ok(wallets.into_iter().next())
+}
 
 /// The operator-chosen secret prefix the control plane mints credentials under.
 const PREFIX: &str = "ctl_";
@@ -837,9 +847,10 @@ async fn issue_grant_engine_refuses_an_account_the_operator_does_not_own() {
     let wallet_id = register(&db.pool, registrar, 0x52).await;
 
     // An account owned by a DIFFERENT operator.
-    let foreign_account = create_account(&db.pool, other_operator)
+    let foreign_account = create_account(&db.pool, other_operator, None)
         .await
-        .expect("create foreign account");
+        .expect("create foreign account")
+        .account_id;
 
     // The registrar tries to grant its wallet to that foreign account directly
     // through the engine. It is refused (None), even though the registrar owns the
@@ -873,9 +884,10 @@ async fn issue_grant_engine_refuses_an_account_the_operator_does_not_own() {
 
     // An account the registrar DOES own is granted normally, proving the check
     // gates only the cross-tenant case.
-    let own_account = create_account(&db.pool, registrar)
+    let own_account = create_account(&db.pool, registrar, None)
         .await
-        .expect("create own account");
+        .expect("create own account")
+        .account_id;
     assert!(
         matches!(
             issue_grant(
@@ -925,6 +937,7 @@ fn control_state(pool: sqlx::PgPool) -> ControlState {
         .iter()
         .map(|&seed| ControlWalletKey {
             address: preprod_address(seed),
+            network: Network::Preprod,
             label: format!("held-{seed:#04x}"),
         })
         .collect();
@@ -1166,7 +1179,7 @@ async fn registration_rejects_a_taken_address_and_auto_grants_the_default_scope(
         Some(json!({ "label": "w", "address": address, "network": "preprod" })),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(status, StatusCode::OK);
 
     // B re-registering the SAME address (even under B's own root) is a 409: a global
     // identity cannot be re-registered by a second tenant. Root gates WHO may
@@ -1196,21 +1209,37 @@ async fn registration_with_operator_scope_pins_the_wallet_to_the_registrar() {
         .await
         .expect("operator");
 
-    // The registration pins the wallet to the registering operator (`a`), so the
-    // grant scope follows `a` even though the route is reached with `a`'s root.
-    let (status, body) = call(
-        &router,
-        "POST",
-        "/control/v1/wallets",
-        &a.root_secret,
-        Some(json!({
+    let register = async |scope: Value| {
+        let mut body = json!({
             "label": "w",
             "address": preprod_address(0x30),
             "network": "preprod",
-            "scope": "operator",
-        })),
-    )
-    .await;
+        });
+        let named = scope.as_object().expect("fields").clone();
+        body.as_object_mut().expect("fields").extend(named);
+        call(
+            &router,
+            "POST",
+            "/control/v1/wallets",
+            &a.root_secret,
+            Some(body),
+        )
+        .await
+    };
+
+    // Who names an account does not mean the whole operator, or the instance.
+    let account = Uuid::now_v7();
+    for scope in [
+        json!({ "scope": "operator", "scope_account_id": account }),
+        json!({ "scope_account_id": account }),
+    ] {
+        let (status, _) = register(scope).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    // The registration pins the wallet to the registering operator (`a`), so the
+    // grant scope follows `a` even though the route is reached with `a`'s root.
+    let (status, body) = register(json!({ "scope": "operator" })).await;
     assert_eq!(status, StatusCode::CREATED);
     let wallet_id = Uuid::parse_str(body["wallet_id"].as_str().unwrap()).unwrap();
 

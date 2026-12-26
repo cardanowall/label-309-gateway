@@ -102,8 +102,9 @@ impl AdvisoryLock {
         // A session lock_timeout bounds the blocking pg_advisory_lock: if the lock
         // is not granted within the deadline the statement aborts with SQLSTATE
         // 55P03 (lock_not_available), which we map to Ok(None). Set it on this
-        // detached connection only; it is closed on either outcome.
-        sqlx::query("SET lock_timeout = $1")
+        // detached connection only; it is closed on either outcome. `SET` takes no bind
+        // parameters, so the value goes through set_config.
+        sqlx::query("SELECT set_config('lock_timeout', $1, false)")
             .bind(format!("{timeout_ms}ms"))
             .execute(&mut conn)
             .await?;
@@ -121,7 +122,7 @@ impl AdvisoryLock {
                     conn: Some(conn),
                 }))
             }
-            Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("55P03") => {
+            Err(err) if crate::error::is_lock_timeout(&err) => {
                 // The bounded wait elapsed with the lock still held. Close this
                 // detached session so it does not consume pool capacity.
                 conn.close().await?;

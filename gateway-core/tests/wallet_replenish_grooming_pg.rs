@@ -18,12 +18,11 @@ use age::secrecy::SecretString;
 use chrono::Utc;
 use gateway_core::chain::confirm::{upsert_tip, ConfirmConfig, ConfirmHandler};
 use gateway_core::chain::gateway::{
-    BlockInfo, ChainGateway, ChainTip, Label309RecordsResult, TxCborMap, TxConfirmation,
-    TxConfirmationMap,
+    BlockInfo, ChainGateway, ChainTip, Label309Page, TxCborMap, TxConfirmation, TxConfirmationMap,
 };
 use gateway_core::runtime::enqueue::{enqueue, EnqueueOptions};
 use gateway_core::runtime::Runtime;
-use gateway_core::testsupport::TestDb;
+use gateway_core::testsupport::{FakeUtxoSource, TestDb};
 use gateway_core::wallet::config::{LovelaceBand, Network, WalletConfig};
 use gateway_core::wallet::keyring::{derive_enterprise_address, unlock, UnlockedKeyring};
 use gateway_core::wallet::operator::{create_operator, register_wallet, RegisterOutcome};
@@ -31,7 +30,7 @@ use gateway_core::wallet::pool::lock_wallet;
 use gateway_core::wallet::replenish::{
     replenish_policy, replenish_wallet, ReplenishHandler, ReplenishOutcome, REPLENISH_QUEUE,
 };
-use gateway_core::wallet::submitter::StubSubmitter;
+use gateway_core::wallet::submitter::{StubSubmitter, SubmitOutcome, Submitter};
 use gateway_core::wallet::utxo::{self, ObservedUtxo, UtxoRef, UtxoSource};
 use gateway_core::Result;
 use uuid::Uuid;
@@ -102,33 +101,12 @@ async fn seed_params(pool: &sqlx::PgPool) {
     .expect("seed params");
 }
 
-/// A mock UTxO source returning a fixed set of observed outputs for any address.
-/// The split test points it at a single large pure-ADA source; the stub submitter
-/// simulates acceptance so the split lands locally as pending change.
-struct MockUtxoSource {
-    outputs: Mutex<Vec<ObservedUtxo>>,
-}
-
-impl MockUtxoSource {
-    fn new(outputs: Vec<ObservedUtxo>) -> Self {
-        Self {
-            outputs: Mutex::new(outputs),
-        }
-    }
-}
-
-impl UtxoSource for MockUtxoSource {
-    async fn address_utxos(&self, _address: &str) -> Result<Vec<ObservedUtxo>> {
-        Ok(self.outputs.lock().expect("source lock").clone())
-    }
-}
-
 /// A chain gateway whose `get_tx_confirmations` answers from a script, so a test can
 /// drive a recorded split attempt through the real confirm authority: an unseeded
 /// hash answers `not_on_chain`.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ScriptedGateway {
-    confirmations: Mutex<HashMap<[u8; 32], TxConfirmation>>,
+    confirmations: Arc<Mutex<HashMap<[u8; 32], TxConfirmation>>>,
 }
 
 impl ScriptedGateway {
@@ -158,14 +136,14 @@ impl ChainGateway for ScriptedGateway {
                 script
                     .get(hash)
                     .copied()
-                    .unwrap_or_else(TxConfirmation::not_on_chain),
+                    .unwrap_or(TxConfirmation::NotOnChain),
             );
         }
         Ok(out)
     }
 
-    async fn get_block_info(&self, _block_height: u64) -> Result<Option<BlockInfo>> {
-        Ok(None)
+    async fn get_block_info(&self, _block_height: u64) -> Result<BlockInfo> {
+        unreachable!("nothing here reads a block")
     }
 
     async fn get_tip(&self) -> Result<ChainTip> {
@@ -179,24 +157,13 @@ impl ChainGateway for ScriptedGateway {
         Ok(TxCborMap::new())
     }
 
-    async fn fetch_label309_records_since(
+    async fn fetch_label309_page(
         &self,
-        _after_block_height: u64,
-        _exclude_tx_hashes: &[[u8; 32]],
-        _tip_block_height: u64,
-        _max_records: u32,
-    ) -> Result<Label309RecordsResult> {
-        Ok(Label309RecordsResult::default())
-    }
-
-    async fn fetch_label309_records_since_alternate(
-        &self,
-        _after_block_height: u64,
-        _exclude_tx_hashes: &[[u8; 32]],
-        _tip_block_height: u64,
-        _max_records: u32,
-    ) -> Result<Label309RecordsResult> {
-        Ok(Label309RecordsResult::default())
+        _after: u64,
+        _up_to: u64,
+        _max_records: usize,
+    ) -> gateway_core::Result<Label309Page> {
+        unreachable!("nothing here scans the chain")
     }
 }
 
@@ -274,11 +241,11 @@ async fn replenish_split_attempt_is_confirmed_by_the_authority_and_restores_the_
             tx_hash: [0xA1; 32],
             output_index: 0,
         },
-        // Enough for four band-mid (6 ADA) outputs plus fee and change.
-        lovelace: config.band.mid * 5 + 50_000_000,
-        pure_ada: true,
+        // Four band-mid (6 ADA) outputs, and a remainder that is in the band as well.
+        lovelace: config.band.mid * 5,
+        plain: true,
     };
-    let source_url_outputs = MockUtxoSource::new(vec![source]);
+    let source_url_outputs = FakeUtxoSource::new(vec![source]);
     let submitter = StubSubmitter::new(config.network).expect("stub");
 
     assert_eq!(
@@ -330,9 +297,8 @@ async fn replenish_split_attempt_is_confirmed_by_the_authority_and_restores_the_
     );
 
     // Drive the real confirm authority over the split attempt. First the gateway
-    // reports the split landed at block 100 (the mempool pass repins its
-    // coordinates), then a tip past the settlement threshold confirms it via the
-    // tip-derived pass. There is NO bespoke split-confirm path: the split rides the
+    // reports the split landed at block 100, then that it is past the settlement
+    // threshold. There is NO bespoke split-confirm path: the split rides the
     // exact same authority and the same wallet-promotion call as a publish.
     let gateway = ScriptedGateway::new();
     gateway.set_confirmation(split_tx_hash, TxConfirmation::on_chain(1, 100, Utc::now()));
@@ -341,7 +307,7 @@ async fn replenish_split_attempt_is_confirmed_by_the_authority_and_restores_the_
         .expect("tip");
     let handler = ConfirmHandler::new(
         db.pool.clone(),
-        gateway,
+        gateway.clone(),
         "preprod",
         confirm_config(),
         config,
@@ -350,11 +316,33 @@ async fn replenish_split_attempt_is_confirmed_by_the_authority_and_restores_the_
     assert_eq!(
         split_attempt_status(&db.pool, wallet_id).await,
         "broadcast",
-        "the mempool pass repins the height but the split is not yet settlement-deep"
+        "the split is on chain but not yet settlement-deep"
     );
 
-    // Tip 105: confirmations = 105 - 100 + 1 = 6 >= threshold 5, so the split
-    // confirms.
+    // The chain lists every output of the split now. A rollback can still take them all,
+    // so the remainder is no more spendable than the minted ones.
+    let fee: i64 = sqlx::query_scalar("SELECT fee_lovelace FROM cw_core.chain_attempt")
+        .fetch_one(&db.pool)
+        .await
+        .expect("split fee");
+    let remainder = ObservedUtxo {
+        utxo: UtxoRef {
+            tx_hash: split_tx_hash,
+            output_index: minted,
+        },
+        lovelace: config.band.mid - fee as u64,
+        plain: true,
+    };
+    utxo::ingest_snapshot(&db.pool, wallet_id, &[remainder], &config)
+        .await
+        .expect("ingest");
+    let spendable = utxo::canonical_ready_count(&db.pool, wallet_id)
+        .await
+        .expect("count");
+    assert_eq!(spendable, 0);
+
+    // Tip 105: 6 confirmations >= threshold 5, so the split confirms.
+    gateway.set_confirmation(split_tx_hash, TxConfirmation::on_chain(6, 100, Utc::now()));
     upsert_tip(&db.pool, "preprod", 105, None)
         .await
         .expect("tip");
@@ -366,15 +354,15 @@ async fn replenish_split_attempt_is_confirmed_by_the_authority_and_restores_the_
         "the confirm authority terminalises the split attempt"
     );
 
-    // The minted outputs are promoted to canonical and the source is confirmed_spent:
-    // the canonical count rose by exactly the minted count and the band is groomed.
+    // The minted outputs and the remainder are promoted to canonical and the source is
+    // confirmed_spent.
     let ready = utxo::canonical_ready_count(&db.pool, wallet_id)
         .await
         .expect("count");
     assert_eq!(
         ready,
-        i64::from(minted),
-        "confirmation promotes the minted outputs to canonical: have {ready}, minted {minted}"
+        i64::from(minted) + 1,
+        "confirmation promotes every output of the split: have {ready}, minted {minted}"
     );
     assert_eq!(
         state_of(&db.pool, wallet_id, source.utxo).await.as_deref(),
@@ -393,14 +381,14 @@ async fn replenish_split_attempt_is_confirmed_by_the_authority_and_restores_the_
                 output_index: i,
             },
             lovelace: config.band.mid,
-            pure_ada: true,
+            plain: true,
         })
         .collect();
     let again = replenish_wallet(
         &db.pool,
         wallet_id,
         &signer,
-        &MockUtxoSource::new(on_chain_minted),
+        &FakeUtxoSource::new(on_chain_minted),
         &submitter,
         &config,
     )
@@ -412,116 +400,249 @@ async fn replenish_split_attempt_is_confirmed_by_the_authority_and_restores_the_
     );
 }
 
-/// A wallet whose largest splittable source cannot fund a split (it is oversized,
-/// so a candidate, but too small once the fee and a minimum-ADA change output are
-/// reserved) still replenishes off a smaller source that can. The pass must not
-/// commit to the single maximal source and give up; it falls through the candidates
-/// in descending order to the first one that actually funds a split. Before the fix
-/// the pass picked the single `max_by_key` source and returned `NoFundableSource`,
-/// stranding a wallet that had a fundable smaller source.
+/// Change shrinks with every publish until it is below the band, where no publish can
+/// spend it. With no large output left, the wallet lives on by merging such change.
 #[tokio::test]
-async fn replenish_falls_through_to_a_smaller_fundable_source() {
+async fn a_wallet_with_nothing_but_small_change_merges_it() {
     let config = config(4);
     let db = TestDb::fresh().await.expect("test database");
     seed_params(&db.pool).await;
-
     let operator_id = create_operator(&db.pool, "operator")
         .await
         .expect("operator");
-    let signing_key = SigningKey::from_seed([0x99; 32]);
-    let verification_key = signing_key.verification_key();
-    let address = derive_enterprise_address(&verification_key, config.network).expect("address");
+    let address = derive_enterprise_address(
+        &SigningKey::from_seed([0x9B; 32]).verification_key(),
+        config.network,
+    )
+    .expect("address");
     let wallet_id =
         register_wallet_id(&db.pool, operator_id, "primary", &address, config.network).await;
     let signer = gateway_core::wallet::keyring::WalletSigner::new(
         "primary".to_string(),
-        address.clone(),
-        zeroizing_seed([0x99; 32]),
+        address,
+        zeroizing_seed([0x9B; 32]),
     )
     .expect("signer");
-
-    // The LARGEST candidate is oversized (above the band, so it is a candidate) but
-    // only just: once the worst-case fee and a minimum-ADA change output are
-    // reserved it cannot fund even one band-mid output, so plan_split declines it.
-    // A SMALLER candidate is comfortably large enough to fund the whole deficit.
-    // The unfundable source is larger, so descending order tries it first and must
-    // fall through to the fundable one.
-    let params = params();
-    let reserve = cardano_poe_tx::fee::linear_fee(&params, params.max_tx_size)
-        + cardano_poe_tx::fee::min_ada_for_output(&params, 80);
-    let unfundable_larger = ObservedUtxo {
+    let output = |byte: u8, lovelace: u64, plain: bool| ObservedUtxo {
         utxo: UtxoRef {
-            tx_hash: [0xE5; 32],
+            tx_hash: [byte; 32],
             output_index: 0,
         },
-        // Above the band (a candidate) but below band_mid + reserve, so it funds
-        // zero band-mid outputs. Make it the LARGER of the two candidates.
-        lovelace: config.band.max + reserve / 2,
-        pure_ada: true,
+        lovelace,
+        plain,
     };
-    let fundable_smaller = ObservedUtxo {
-        utxo: UtxoRef {
-            tx_hash: [0xE6; 32],
-            output_index: 0,
-        },
-        // Comfortably funds all four band-mid outputs plus fee and change, but is
-        // SMALLER than the unfundable source above.
-        lovelace: config.band.mid * 5 + 50_000_000,
-        pure_ada: true,
-    };
-    assert!(
-        unfundable_larger.lovelace > config.band.max,
-        "the unfundable source is still an oversized candidate"
-    );
-    assert!(
-        unfundable_larger.lovelace < fundable_smaller.lovelace,
-        "the unfundable source is the larger candidate, tried first in descending order"
-    );
-
-    let source_outputs = MockUtxoSource::new(vec![unfundable_larger, fundable_smaller]);
+    let change: Vec<ObservedUtxo> = (1..=4).map(|n| output(n, 3_500_000, true)).collect();
+    let with_tokens = output(0xB1, 3_900_000, false);
+    let unsettled = output(0xB2, 3_900_000, true);
+    sqlx::query(
+        "INSERT INTO cw_core.wallet_utxo \
+           (wallet_id, tx_hash, output_index, lovelace, state, canonical, source) \
+         VALUES ($1, $2, 0, $3, 'available', false, 'change')",
+    )
+    .bind(wallet_id)
+    .bind(unsettled.utxo.tx_hash.as_slice())
+    .bind(unsettled.lovelace as i64)
+    .execute(&db.pool)
+    .await
+    .expect("seed change that has not settled");
+    let mut listed = change.clone();
+    listed.extend([with_tokens, unsettled]);
+    let source = FakeUtxoSource::new(listed);
     let submitter = StubSubmitter::new(config.network).expect("stub");
 
-    let outcome = replenish_wallet(
+    let outcome = replenish_wallet(&db.pool, wallet_id, &signer, &source, &submitter, &config)
+        .await
+        .expect("replenish");
+    assert_eq!(outcome, ReplenishOutcome::Split { minted: 2 });
+    for merged in &change {
+        let state = state_of(&db.pool, wallet_id, merged.utxo).await;
+        assert_eq!(state.as_deref(), Some("pending_spent"));
+    }
+    for untouched in [&with_tokens, &unsettled] {
+        let state = state_of(&db.pool, wallet_id, untouched.utxo).await;
+        assert_eq!(state.as_deref(), Some("available"));
+    }
+
+    let merge = split_attempt_tx_hash(&db.pool, wallet_id).await;
+    let gateway = ScriptedGateway::new();
+    gateway.set_confirmation(merge, TxConfirmation::on_chain(9, 100, Utc::now()));
+    upsert_tip(&db.pool, "preprod", 108, None)
+        .await
+        .expect("tip");
+    ConfirmHandler::new(
+        db.pool.clone(),
+        gateway,
+        "preprod",
+        confirm_config(),
+        config,
+    )
+    .run_iteration()
+    .await
+    .expect("confirm the merge");
+    let ready = utxo::canonical_ready_count(&db.pool, wallet_id)
+        .await
+        .expect("count");
+    assert_eq!(ready, 2);
+}
+
+/// A split that no provider took, since all were over their rate, is not out there: it waits to
+/// be sent as if for the first time, so that a node's refusal then ends it.
+#[tokio::test]
+async fn a_split_no_provider_took_counts_as_not_sent() {
+    struct BusySubmitter;
+    impl Submitter for BusySubmitter {
+        async fn submit(&self, _signed_tx: &[u8], _tx_hash: [u8; 32]) -> Result<SubmitOutcome> {
+            Ok(SubmitOutcome::NotTaken {
+                detail: "every provider is cooling down".to_string(),
+            })
+        }
+    }
+    let config = config(4);
+    let db = TestDb::fresh().await.expect("test database");
+    seed_params(&db.pool).await;
+    let operator_id = create_operator(&db.pool, "operator")
+        .await
+        .expect("operator");
+    let address = derive_enterprise_address(
+        &SigningKey::from_seed([0x9B; 32]).verification_key(),
+        config.network,
+    )
+    .expect("address");
+    let wallet_id =
+        register_wallet_id(&db.pool, operator_id, "primary", &address, config.network).await;
+    let signer = gateway_core::wallet::keyring::WalletSigner::new(
+        "primary".to_string(),
+        address,
+        zeroizing_seed([0x9B; 32]),
+    )
+    .expect("signer");
+    let deposit = ObservedUtxo {
+        utxo: UtxoRef {
+            tx_hash: [0xE8; 32],
+            output_index: 0,
+        },
+        lovelace: config.band.mid * 5 + 50_000_000,
+        plain: true,
+    };
+    let source = FakeUtxoSource::new(vec![deposit]);
+
+    let split = replenish_wallet(
         &db.pool,
         wallet_id,
         &signer,
-        &source_outputs,
-        &submitter,
+        &source,
+        &BusySubmitter,
+        &config,
+    );
+    split.await.expect_err("nobody took the split");
+
+    let state = state_of(&db.pool, wallet_id, deposit.utxo).await;
+    assert_eq!(state.as_deref(), Some("pending_spent"));
+    let attempt: (String, i32) =
+        sqlx::query_as("SELECT status, sends FROM cw_core.chain_attempt WHERE kind = 'split'")
+            .fetch_one(&db.pool)
+            .await
+            .expect("the split attempt");
+    assert_eq!(attempt, ("recorded".to_string(), 0));
+}
+
+/// A refused split sets its source aside. Cleared by the chain, the source gives the
+/// very transaction refused before, and that one must be sendable again.
+#[tokio::test]
+async fn a_refused_split_is_tried_again_once_its_source_is_cleared() {
+    struct RefusingSubmitter;
+    impl Submitter for RefusingSubmitter {
+        async fn submit(&self, _signed_tx: &[u8], _tx_hash: [u8; 32]) -> Result<SubmitOutcome> {
+            Ok(SubmitOutcome::Rejected {
+                reason: "input already spent".to_string(),
+            })
+        }
+    }
+    let config = config(4);
+    let db = TestDb::fresh().await.expect("test database");
+    seed_params(&db.pool).await;
+    let operator_id = create_operator(&db.pool, "operator")
+        .await
+        .expect("operator");
+    let address = derive_enterprise_address(
+        &SigningKey::from_seed([0x9A; 32]).verification_key(),
+        config.network,
+    )
+    .expect("address");
+    let wallet_id =
+        register_wallet_id(&db.pool, operator_id, "primary", &address, config.network).await;
+    let signer = gateway_core::wallet::keyring::WalletSigner::new(
+        "primary".to_string(),
+        address,
+        zeroizing_seed([0x9A; 32]),
+    )
+    .expect("signer");
+    let deposit = ObservedUtxo {
+        utxo: UtxoRef {
+            tx_hash: [0xE7; 32],
+            output_index: 0,
+        },
+        lovelace: config.band.mid * 5 + 50_000_000,
+        plain: true,
+    };
+    let source = FakeUtxoSource::new(vec![deposit]);
+    let deposit_state = || state_of(&db.pool, wallet_id, deposit.utxo);
+
+    replenish_wallet(
+        &db.pool,
+        wallet_id,
+        &signer,
+        &source,
+        &RefusingSubmitter,
         &config,
     )
     .await
-    .expect("replenish");
-    assert!(
-        matches!(outcome, ReplenishOutcome::Split { minted } if minted == config.min_canonical_count),
-        "the pass falls through the unfundable larger source and splits the smaller fundable one, got {outcome:?}"
-    );
+    .expect_err("the split is refused");
+    assert_eq!(deposit_state().await.as_deref(), Some("quarantined"));
 
-    // The split spent the SMALLER fundable source, and the unfundable larger source
-    // was never leased (it is still available, untouched).
-    assert_eq!(
-        state_of(&db.pool, wallet_id, fundable_smaller.utxo)
-            .await
-            .as_deref(),
-        Some("pending_spent"),
-        "the fundable smaller source was the one split"
+    sqlx::query("UPDATE cw_core.wallet_utxo SET updated_at = now() - interval '1 hour'")
+        .execute(&db.pool)
+        .await
+        .expect("age the quarantine");
+    let submitter = StubSubmitter::new(config.network).expect("stub");
+    let split = || replenish_wallet(&db.pool, wallet_id, &signer, &source, &submitter, &config);
+    let outcome = split().await.expect("replenish");
+    assert!(
+        matches!(outcome, ReplenishOutcome::Split { .. }),
+        "got {outcome:?}"
     );
-    assert_eq!(
-        state_of(&db.pool, wallet_id, unfundable_larger.utxo)
+    assert_eq!(deposit_state().await.as_deref(), Some("pending_spent"));
+    assert_eq!(split_attempt_status(&db.pool, wallet_id).await, "broadcast");
+
+    // The same goes for one that was given up on after several sends. How often it was sent
+    // is not forgotten, so no later refusal passes for proof that it is dead.
+    for statement in [
+        "UPDATE cw_core.chain_attempt SET status = 'superseded', sends = 5",
+        "DELETE FROM cw_core.wallet_utxo WHERE source = 'change'",
+        "UPDATE cw_core.wallet_utxo SET state = 'available'",
+    ] {
+        sqlx::query(statement)
+            .execute(&db.pool)
             .await
-            .as_deref(),
-        Some("available"),
-        "the unfundable larger source was never leased, only fallen through"
+            .expect(statement);
+    }
+    let outcome = split().await.expect("replenish");
+    assert!(
+        matches!(outcome, ReplenishOutcome::Split { .. }),
+        "got {outcome:?}"
     );
+    assert_eq!(split_attempt_status(&db.pool, wallet_id).await, "broadcast");
+    let sends: i32 = sqlx::query_scalar("SELECT sends FROM cw_core.chain_attempt")
+        .fetch_one(&db.pool)
+        .await
+        .expect("sends");
+    assert_eq!(sends, 6);
 }
 
-/// A wallet whose every splittable candidate is already leased (held `in_flight`
-/// by a concurrent pass) returns `NoFundableSource` only after the loop tries each
-/// candidate in turn and `claim_source` declines every one. The pass never
-/// double-leases a held source; it falls through the whole ordered set and gives up
-/// without minting a partial split, proving `NoFundableSource` is returned only
-/// after the set is exhausted.
+/// Outputs another transaction holds are no sources: with every one of them leased the
+/// pass gives up, and the leases stay as they are.
 #[tokio::test]
-async fn replenish_exhausts_all_claimed_candidates_before_giving_up() {
+async fn a_leased_output_is_not_a_source() {
     let config = config(4);
     let db = TestDb::fresh().await.expect("test database");
     seed_params(&db.pool).await;
@@ -550,7 +671,7 @@ async fn replenish_exhausts_all_claimed_candidates_before_giving_up() {
             output_index: 0,
         },
         lovelace: config.band.mid * 5 + 50_000_000,
-        pure_ada: true,
+        plain: true,
     };
     let b = ObservedUtxo {
         utxo: UtxoRef {
@@ -558,13 +679,13 @@ async fn replenish_exhausts_all_claimed_candidates_before_giving_up() {
             output_index: 0,
         },
         lovelace: config.band.mid * 6 + 50_000_000,
-        pure_ada: true,
+        plain: true,
     };
     for source in [&a, &b] {
         seed_in_flight_source(&db.pool, wallet_id, source.utxo, source.lovelace).await;
     }
 
-    let source_outputs = MockUtxoSource::new(vec![a, b]);
+    let source_outputs = FakeUtxoSource::new(vec![a, b]);
     let submitter = StubSubmitter::new(config.network).expect("stub");
 
     let outcome = replenish_wallet(
@@ -579,10 +700,8 @@ async fn replenish_exhausts_all_claimed_candidates_before_giving_up() {
     .expect("replenish");
     assert!(
         matches!(outcome, ReplenishOutcome::NoFundableSource),
-        "every candidate is already leased, so the whole ordered set is exhausted, got {outcome:?}"
+        "got {outcome:?}"
     );
-    // No split attempt was recorded and both sources stay held by their original
-    // lease: the loop never double-leased a held source.
     let split_attempts: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM cw_core.chain_attempt WHERE wallet_id = $1 AND kind = 'split'",
     )
@@ -655,6 +774,11 @@ fn unlocked_keyring(seed: [u8; 32], address: &str) -> Arc<UnlockedKeyring> {
     )
     .expect("unlock keyring");
     Arc::new(keyring)
+}
+
+/// The rows one split of a drained wallet leaves: the outputs it lacked, and the remainder.
+fn split_rows(config: &WalletConfig) -> i64 {
+    i64::from(config.min_canonical_count) + 1
 }
 
 /// Count the wallet's rows in a given source category and state.
@@ -735,9 +859,9 @@ async fn replenish_handler_runs_through_the_runtime_and_grooms_a_wallet() {
             output_index: 0,
         },
         lovelace: config.band.mid * 5 + 50_000_000,
-        pure_ada: true,
+        plain: true,
     };
-    let utxo_source = MockUtxoSource::new(vec![source]);
+    let utxo_source = FakeUtxoSource::new(vec![source]);
     let submitter = StubSubmitter::new(config.network).expect("stub");
     let keyring = unlocked_keyring(seed, &address);
 
@@ -779,7 +903,7 @@ async fn replenish_handler_runs_through_the_runtime_and_grooms_a_wallet() {
             async move {
                 state_of(&pool, wallet_id, source.utxo).await.as_deref() == Some("pending_spent")
                     && count_rows(&pool, wallet_id, "change", "available").await
-                        == i64::from(config.min_canonical_count)
+                        == split_rows(&config)
             }
         })
         .await;
@@ -796,7 +920,7 @@ async fn replenish_handler_runs_through_the_runtime_and_grooms_a_wallet() {
     );
     assert_eq!(
         count_rows(&pool, wallet_id, "change", "available").await,
-        i64::from(config.min_canonical_count),
+        split_rows(&config),
         "the runtime-driven handler minted the canonical deficit as change rows"
     );
 }
@@ -827,7 +951,7 @@ async fn concurrent_replenish_never_double_spends_the_source() {
             output_index: 0,
         },
         lovelace: config.band.mid * 5 + 50_000_000,
-        pure_ada: true,
+        plain: true,
     };
 
     // Two passes started at once over the same source. The advisory lock serialises
@@ -844,7 +968,7 @@ async fn concurrent_replenish_never_double_spends_the_source() {
                 zeroizing_seed(seed),
             )
             .expect("signer");
-            let source_outputs = MockUtxoSource::new(vec![source]);
+            let source_outputs = FakeUtxoSource::new(vec![source]);
             let submitter = StubSubmitter::new(config.network).expect("stub");
             replenish_wallet(
                 &pool,
@@ -875,8 +999,7 @@ async fn concurrent_replenish_never_double_spends_the_source() {
     );
 
     // The source is spent at most once: exactly one `pending_spent` row for it, and
-    // exactly one canonical deficit's worth of minted change (no second split's
-    // outputs).
+    // the outputs of one split.
     assert_eq!(
         state_of(&pool, wallet_id, source.utxo).await.as_deref(),
         Some("pending_spent"),
@@ -884,7 +1007,7 @@ async fn concurrent_replenish_never_double_spends_the_source() {
     );
     assert_eq!(
         count_rows(&pool, wallet_id, "change", "available").await,
-        i64::from(config.min_canonical_count),
+        split_rows(&config),
         "only one split's worth of minted change exists; the source was not double-spent"
     );
 }
@@ -920,9 +1043,9 @@ async fn replenish_yields_when_the_wallet_lock_is_held() {
             output_index: 0,
         },
         lovelace: config.band.mid * 5 + 50_000_000,
-        pure_ada: true,
+        plain: true,
     };
-    let source_outputs = MockUtxoSource::new(vec![source]);
+    let source_outputs = FakeUtxoSource::new(vec![source]);
     let submitter = StubSubmitter::new(config.network).expect("stub");
 
     // A live submit holds the wallet's advisory lock.
@@ -1060,9 +1183,11 @@ async fn stale_canonical_view_does_not_skip_a_needed_groom() {
             output_index: 0,
         },
         lovelace: config.band.mid * 5 + 50_000_000,
-        pure_ada: true,
+        plain: true,
     };
-    let chain = MockUtxoSource::new(vec![source]);
+    let chain = FakeUtxoSource::new(vec![source]);
+    let spent = ghost_utxos.iter().map(|ghost| (*ghost, true));
+    chain.spent.lock().expect("spent").extend(spent);
 
     let outcome = replenish_wallet(&db.pool, wallet_id, &signer, &chain, &submitter, &config)
         .await
@@ -1131,6 +1256,9 @@ async fn fresh_stocked_wallet_short_circuits_without_a_chain_fetch() {
     struct PanicSource;
     impl UtxoSource for PanicSource {
         async fn address_utxos(&self, _address: &str) -> Result<Vec<ObservedUtxo>> {
+            panic!("a fresh stocked wallet must not fetch the chain");
+        }
+        async fn spent_status(&self, _outputs: &[UtxoRef]) -> Result<HashMap<UtxoRef, bool>> {
             panic!("a fresh stocked wallet must not fetch the chain");
         }
     }

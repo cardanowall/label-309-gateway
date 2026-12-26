@@ -29,7 +29,7 @@ pub mod metadata;
 pub mod selection;
 pub mod types;
 
-pub use build::{build_poe_tx, SigningKey};
+pub use build::{build_poe_tx, ensure_record_can_fit, SigningKey};
 pub use metadata::{chunk_record, POE_METADATA_LABEL};
 pub use types::{BuildError, BuildRequest, BuiltPoeTx, ProtocolParams, Utxo, Validity};
 

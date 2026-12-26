@@ -101,6 +101,7 @@ fn control_state(pool: sqlx::PgPool) -> ControlState {
             let seed = label.bytes().next().unwrap_or(b'x');
             gateway_core::api::ControlWalletKey {
                 address: preprod_address(seed),
+                network: gateway_core::wallet::config::Network::Preprod,
                 label: (*label).to_string(),
             }
         })
@@ -236,7 +237,7 @@ async fn provision_tenant(router: &axum::Router, pool: &sqlx::PgPool, label: &st
         "POST",
         &format!("/control/v1/accounts/{account_id}/ledger-adjustment"),
         Some(&operator_token),
-        Some(json!({ "amount_usd_micros": 7_000_000, "reason": "seed funding" })),
+        Some(json!({ "amount_usd_micros": 7_000_000, "reason": "seed funding", "ref": "event-1" })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -498,7 +499,7 @@ async fn an_operator_token_cannot_touch_another_operators_resources() {
         "POST",
         &format!("/control/v1/accounts/{}/ledger-adjustment", b.account_id),
         at,
-        Some(json!({ "amount_usd_micros": -7_000_000, "reason": "drain it" })),
+        Some(json!({ "amount_usd_micros": -7_000_000, "reason": "drain it", "ref": "event-1" })),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "adjust B's balance");
@@ -809,7 +810,7 @@ async fn an_operator_acts_freely_on_its_own_resources() {
         "POST",
         &format!("/control/v1/accounts/{}/ledger-adjustment", a.account_id),
         at,
-        Some(json!({ "amount_usd_micros": 1_000_000, "reason": "top up" })),
+        Some(json!({ "amount_usd_micros": 1_000_000, "reason": "top up", "ref": "event-2" })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);

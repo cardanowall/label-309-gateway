@@ -84,7 +84,7 @@ pub async fn run(
     // operator (minted by `operator bootstrap`), so it is inferred; an explicit id
     // is required only on a multi-operator instance, where "the" operator is
     // ambiguous.
-    let owner = resolve_owner_operator(pool, operator_id).await?;
+    let owner = crate::bootstrap::the_operator(pool, operator_id).await?;
 
     let outcome = bootstrap_service_source(
         pool,
@@ -129,43 +129,6 @@ fn resolve_funding_key<'a>(
                 many.len()
             ),
         },
-    }
-}
-
-/// Resolve the operator that owns the funding source.
-///
-/// An explicit id is used as-is (and verified to exist). With none, the single
-/// bootstrapped operator is inferred — the self-host case after `operator
-/// bootstrap`. Zero operators is a hard error (run `operator bootstrap` first); more
-/// than one requires an explicit id, since "the" owner is then ambiguous.
-async fn resolve_owner_operator(pool: &sqlx::PgPool, operator_id: Option<Uuid>) -> Result<Uuid> {
-    if let Some(id) = operator_id {
-        let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM cw_core.operator WHERE id = $1)")
-                .bind(id)
-                .fetch_one(pool)
-                .await
-                .context("checking the named operator exists")?;
-        if !exists {
-            bail!("no operator with id {id} exists; run `operator bootstrap` first");
-        }
-        return Ok(id);
-    }
-
-    let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM cw_core.operator ORDER BY id")
-        .fetch_all(pool)
-        .await
-        .context("listing operators")?;
-    match ids.as_slice() {
-        [] => bail!(
-            "this database has no operator; run `operator bootstrap` before `storage bootstrap`"
-        ),
-        [only] => Ok(*only),
-        many => bail!(
-            "this database has {} operators; pass --operator-id to choose which one owns the \
-             funding source",
-            many.len()
-        ),
     }
 }
 

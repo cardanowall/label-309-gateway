@@ -215,6 +215,15 @@ pub enum JobOutcome {
 pub trait JobHandler: Send + Sync + 'static {
     /// Process a single attempt at a single job.
     fn handle(&self, ctx: JobContext) -> impl std::future::Future<Output = JobOutcome> + Send;
+
+    /// How long an attempt may take. One that takes longer is stuck: it is dropped at the
+    /// await it hangs in and has failed.
+    ///
+    /// The heartbeat only tells that the process lives. Without a limit an attempt that waits
+    /// for something that never comes would hold its queue up until the next restart.
+    fn time_limit(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(60 * 60)
+    }
 }
 
 /// Type-erased handler registry keyed by queue name.
@@ -384,8 +393,8 @@ impl Runtime {
     /// in-flight job, and returns.
     ///
     /// One worker loop is spawned per registered queue. A queue's
-    /// `concurrency` decides how many jobs that loop claims and processes per
-    /// tick; a `singleton_loop` queue is pinned to a single in-flight job
+    /// `concurrency` decides how many jobs that loop runs at a time; a
+    /// `singleton_loop` queue is pinned to a single in-flight job
     /// regardless of its declared concurrency so at most one job runs at a time.
     ///
     /// # Supervision
@@ -402,6 +411,31 @@ impl Runtime {
     pub async fn run(&self) -> Result<()> {
         let mut tasks: tokio::task::JoinSet<Result<()>> = tokio::task::JoinSet::new();
 
+        // One connection listens for all the queues and wakes the loop of the queue that a
+        // notification names.
+        let wakes: std::collections::HashMap<String, std::sync::Arc<tokio::sync::Notify>> = self
+            .policies
+            .iter()
+            .map(|declared| (declared.queue.clone(), std::sync::Arc::default()))
+            .collect();
+        {
+            let pool = self.pool.clone();
+            let mut shutdown = self.shutdown_rx.clone();
+            let wakes = wakes.clone();
+            tasks.spawn(async move {
+                let wake = |queue: &str| {
+                    if let Some(wake) = wakes.get(queue) {
+                        wake.notify_one();
+                    }
+                };
+                tokio::select! {
+                    () = crate::notify::listen(pool, crate::JOB_AVAILABLE_CHANNEL, wake) => {}
+                    _ = shutdown.wait_for(|stopping| *stopping) => {}
+                }
+                Ok(())
+            });
+        }
+
         // One worker loop per queue that has a registered handler. Claiming is
         // scoped to a single queue per loop so a queue's concurrency and lease
         // are honored independently of other queues.
@@ -415,14 +449,16 @@ impl Runtime {
 
             // singleton_loop pins the loop to one in-flight job; standard fans
             // out up to the declared concurrency.
-            let batch_size = match declared.policy {
+            let concurrency = match declared.policy {
                 policy::QueuePolicyKind::SingletonLoop => 1,
-                policy::QueuePolicyKind::Standard => i64::from(declared.concurrency.max(1)),
+                policy::QueuePolicyKind::Standard => {
+                    usize::try_from(declared.concurrency).unwrap_or(1)
+                }
             };
 
             let config = worker::WorkerConfig {
                 queues: vec![declared.queue.clone()],
-                batch_size,
+                concurrency,
                 poll_interval: self.poll_interval,
                 heartbeat_interval: self.heartbeat_interval,
             };
@@ -431,10 +467,12 @@ impl Runtime {
             let worker_id = self.worker_id.clone();
             let handlers = self.handlers.clone();
             let shutdown = self.shutdown_rx.clone();
+            let wake = wakes[&declared.queue].clone();
             let handler_for = move |queue: &str| handlers.get(queue).cloned();
 
             tasks.spawn(async move {
-                worker::run_worker(pool, worker_id, config, handler_for, shutdown).await
+                worker::run_worker(pool, worker_id, config, wake, handler_for, shutdown).await;
+                Ok(())
             });
         }
 

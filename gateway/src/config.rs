@@ -17,6 +17,8 @@ use gateway_core::wallet::config::{LovelaceBand, Network, WalletConfig};
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
+use crate::pricing::FxRates;
+
 /// Environment variable holding the Postgres connection URL.
 pub const DATABASE_URL_ENV: &str = "GATEWAY_DATABASE_URL";
 
@@ -151,11 +153,9 @@ pub struct GatewayConfig {
     /// Turbo backend and a mainnet deployment cannot run the ArLocal emulator,
     /// but neither implies the other.
     pub storage: Option<StorageConfig>,
-    /// The live-FX configuration. `Some` runs the engine's own FX refresh cron and
-    /// prices quotes from the cached snapshot (the live path); `None` leaves the
-    /// binary on the static `[http]` rate (the offline/test path). The live path
-    /// also requires `[storage]`, since the per-byte oracles reuse its service URLs.
-    pub fx: Option<FxSettings>,
+    /// Where the rates that quotes are priced at come from. Always present with an
+    /// `[http]` section, since that is what quotes.
+    pub rates: Option<RatesSettings>,
     /// The control-plane configuration. Always resolved (with defaults) so the
     /// bootstrap and admin subcommands have their knobs even without an `[http]`
     /// section; the control router is only mounted when `[http]` is also served.
@@ -280,13 +280,9 @@ pub struct HttpConfig {
     pub bind: String,
     /// The base URL the problem `type` member is built from.
     pub problem_type_base: String,
-    /// The ADA→USD conversion the network fee is priced through, in micro-USD per
-    /// ADA. The reference binary reads it from config (no live oracle is bundled);
-    /// the quote records it verbatim on each quote row so the price is reproducible.
-    pub ada_usd_micros: i64,
     /// The markup the quote applies over the cost of goods, as a fraction (e.g.
     /// `0.25` for 25%).
-    pub margin_pct: f64,
+    pub margin_pct: rust_decimal::Decimal,
     /// The wall-clock ceiling on an ordinary request, in seconds. Streaming
     /// surfaces (the SSE streams, the content-upload ingress) are exempt by
     /// construction; everything else is cut off at this bound so a slow-body or
@@ -301,18 +297,25 @@ pub struct HttpConfig {
     pub sse_max_streams_per_account: u32,
 }
 
+/// Where the rates that quotes are priced at come from: one of the two, named by the section
+/// that configures it.
+#[derive(Clone)]
+pub enum RatesSettings {
+    /// `[fx]`: the engine's own FX refresh cron reads them from the market, and every quote
+    /// is priced from the cached `cw_core.fx_rate` snapshot it writes.
+    Live(FxSettings),
+    /// `[static_rates]`: the numbers in the config, for a test network without an oracle. No
+    /// mainnet deployment prices from them.
+    Static(FxRates),
+}
+
 /// The resolved live-FX configuration.
-///
-/// Present means the deployment runs the engine's own FX refresh cron and prices
-/// every quote from the cached `cw_core.fx_rate` snapshot it writes (the live
-/// path). Absent leaves the binary on the static `[http]` rate (the offline path):
-/// no oracle is called and the configured `ada_usd_micros` prices every quote.
 ///
 /// The two per-byte oracle URLs are NOT here: the Turbo price oracle reads the
 /// `[storage]` payment-service URL and the Arweave-native fallback reads the
 /// `[storage]` gateway URL, so the FX loop reuses the same endpoints the storage
-/// subsystem already configures rather than duplicating them. A live-FX deployment
-/// therefore also configures `[storage]`.
+/// subsystem already configures rather than duplicating them. A hash-only deployment
+/// reads the public Arweave gateway.
 #[derive(Clone)]
 pub struct FxSettings {
     /// The CoinGecko credential, when an operator opts into CoinGecko as the primary
@@ -422,10 +425,8 @@ impl StorageBackendKind {
 ///
 /// Distinct from the raw `[storage]` file shape: the backend discriminator is
 /// parsed to a closed enum (underscore aliases normalised), the per-byte storage
-/// rate is validated non-negative, and the in-flight ordering invariants the
-/// reservation lifecycle depends on (the recovery horizon and the claim-lease TTL
-/// must both exceed the upload timeout) are checked here, at load, before the
-/// runtime ever starts.
+/// rate is validated non-negative, and the clocks of the upload lifecycle are checked
+/// here, at load, before the runtime ever starts.
 #[derive(Debug, Clone)]
 pub struct StorageConfig {
     /// The selected backend.
@@ -441,19 +442,17 @@ pub struct StorageConfig {
     pub gateway_url: String,
     /// The local ArLocal endpoint. Required for `arlocal`; unused otherwise.
     pub arlocal_endpoint: String,
-    /// The directory `stage_stream` writes the tmpfs scratch file to. May be a
-    /// tmpfs mount: content is streamed through it, never buffered in memory.
-    pub staging_dir: PathBuf,
-    /// The durable directory a `reserved` attempt's staged content is promoted to
-    /// so it survives a process crash. MUST be on non-tmpfs storage; the recovery
-    /// sweep re-POSTs from here.
+    /// The directory every upload is received in and sent from. MUST be on non-tmpfs
+    /// storage: a reserved attempt's content has to survive a process crash, and the
+    /// recovery sweep re-POSTs from here.
     pub durable_staging_dir: PathBuf,
+    /// The reserve kept free on that directory's disk, and what one account may have
+    /// there.
+    pub staging_limits: gateway_core::storage::StagingLimits,
+    /// How long an upload's body may stay silent before its connection is given up.
+    pub upload_idle_timeout: Duration,
     /// The free-storage byte window content under which is stored at no charge.
     pub free_storage_bytes: u64,
-    /// The per-byte storage rate, in femto-USD per byte, the quote forecasts the
-    /// storage cost from. A real operator value (the engine arithmetic is already
-    /// correct; only the reference binary fed zero before).
-    pub ar_usd_per_byte_femto: i64,
     /// The cron the winc-credit reconcile loop fires on (the only winc network
     /// caller).
     pub winc_refresh_schedule: String,
@@ -463,19 +462,17 @@ pub struct StorageConfig {
     /// The drift the reconcile loop alerts on: when `|live - believed|` exceeds
     /// this, the live balance moved more than the gateway's own charges explain.
     pub winc_drift_alert_threshold: rust_decimal::Decimal,
-    /// How long a `reserved` attempt must be outstanding before the recovery sweep
-    /// may act on it. Validated to exceed `upload_timeout`, so a slow-but-live
-    /// upload is never swept.
+    /// How long a `reserved` attempt no send of which has ended yet must be outstanding
+    /// before the recovery sweep may act on it. An upload being sent is left alone however
+    /// old it is.
     pub reconcile_horizon: Duration,
-    /// The wall-clock ceiling on a single provider POST. The streamed POST is
-    /// aborted when this elapses, strictly before the claim-lease can lapse.
+    /// How long a send to the provider may go without progress before it is given up on.
     pub upload_timeout: Duration,
-    /// The external-POST claim-lease lifetime. Validated to exceed `upload_timeout`
-    /// so a healthy owner's abort always fires before its lease can lapse, leaving
-    /// no steady-state overlap of two live POSTs for one data item.
+    /// How long the lease on sending an attempt lasts unless renewed: the time after
+    /// which the upload of a process that died is taken over.
     pub upload_claim_lease_ttl: Duration,
-    /// How many consecutive sweep passes a provider-unreachable attempt may stay
-    /// unresolved before `storage.attempt.stuck` alerts.
+    /// How many recovery passes may leave an attempt unsettled before
+    /// `storage.attempt.stuck` alerts.
     pub attempt_stuck_passes: u32,
     /// The resumable / chunked upload session tunables (per-chunk ceiling and
     /// suggested size, abandoned-session TTL, per-account open-session cap). Threaded
@@ -653,8 +650,15 @@ pub(crate) fn merge_secret_sources(
     }
 }
 
+/// The longest lifetime a minted token can be configured to have: ten years.
+const MAX_TOKEN_TTL_SECS: i64 = 10 * 365 * 24 * 3600;
+
 /// The raw TOML file shape, before validation and environment merging.
+///
+/// No section takes a key it does not know: a misspelled one would otherwise leave the default
+/// in force and say nothing.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FileConfig {
     /// The Cardano network the deployment runs on (`mainnet`, `preprod`,
     /// `preview`).
@@ -682,11 +686,13 @@ struct FileConfig {
     /// affordability branch).
     #[serde(default)]
     storage: Option<StorageFileConfig>,
-    /// The optional live-FX section. Present runs the engine's own FX refresh cron
-    /// and prices quotes from the cached snapshot; absent leaves the binary on the
-    /// static `[http]` rate.
+    /// The live-FX section: runs the engine's own FX refresh cron and prices quotes from
+    /// the cached snapshot.
     #[serde(default)]
     fx: Option<FxFileConfig>,
+    /// Fixed rates instead of the live ones, off mainnet.
+    #[serde(default)]
+    static_rates: Option<StaticRatesFileConfig>,
     /// The optional control-plane section. Absent uses the control defaults.
     #[serde(default)]
     control: Option<ControlFileConfig>,
@@ -709,6 +715,7 @@ struct FileConfig {
 /// egress budget overrides. The Koios API key is a secret and rides only the
 /// `GATEWAY_KOIOS_API_KEY` environment pair, never this section.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ChainFileConfig {
     /// A full Koios base URL (e.g. `https://koios.example/api/v1`) that
     /// replaces the per-network public `koios.rest` URL everywhere Koios is
@@ -749,6 +756,7 @@ struct ChainFileConfig {
 
 /// The raw `[webhooks]` file section. Absent uses the production-safe defaults.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WebhookFileConfig {
     /// Allow `http://` delivery targets (self-host only); the SSRF range-block
     /// stays on regardless. Default `false`.
@@ -763,6 +771,7 @@ struct WebhookFileConfig {
 
 /// The raw `[fx]` file section. Present runs the live FX refresh cron.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FxFileConfig {
     /// The CoinGecko tier (`demo` or `pro`), set only when configuring CoinGecko as
     /// the primary price provider. Absent runs the keyless CoinPaprika default. The
@@ -777,6 +786,16 @@ struct FxFileConfig {
     /// pricing quotes. Defaults to one hour.
     #[serde(default = "default_max_fx_snapshot_age_seconds")]
     max_fx_snapshot_age_seconds: i64,
+}
+
+/// The raw `[static_rates]` file section.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StaticRatesFileConfig {
+    /// Micro-USD per ADA.
+    ada_usd_micros: i64,
+    /// Femto-USD per stored byte.
+    ar_usd_per_byte_femto: i64,
 }
 
 /// The default FX refresh cron: every fifteen minutes, the engine's default.
@@ -794,6 +813,7 @@ fn default_max_fx_snapshot_age_seconds() -> i64 {
 
 /// The raw `[control]` file section.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ControlFileConfig {
     /// The secret prefix minted control credentials and keys carry.
     #[serde(default = "default_control_secret_prefix")]
@@ -858,15 +878,13 @@ fn default_admin_ui_enabled() -> bool {
 
 /// The raw `[http]` file section.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct HttpFileConfig {
     /// The socket address the API binds.
     bind: String,
     /// The problem-`type` documentation base URL (operator config).
     #[serde(default)]
     problem_type_base: String,
-    /// The ADA→USD conversion (micro-USD per ADA) the quote prices the network fee
-    /// through. Required when the HTTP plane is served (no live oracle is bundled).
-    ada_usd_micros: i64,
     /// The quote markup over cost of goods, as a fraction (e.g. `0.25`).
     margin_pct: f64,
     /// The ordinary-request wall-clock ceiling in seconds. Defaults to 30.
@@ -910,6 +928,7 @@ fn default_sse_max_streams_per_account() -> u32 {
 /// The raw `[storage]` file section. Present means the deployment uploads
 /// content; absent is an intentional hash-only deployment.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StorageFileConfig {
     /// The selected backend (`turbo`, `direct-arweave`/`direct_arweave`,
     /// `arlocal`). No default: a `[storage]` section names its backend explicitly.
@@ -928,19 +947,24 @@ struct StorageFileConfig {
     /// The local ArLocal endpoint. Required for the ArLocal backend.
     #[serde(default)]
     arlocal_endpoint: String,
-    /// The tmpfs scratch directory; defaults to the system temp dir.
-    #[serde(default)]
-    staging_dir: Option<PathBuf>,
-    /// The durable directory a reservation's staged content is promoted to.
-    /// Required when `[storage]` is present (a crash must not lose in-flight bytes).
+    /// The directory every upload is received in and sent from. Required when
+    /// `[storage]` is present (a crash must not lose in-flight bytes).
     durable_staging_dir: PathBuf,
+    /// The reserve kept free on that directory's disk; defaults to 5 GiB. Zero turns
+    /// the check off.
+    #[serde(default = "default_min_free_disk_bytes")]
+    min_free_disk_bytes: u64,
+    /// What one account may have on that disk before it is paid for; defaults to
+    /// 64 GiB. A single file is never larger than this either.
+    #[serde(default = "default_max_staged_bytes_per_account")]
+    max_staged_bytes_per_account: u64,
+    /// The silence, in seconds, after which an upload's connection is given up.
+    /// Defaults to two minutes.
+    #[serde(default = "default_upload_idle_timeout_secs")]
+    upload_idle_timeout_secs: u64,
     /// The free-storage byte window; defaults to 100 KiB when omitted.
     #[serde(default = "default_free_storage_bytes")]
     free_storage_bytes: u64,
-    /// The per-byte storage rate, in femto-USD per byte. Required (the engine
-    /// arithmetic is already correct; a missing value would silently price storage
-    /// at zero).
-    ar_usd_per_byte_femto: i64,
     /// The winc-reconcile cron; defaults to every five minutes.
     #[serde(default = "default_winc_refresh_schedule")]
     winc_refresh_schedule: String,
@@ -952,18 +976,18 @@ struct StorageFileConfig {
     /// provider-side move).
     #[serde(default)]
     winc_drift_alert_threshold: u64,
-    /// The recovery-sweep horizon, in seconds. Validated to exceed the upload
-    /// timeout. Defaults to 15 minutes.
+    /// The recovery-sweep horizon, in seconds. Defaults to 15 minutes.
     #[serde(default = "default_reconcile_horizon_secs")]
     reconcile_horizon_secs: u64,
-    /// The single-POST wall-clock ceiling, in seconds. Defaults to 5 minutes.
+    /// How long a send to the provider may go without progress, in seconds. Defaults to 5
+    /// minutes.
     #[serde(default = "default_upload_timeout_secs")]
     upload_timeout_secs: u64,
-    /// The external-POST claim-lease lifetime, in seconds. Validated to exceed the
-    /// upload timeout. Defaults to the upload timeout plus a one-minute margin.
-    #[serde(default)]
-    upload_claim_lease_ttl_secs: Option<u64>,
-    /// Consecutive unresolved sweep passes before `storage.attempt.stuck` alerts.
+    /// The lifetime of the lease on sending an attempt, in seconds. Defaults to 2
+    /// minutes.
+    #[serde(default = "default_upload_claim_lease_ttl_secs")]
+    upload_claim_lease_ttl_secs: u64,
+    /// Recovery passes that settle nothing before `storage.attempt.stuck` alerts.
     #[serde(default = "default_attempt_stuck_passes")]
     attempt_stuck_passes: u32,
     /// The resumable / chunked upload session tunables (the `[storage.sessions]`
@@ -977,6 +1001,7 @@ struct StorageFileConfig {
 /// defaults to the safe value, so an operator overrides only what its proxy
 /// constraints or disk budget require.
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SessionFileConfig {
     /// The hard per-chunk ceiling in bytes (a chunk over this is `413`). Defaults to
     /// 64 MiB, well under a ~100 MB CDN body cap.
@@ -1039,8 +1064,23 @@ fn default_free_storage_bytes() -> u64 {
     102_400
 }
 
+/// The default reserve kept free on the staging disk.
+fn default_min_free_disk_bytes() -> u64 {
+    gateway_core::storage::DEFAULT_MIN_FREE_DISK_BYTES
+}
+
+/// The default share of the staging disk one account may take.
+fn default_max_staged_bytes_per_account() -> u64 {
+    gateway_core::storage::DEFAULT_MAX_STAGED_BYTES_PER_ACCOUNT
+}
+
+/// The default silence after which an upload's connection is given up.
+fn default_upload_idle_timeout_secs() -> u64 {
+    gateway_core::storage::DEFAULT_UPLOAD_IDLE_TIMEOUT_SECS
+}
+
 /// The default Arweave gateway base URL data-item lookups resolve against.
-fn default_gateway_url() -> String {
+pub(crate) fn default_gateway_url() -> String {
     "https://arweave.net".to_string()
 }
 
@@ -1061,10 +1101,9 @@ fn default_upload_timeout_secs() -> u64 {
     5 * 60
 }
 
-/// The margin the default claim-lease TTL adds over the upload timeout, covering
-/// clock skew and abort teardown.
-fn default_lease_margin_secs() -> u64 {
-    60
+/// The default lifetime of the lease on sending an attempt (2 minutes).
+fn default_upload_claim_lease_ttl_secs() -> u64 {
+    120
 }
 
 /// The default consecutive-unresolved-pass count before the stuck alert fires.
@@ -1074,6 +1113,7 @@ fn default_attempt_stuck_passes() -> u32 {
 
 /// The closed lovelace band a canonical UTxO must fall within.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BandConfig {
     /// Inclusive lower bound.
     min: u64,
@@ -1085,6 +1125,7 @@ struct BandConfig {
 
 /// Wallet subsystem tuning carried in the file.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WalletTuning {
     /// Submit lease lifetime in seconds.
     lease_secs: u64,
@@ -1093,11 +1134,9 @@ struct WalletTuning {
 }
 
 /// The default record sizes the band's fee-shape stability is certified against
-/// when the file does not specify them. Spans the empty-ish single byte through a
-/// large multi-chunk record, so a band that folds anywhere across that spread is
-/// rejected at startup.
+/// when the file does not specify them, besides the largest one, which it always is.
 fn default_fee_shape_record_sizes() -> Vec<usize> {
-    vec![1, 64, 65, 1024, 14_000]
+    vec![1, 64, 65, 1024]
 }
 
 impl FileConfig {
@@ -1166,11 +1205,14 @@ impl FileConfig {
                          positive; a zero cap would refuse every event stream"
                     ));
                 }
+                let margin_pct = rust_decimal::Decimal::try_from(h.margin_pct)
+                    .map_err(|e| anyhow!("http.margin_pct: {e}"))?;
+                gateway_core::pricing::margin_override::check_margin(margin_pct)
+                    .map_err(|e| anyhow!("http.margin_pct: {e}"))?;
                 Ok(HttpConfig {
                     bind: h.bind,
                     problem_type_base: h.problem_type_base,
-                    ada_usd_micros: h.ada_usd_micros,
-                    margin_pct: h.margin_pct,
+                    margin_pct,
                     request_timeout_secs: h.request_timeout_secs,
                     anon_rate_limit_per_min: h.anon_rate_limit_per_min,
                     sse_max_streams: h.sse_max_streams,
@@ -1181,10 +1223,29 @@ impl FileConfig {
 
         let storage = self.storage.map(StorageFileConfig::resolve).transpose()?;
 
-        let fx = self
-            .fx
-            .map(|f| FxFileConfig::resolve(f, env.coingecko_api_key))
-            .transpose()?;
+        let rates = match (self.fx, self.static_rates) {
+            (Some(_), Some(_)) => {
+                return Err(anyhow!(
+                    "[fx] and [static_rates] are both configured; quotes are priced from one of \
+                     them, so remove the other"
+                ))
+            }
+            (Some(fx), None) => Some(RatesSettings::Live(fx.resolve(env.coingecko_api_key)?)),
+            (None, Some(_)) if network == Network::Mainnet => {
+                return Err(anyhow!(
+                    "[static_rates] prices quotes at numbers that no market moves, which mainnet \
+                     refuses; configure [fx] instead"
+                ))
+            }
+            (None, Some(fixed)) => Some(RatesSettings::Static(fixed.resolve()?)),
+            (None, None) => None,
+        };
+        if http.is_some() && rates.is_none() {
+            return Err(anyhow!(
+                "[http] is configured and nothing says at which rates to price a quote; add [fx] \
+                 for the live ones, or [static_rates] on a test network"
+            ));
+        }
 
         let control = self
             .control
@@ -1198,6 +1259,19 @@ impl FileConfig {
                 default_storage_scope: c.default_storage_scope,
             })
             .unwrap_or_default();
+
+        // A lifetime that no token can be minted with would be found out by the first mint.
+        for (name, seconds) in [
+            ("operator_token_ttl_secs", control.operator_token_ttl_secs),
+            ("account_token_ttl_secs", control.account_token_ttl_secs),
+        ] {
+            if !(1..=MAX_TOKEN_TTL_SECS).contains(&seconds) {
+                return Err(anyhow!(
+                    "control.{name} must be between 1 and {MAX_TOKEN_TTL_SECS} seconds, not \
+                     {seconds}"
+                ));
+            }
+        }
 
         // Reject an unrecognised default wallet scope at load, before the runtime
         // starts: only `service` and `operator` are expressible as a registration
@@ -1273,16 +1347,21 @@ impl FileConfig {
             api_key: validate_koios_api_key(env.koios_api_key)?,
         };
 
+        // Whatever else the file lists, the largest record that is quoted has the largest
+        // fee and so leaves the least change.
+        let mut fee_shape_record_sizes = self.fee_shape_record_sizes;
+        fee_shape_record_sizes.push(gateway_core::ledger::quote::MAX_QUOTE_RECORD_BYTES as usize);
+
         Ok(GatewayConfig {
             database_url,
             worker_id,
             wallet,
-            fee_shape_record_sizes: self.fee_shape_record_sizes,
+            fee_shape_record_sizes,
             keyring_path,
             keyring_passphrase,
             http,
             storage,
-            fx,
+            rates,
             control,
             webhooks,
             blockfrost_project_id,
@@ -1356,6 +1435,21 @@ fn read_optional_secret_file(path: &Path) -> Result<Option<Zeroizing<String>>> {
     }
 }
 
+impl StaticRatesFileConfig {
+    /// Validate the fixed rates: a quote at a zero or negative one gives the fee away.
+    fn resolve(self) -> Result<FxRates> {
+        if self.ada_usd_micros <= 0 || self.ar_usd_per_byte_femto <= 0 {
+            return Err(anyhow!(
+                "static_rates.ada_usd_micros and static_rates.ar_usd_per_byte_femto must be positive"
+            ));
+        }
+        Ok(FxRates {
+            ada_usd_micros: self.ada_usd_micros,
+            ar_usd_per_byte_femto: self.ar_usd_per_byte_femto,
+        })
+    }
+}
+
 impl FxFileConfig {
     /// Validate the `[fx]` file shape and merge in the environment-sourced API key.
     ///
@@ -1422,44 +1516,24 @@ impl FxFileConfig {
 impl StorageFileConfig {
     /// Validate the `[storage]` file shape and resolve it: parse the backend
     /// discriminator (normalising the underscore alias), convert the safety floor
-    /// and drift threshold to fixed-point, and certify the two in-flight ordering
-    /// invariants the reservation lifecycle rests on — the recovery horizon and the
-    /// claim-lease TTL must both exceed the upload timeout, so a slow-but-live
-    /// upload is never swept and a healthy owner's POST abort always fires before
-    /// its lease can lapse.
+    /// and drift threshold to fixed-point, and check the clocks of the upload lifecycle.
     fn resolve(self) -> Result<StorageConfig> {
         let backend = StorageBackendKind::parse(&self.backend)?;
 
         let upload_timeout = Duration::from_secs(self.upload_timeout_secs);
         let reconcile_horizon = Duration::from_secs(self.reconcile_horizon_secs);
-        // Default the claim-lease TTL to the upload timeout plus a margin so the
-        // POST abort always precedes the lease lapse without the operator having to
-        // hand-tune the relationship.
-        let upload_claim_lease_ttl = Duration::from_secs(
-            self.upload_claim_lease_ttl_secs
-                .unwrap_or(self.upload_timeout_secs + default_lease_margin_secs()),
-        );
+        let upload_claim_lease_ttl = Duration::from_secs(self.upload_claim_lease_ttl_secs);
 
-        // The horizon must exceed the upload timeout, or the sweep could act on an
-        // upload that is still live.
-        if reconcile_horizon <= upload_timeout {
-            return Err(anyhow!(
-                "storage.reconcile_horizon_secs ({}) must exceed storage.upload_timeout_secs ({}) \
-                 so a live upload is never swept",
-                self.reconcile_horizon_secs,
-                self.upload_timeout_secs
-            ));
-        }
-        // The claim-lease must outlive the upload timeout, so the in-flight owner's
-        // abort fires strictly before its lease can lapse and no second contender
-        // can claim the POST window while a healthy owner still holds it.
-        if upload_claim_lease_ttl <= upload_timeout {
-            return Err(anyhow!(
-                "storage.upload_claim_lease_ttl_secs ({}) must exceed storage.upload_timeout_secs \
-                 ({}) so the POST abort always precedes the lease lapse",
-                upload_claim_lease_ttl.as_secs(),
-                self.upload_timeout_secs
-            ));
+        // Below these an ordinary delay passes for a failure: a slow answer for a dead
+        // provider, a slow database for a handler that died.
+        for (field, value, least) in [
+            ("upload_timeout_secs", upload_timeout, 10),
+            ("reconcile_horizon_secs", reconcile_horizon, 60),
+            ("upload_claim_lease_ttl_secs", upload_claim_lease_ttl, 30),
+        ] {
+            if value < Duration::from_secs(least) {
+                return Err(anyhow!("storage.{field} must be at least {least}"));
+            }
         }
 
         // The Turbo backend needs both of its service URLs: the upload service it
@@ -1484,9 +1558,20 @@ impl StorageFileConfig {
             ));
         }
 
-        let staging_dir = self
-            .staging_dir
-            .unwrap_or_else(gateway_core::storage::default_staging_dir);
+        // A zero silence would cut every upload off at its first pause. One as long as
+        // the janitor's patience would let it delete a file still being received.
+        let longest_silence = gateway_core::storage::SCRATCH_ABANDONED_AFTER.as_secs() / 2;
+        if !(1..=longest_silence).contains(&self.upload_idle_timeout_secs) {
+            return Err(anyhow!(
+                "storage.upload_idle_timeout_secs must be between 1 and {longest_silence}, got {}",
+                self.upload_idle_timeout_secs
+            ));
+        }
+        if self.max_staged_bytes_per_account == 0 {
+            return Err(anyhow!(
+                "storage.max_staged_bytes_per_account must be positive; zero refuses every upload"
+            ));
+        }
 
         Ok(StorageConfig {
             backend,
@@ -1494,10 +1579,13 @@ impl StorageFileConfig {
             payment_url: self.payment_url,
             gateway_url: self.gateway_url,
             arlocal_endpoint: self.arlocal_endpoint,
-            staging_dir,
             durable_staging_dir: self.durable_staging_dir,
+            staging_limits: gateway_core::storage::StagingLimits {
+                min_free_disk_bytes: self.min_free_disk_bytes,
+                max_bytes_per_account: self.max_staged_bytes_per_account,
+            },
+            upload_idle_timeout: Duration::from_secs(self.upload_idle_timeout_secs),
             free_storage_bytes: self.free_storage_bytes,
-            ar_usd_per_byte_femto: self.ar_usd_per_byte_femto,
             winc_refresh_schedule: self.winc_refresh_schedule,
             winc_safety_floor: rust_decimal::Decimal::from(self.winc_safety_floor),
             winc_drift_alert_threshold: rust_decimal::Decimal::from(
@@ -1572,35 +1660,127 @@ mod tests {
     }
 
     #[test]
-    fn resolves_the_http_section_with_its_pricing_inputs() {
-        // The `[http]` section carries the data-plane socket, the problem-type
-        // base, and the pricing inputs (ADA->USD and the markup) the quote route
-        // prices a publish from. The free-storage window now lives in `[storage]`.
+    fn resolves_the_http_section() {
         let with_http = format!(
-            "{SAMPLE}\n[http]\nbind = \"0.0.0.0:8080\"\nproblem_type_base = \"https://errors.example/v1\"\nada_usd_micros = 480000\nmargin_pct = 0.3\n"
+            "{SAMPLE}\n[http]\nbind = \"0.0.0.0:8080\"\nproblem_type_base = \"https://errors.example/v1\"\nmargin_pct = 0.3\n[fx]\n"
         );
         let cfg = parse(&with_http).resolve(full_env()).expect("resolve");
         let http = cfg.http.expect("the [http] section resolves");
         assert_eq!(http.bind, "0.0.0.0:8080");
         assert_eq!(http.problem_type_base, "https://errors.example/v1");
-        assert_eq!(http.ada_usd_micros, 480_000);
-        assert_eq!(http.margin_pct, 0.3);
+        assert_eq!(http.margin_pct.to_string(), "0.3");
         // No `[storage]` section: the deployment is hash-only.
         assert!(cfg.storage.is_none());
     }
 
+    /// The ledger stores a rate with four digits, and one of 100 or more not at all.
     #[test]
-    fn an_http_section_without_pricing_inputs_is_rejected() {
-        // ada_usd_micros and margin_pct are required when the HTTP plane is served
-        // (the engine bundles no FX oracle), so an [http] section missing them is a
-        // parse error rather than a silently unpriced data plane.
+    fn a_margin_that_cannot_be_recorded_as_it_is_is_rejected() {
+        for margin in ["0.33325", "100", "-0.1", "nan"] {
+            let config = format!(
+                "{SAMPLE}\n[http]\nbind = \"0.0.0.0:8080\"\nproblem_type_base = \"https://errors.example/v1\"\nmargin_pct = {margin}\n[fx]\n"
+            );
+            let err = parse(&config)
+                .resolve(full_env())
+                .expect_err("the margin cannot be recorded");
+            assert!(err.to_string().contains("http.margin_pct"), "got {err}");
+        }
+    }
+
+    #[test]
+    fn an_http_section_without_a_margin_is_rejected() {
         let missing = format!("{SAMPLE}\n[http]\nbind = \"0.0.0.0:8080\"\n");
-        let err = toml::from_str::<FileConfig>(&missing)
-            .expect_err("an [http] section without pricing inputs must fail to parse");
-        assert!(
-            err.to_string().contains("ada_usd_micros") || err.to_string().contains("margin_pct"),
-            "the error names a missing pricing field, got {err}"
-        );
+        let err = toml::from_str::<FileConfig>(&missing).expect_err("nothing to price with");
+        assert!(err.to_string().contains("margin_pct"), "got {err}");
+    }
+
+    /// Whoever quotes says at which rates, and on mainnet only at the market's.
+    #[test]
+    fn a_deployment_that_quotes_names_the_source_of_its_rates() {
+        const HTTP: &str = "[http]\nbind = \"0.0.0.0:8080\"\nmargin_pct = 0.3\n";
+        const FIXED: &str =
+            "[static_rates]\nada_usd_micros = 480000\nar_usd_per_byte_femto = 1500\n";
+        let resolve = |network: &str, sections: &[&str]| {
+            let sample = SAMPLE.replace("preprod", network);
+            parse(&format!("{sample}\n{}", sections.concat())).resolve(full_env())
+        };
+        let live = resolve("mainnet", &[HTTP, "[fx]\n"]).expect("live rates on mainnet");
+        assert!(matches!(live.rates, Some(RatesSettings::Live(_))));
+        let fixed = resolve("preprod", &[HTTP, FIXED]).expect("fixed rates on a test network");
+        assert!(matches!(
+            fixed.rates,
+            Some(RatesSettings::Static(FxRates {
+                ada_usd_micros: 480_000,
+                ar_usd_per_byte_femto: 1_500,
+            }))
+        ));
+        // The background plane alone quotes nothing.
+        let none = resolve("mainnet", &[]).expect("no rates to name");
+        assert!(none.rates.is_none());
+
+        let free = FIXED.replace("480000", "0");
+        for (network, sections) in [
+            ("mainnet", vec![HTTP, FIXED]),
+            ("mainnet", vec![FIXED]),
+            ("preprod", vec![HTTP]),
+            ("preprod", vec![HTTP, "[fx]\n", FIXED]),
+            ("preprod", vec![HTTP, &free]),
+        ] {
+            let err = resolve(network, &sections).expect_err("not a source of rates");
+            let said = err.to_string();
+            assert!(
+                said.contains("static_rates"),
+                "{network} {sections:?}: {said}"
+            );
+        }
+    }
+
+    /// A misspelled key does not leave its default in force unnoticed, in any section.
+    #[test]
+    fn a_key_the_gateway_does_not_know_is_rejected() {
+        let http = "[http]\nbind = \"0.0.0.0:8080\"\nmargin_pct = 0.3\n[fx]\n";
+        let sessions = format!("{}[storage.sessions]\n", turbo_storage_block());
+        for section in [
+            http,
+            turbo_storage_block(),
+            &sessions,
+            "[control]\n",
+            "[webhooks]\n",
+            "[chain]\n",
+        ] {
+            let config = format!("{SAMPLE}\n{section}");
+            parse(&config).resolve(full_env()).expect("the section");
+        }
+        let misspelled = "misspelled = 1\n";
+        for config in [
+            format!("{misspelled}{SAMPLE}"),
+            format!("{SAMPLE}\n[FX]\n"),
+            SAMPLE.replace("[band]\n", "[band]\nmisspelled = 1\n"),
+            format!("{SAMPLE}\n{misspelled}"),
+            format!("{SAMPLE}\n{}", http.replace("[fx]", misspelled)),
+            format!("{SAMPLE}\n{http}{misspelled}"),
+            format!("{SAMPLE}\n{}{misspelled}", turbo_storage_block()),
+            format!("{SAMPLE}\n{sessions}{misspelled}"),
+            format!("{SAMPLE}\n[static_rates]\n{misspelled}"),
+            format!("{SAMPLE}\n[control]\n{misspelled}"),
+            format!("{SAMPLE}\n[webhooks]\n{misspelled}"),
+            format!("{SAMPLE}\n[chain]\n{misspelled}"),
+        ] {
+            let err = toml::from_str::<FileConfig>(&config).expect_err("an unknown key");
+            assert!(err.to_string().contains("unknown field"), "{config}\n{err}");
+        }
+    }
+
+    #[test]
+    fn the_documented_configs_resolve() {
+        let (_, reference) = include_str!("../README.md")
+            .split_once("```toml\n")
+            .expect("the reference config");
+        let (reference, _) = reference.split_once("```").expect("its end");
+        for example in [include_str!("../../gateway.example.toml"), reference] {
+            let config = parse(example).resolve(full_env()).expect("an example");
+            assert!(config.http.is_some() && config.storage.is_some());
+        }
     }
 
     #[test]
@@ -1710,6 +1890,13 @@ mod tests {
     }
 
     #[test]
+    fn the_band_is_certified_for_the_largest_record_that_is_quoted() {
+        let small = SAMPLE.replace("[band]", "fee_shape_record_sizes = [1]\n[band]");
+        let config = parse(&small).resolve(full_env()).expect("valid");
+        assert_eq!(config.fee_shape_record_sizes, [1, 14_500]);
+    }
+
+    #[test]
     fn the_default_wallet_scope_defaults_to_service_and_accepts_operator() {
         // No [control] section: the default wallet scope is the single-tenant
         // `service`.
@@ -1720,6 +1907,22 @@ mod tests {
         let with_operator = format!("{SAMPLE}\n[control]\ndefault_wallet_scope = \"operator\"\n");
         let cfg = parse(&with_operator).resolve(full_env()).expect("resolve");
         assert_eq!(cfg.control.default_wallet_scope, "operator");
+    }
+
+    /// A token that would have expired when it is minted, or a lifetime no clock can hold, is
+    /// refused at load and not by the first mint.
+    #[test]
+    fn a_token_lifetime_that_cannot_be_minted_is_rejected_at_load() {
+        for key in ["operator_token_ttl_secs", "account_token_ttl_secs"] {
+            let with = |seconds: i64| {
+                parse(&format!("{SAMPLE}\n[control]\n{key} = {seconds}\n")).resolve(full_env())
+            };
+            for refused in [i64::MIN, -1, 0, i64::MAX] {
+                let err = with(refused).expect_err("not a lifetime").to_string();
+                assert!(err.contains(key), "{err}");
+            }
+            with(60).expect("a minute");
+        }
     }
 
     #[test]
@@ -1768,7 +1971,7 @@ mod tests {
     fn turbo_storage_block() -> &'static str {
         "[storage]\nbackend = \"turbo\"\nupload_url = \"https://upload.example\"\n\
          payment_url = \"https://payment.example\"\n\
-         durable_staging_dir = \"/var/lib/gateway/staging\"\nar_usd_per_byte_femto = 1500\n\
+         durable_staging_dir = \"/var/lib/gateway/staging\"\n\
          winc_safety_floor = 5000\nwinc_drift_alert_threshold = 100000\n\
          upload_timeout_secs = 30\nreconcile_horizon_secs = 60\nupload_claim_lease_ttl_secs = 45\n"
     }
@@ -1785,7 +1988,6 @@ mod tests {
             storage.durable_staging_dir.to_str().unwrap(),
             "/var/lib/gateway/staging"
         );
-        assert_eq!(storage.ar_usd_per_byte_femto, 1500);
         assert_eq!(storage.winc_safety_floor, rust_decimal::Decimal::from(5000));
         assert_eq!(
             storage.winc_drift_alert_threshold,
@@ -1804,7 +2006,7 @@ mod tests {
         // payment service; a missing URL is a boot failure, not a half-wired backend.
         let no_upload = format!(
             "{SAMPLE}\n[storage]\nbackend = \"turbo\"\npayment_url = \"https://p.example\"\n\
-             durable_staging_dir = \"/d\"\nar_usd_per_byte_femto = 1\n"
+             durable_staging_dir = \"/d\"\n"
         );
         let err = parse(&no_upload)
             .resolve(full_env())
@@ -1816,7 +2018,7 @@ mod tests {
 
         let no_payment = format!(
             "{SAMPLE}\n[storage]\nbackend = \"turbo\"\nupload_url = \"https://u.example\"\n\
-             durable_staging_dir = \"/d\"\nar_usd_per_byte_femto = 1\n"
+             durable_staging_dir = \"/d\"\n"
         );
         let err = parse(&no_payment)
             .resolve(full_env())
@@ -1829,10 +2031,8 @@ mod tests {
 
     #[test]
     fn an_arlocal_backend_without_its_endpoint_is_rejected() {
-        let bad = format!(
-            "{SAMPLE}\n[storage]\nbackend = \"arlocal\"\ndurable_staging_dir = \"/d\"\n\
-             ar_usd_per_byte_femto = 1\n"
-        );
+        let bad =
+            format!("{SAMPLE}\n[storage]\nbackend = \"arlocal\"\ndurable_staging_dir = \"/d\"\n");
         let err = parse(&bad)
             .resolve(full_env())
             .expect_err("arlocal without an endpoint must error");
@@ -1849,7 +2049,7 @@ mod tests {
         // name can never split from the config value.
         let with_storage = format!(
             "{SAMPLE}\n[storage]\nbackend = \"direct_arweave\"\n\
-             durable_staging_dir = \"/d\"\nar_usd_per_byte_femto = 1\n"
+             durable_staging_dir = \"/d\"\n"
         );
         let cfg = parse(&with_storage).resolve(full_env()).expect("resolve");
         assert_eq!(
@@ -1860,10 +2060,7 @@ mod tests {
 
     #[test]
     fn an_unknown_storage_backend_is_rejected_at_load() {
-        let bad = format!(
-            "{SAMPLE}\n[storage]\nbackend = \"s3\"\ndurable_staging_dir = \"/d\"\n\
-             ar_usd_per_byte_femto = 1\n"
-        );
+        let bad = format!("{SAMPLE}\n[storage]\nbackend = \"s3\"\ndurable_staging_dir = \"/d\"\n");
         let err = parse(&bad)
             .resolve(full_env())
             .expect_err("an unknown backend must error");
@@ -1878,8 +2075,7 @@ mod tests {
         // A `reserved` attempt's content must survive a crash, so the durable
         // directory is required: an omission is a parse error, not a silent tmpfs
         // fallback that would lose in-flight bytes on a restart.
-        let missing =
-            format!("{SAMPLE}\n[storage]\nbackend = \"turbo\"\nar_usd_per_byte_femto = 1\n");
+        let missing = format!("{SAMPLE}\n[storage]\nbackend = \"turbo\"\n");
         let err = toml::from_str::<FileConfig>(&missing)
             .expect_err("a [storage] section without a durable staging dir must fail to parse");
         assert!(
@@ -1889,80 +2085,47 @@ mod tests {
     }
 
     #[test]
-    fn a_storage_section_without_a_per_byte_rate_is_rejected() {
-        // The per-byte storage rate is required: a missing value would silently
-        // price storage at zero, the exact billing gap this field closes.
-        let missing =
-            format!("{SAMPLE}\n[storage]\nbackend = \"turbo\"\ndurable_staging_dir = \"/d\"\n");
-        let err = toml::from_str::<FileConfig>(&missing)
-            .expect_err("a [storage] section without a per-byte rate must fail to parse");
-        assert!(
-            err.to_string().contains("ar_usd_per_byte_femto"),
-            "the error names the missing field, got {err}"
-        );
-    }
-
-    #[test]
-    fn a_horizon_at_or_below_the_upload_timeout_is_rejected() {
-        // The recovery horizon must exceed the upload timeout, or a slow-but-live
-        // upload could be swept out from under its own handler. The invariant is
-        // backend-agnostic, so the URL-free direct-arweave backend exercises it.
-        let bad = format!(
-            "{SAMPLE}\n[storage]\nbackend = \"direct-arweave\"\ndurable_staging_dir = \"/d\"\n\
-             ar_usd_per_byte_femto = 1\nupload_timeout_secs = 300\nreconcile_horizon_secs = 300\n"
-        );
-        let err = parse(&bad)
+    fn a_silence_the_staging_janitor_would_not_outwait_is_rejected() {
+        let resolve = |secs: u64| {
+            let block = turbo_storage_block();
+            parse(&format!(
+                "{SAMPLE}\n{block}upload_idle_timeout_secs = {secs}\n"
+            ))
             .resolve(full_env())
-            .expect_err("a horizon not exceeding the timeout must error");
-        assert!(
-            err.to_string().contains("reconcile_horizon_secs"),
-            "error names the horizon field, got {err}"
-        );
+        };
+        let storage = resolve(1800).expect("half the janitor's patience").storage;
+        let idle = storage.expect("the section resolves").upload_idle_timeout;
+        assert_eq!(idle, Duration::from_secs(1800));
+        for refused in [0, 1801] {
+            let err = resolve(refused).expect_err("out of range");
+            assert!(err.to_string().contains("upload_idle_timeout_secs"));
+        }
     }
 
     #[test]
-    fn a_lease_ttl_at_or_below_the_upload_timeout_is_rejected() {
-        // The claim-lease must outlive the upload timeout so the POST abort fires
-        // strictly before the lease can lapse; an explicit shorter lease is rejected.
-        let bad = format!(
-            "{SAMPLE}\n[storage]\nbackend = \"direct-arweave\"\ndurable_staging_dir = \"/d\"\n\
-             ar_usd_per_byte_femto = 1\nupload_timeout_secs = 300\nreconcile_horizon_secs = 900\n\
-             upload_claim_lease_ttl_secs = 300\n"
-        );
-        let err = parse(&bad)
+    fn upload_clocks_that_take_a_delay_for_a_failure_are_rejected() {
+        let resolve = |clocks: &str| {
+            parse(&format!(
+                "{SAMPLE}\n[storage]\nbackend = \"direct-arweave\"\ndurable_staging_dir = \"/d\"\n{clocks}\n"
+            ))
             .resolve(full_env())
-            .expect_err("a lease not exceeding the timeout must error");
-        assert!(
-            err.to_string().contains("upload_claim_lease_ttl_secs"),
-            "error names the lease field, got {err}"
-        );
+        };
+        for (field, least) in [
+            ("upload_timeout_secs", 10),
+            ("reconcile_horizon_secs", 60),
+            ("upload_claim_lease_ttl_secs", 30),
+        ] {
+            assert!(resolve(&format!("{field} = {least}")).is_ok());
+            let err = resolve(&format!("{field} = {}", least - 1)).expect_err("too short");
+            assert!(err.to_string().contains(field), "got {err}");
+        }
     }
 
-    #[test]
-    fn the_lease_ttl_defaults_to_the_upload_timeout_plus_a_margin() {
-        // Omitting the lease TTL derives it from the upload timeout plus a margin,
-        // so the ordering invariant holds without operator hand-tuning. The derived
-        // lease is backend-agnostic, so the URL-free direct-arweave backend
-        // exercises it.
-        let with_storage = format!(
-            "{SAMPLE}\n[storage]\nbackend = \"direct-arweave\"\ndurable_staging_dir = \"/d\"\n\
-             ar_usd_per_byte_femto = 1\nupload_timeout_secs = 120\nreconcile_horizon_secs = 900\n"
-        );
-        let cfg = parse(&with_storage).resolve(full_env()).expect("resolve");
-        let storage = cfg.storage.expect("resolves");
-        assert!(
-            storage.upload_claim_lease_ttl > storage.upload_timeout,
-            "the derived lease always exceeds the upload timeout"
-        );
-        assert_eq!(storage.upload_claim_lease_ttl, Duration::from_secs(180));
-    }
-
-    #[test]
-    fn no_fx_section_leaves_the_binary_on_the_static_rate() {
-        // Absent `[fx]` is the offline/test path: no live oracle loop, the static
-        // `[http]` rate prices quotes.
-        let cfg = parse(SAMPLE).resolve(full_env()).expect("resolve");
-        assert!(cfg.fx.is_none());
+    fn live_rates(config: GatewayConfig) -> FxSettings {
+        match config.rates {
+            Some(RatesSettings::Live(fx)) => fx,
+            _ => panic!("the [fx] section resolves to live rates"),
+        }
     }
 
     #[test]
@@ -1971,7 +2134,7 @@ mod tests {
         // default and takes the default refresh cron.
         let with_fx = format!("{SAMPLE}\n[fx]\n");
         let cfg = parse(&with_fx).resolve(full_env()).expect("resolve");
-        let fx = cfg.fx.expect("the [fx] section resolves");
+        let fx = live_rates(cfg);
         assert!(
             fx.coingecko.is_none(),
             "no CoinGecko key configured means the keyless CoinPaprika default"
@@ -1988,7 +2151,7 @@ mod tests {
     fn an_explicit_fx_snapshot_age_ceiling_is_carried_through() {
         let with_fx = format!("{SAMPLE}\n[fx]\nmax_fx_snapshot_age_seconds = 900\n");
         let cfg = parse(&with_fx).resolve(full_env()).expect("resolve");
-        assert_eq!(cfg.fx.expect("resolves").max_fx_snapshot_age_seconds, 900);
+        assert_eq!(live_rates(cfg).max_fx_snapshot_age_seconds, 900);
     }
 
     #[test]
@@ -2016,9 +2179,7 @@ mod tests {
         let mut env = full_env();
         env.coingecko_api_key = Some("cg-demo-key".to_string().into());
         let cfg = parse(&with_fx).resolve(env).expect("resolve");
-        let coingecko = cfg
-            .fx
-            .expect("resolves")
+        let coingecko = live_rates(cfg)
             .coingecko
             .expect("the CoinGecko credential is configured");
         assert_eq!(coingecko.tier, gateway_core::pricing::CoinGeckoTier::Demo);
@@ -2079,7 +2240,7 @@ mod tests {
         let mut env = full_env();
         env.coingecko_api_key = Some("cg-key-no-fx".to_string().into());
         let cfg = parse(SAMPLE).resolve(env).expect("resolve");
-        assert!(cfg.fx.is_none());
+        assert!(cfg.rates.is_none());
     }
 
     #[test]

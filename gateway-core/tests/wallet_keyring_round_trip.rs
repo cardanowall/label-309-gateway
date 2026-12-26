@@ -11,6 +11,7 @@
 
 use age::secrecy::SecretString;
 use ans104::{Ans104Signer, ArweaveJwkSigner};
+use base64::Engine;
 use gateway_core::wallet::config::Network;
 use gateway_core::wallet::keyring::{
     self, arweave_address, derive_enterprise_address, unlock, KeyringEnvelope, UnlockedKeyring,
@@ -144,6 +145,30 @@ fn unlock_round_trips_a_correct_envelope_and_signs_verifiably() {
         !public.verify(tampered, &signature),
         "a signature must not verify against a different message"
     );
+}
+
+/// A keyring as an earlier release wrote it, with version 0.11.5 of the `age` crate: the wallet
+/// of the seed `[7; 32]` on preprod, in base64.
+const WRITTEN_BEFORE: &str = "\
+    YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IHNjcnlwdCBaOXB3SGdmRjIvckVCamlnN0ZBeCtnIDQKeFBRRFg5RVFU\
+    TnNBS2hkNUJJRHlFM3B6VVhvTUl6ZUdPVEZRTDg3ZXN1ZwotLS0gMmZleEJuZkdCVGxRK0R0eld0TEU4SHVZZUVy\
+    TnR1SWpxckozamJETStuawpZknJR6UK+CCGG6xpesKolIf1roPWN6u0+GAe2MZhsJZF7SCA9/7Y4GHqAKDvzjiK4\
+    Z6UXWrhCqcDTIHod7mVhkl/lli7rR8GS/VtvbLctVcV2iH568+uPvw9NG19XYnl3RYkpRQXS0z7k7iTyDwxMbL3z\
+    pI1gmbEEfB2UiMMgm7Y2MD65lSpZqfGGmaBBZswcxqK0xNnsEvqlfc7EMhyCcaTvZ2BdSOkaAxH8ccIywHWXBpAJ\
+    HBzDkN1YumFWWkEhjm2D7bWKRwkSDQuH1uwd8+WgcOG2F7ODh73K/f2/T9g0P7FAm+f4BOX3aHWxheozMtFFWwfI\
+    7dB7VKk7q311rHoc";
+
+/// An operator does not write the keyring anew to upgrade the gateway.
+#[test]
+fn a_keyring_of_an_earlier_release_unlocks() {
+    let ciphertext = base64::engine::general_purpose::STANDARD
+        .decode(WRITTEN_BEFORE)
+        .expect("base64");
+    let passphrase = Zeroizing::new("correct horse battery staple".to_string());
+    let unlocked = unlock(&ciphertext, passphrase, Network::Preprod).expect("the keyring unlocks");
+    let key = test_wallet([7u8; 32]).verification_key;
+    let address = derive_enterprise_address(&key, Network::Preprod).expect("derive address");
+    assert!(unlocked.holds_wallet(&address));
 }
 
 #[test]

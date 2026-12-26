@@ -5,18 +5,18 @@
 //! parts each carry a content blob. Each part is streamed to a tmpfs staging file
 //! with a rolling SHA-256 and a byte ceiling (the smaller of the per-file limit
 //! and what is left of the batch budget), so a multi-gigabyte blob is never
-//! buffered in memory.
+//! buffered in memory. The whole body is received and checked before anything in it is
+//! stored: a request that is refused has cost nothing.
 //!
 //! A staged file is then deduped by `(account, sha256)` — re-uploading identical
-//! bytes converges on the prior receipt rather than paying the provider twice. A
-//! fresh file beyond the free-storage window is BILLED: the route signs the ANS-104
-//! data item once (the randomised PSS signature, and so the item id, is fixed before
-//! the first POST), writes a durable reservation plus a USD hold and a believed winc
-//! charge BEFORE the provider is paid, claims the single-POST lease, streams the
-//! reconstructed bytes to the backend under an abort deadline, and on a 2xx commits
+//! bytes converges on the prior receipt rather than paying the provider twice. For a
+//! fresh file the route signs the ANS-104 data item once (the randomised PSS signature,
+//! and so the item id, is fixed before the first POST), writes a durable reservation plus
+//! a USD hold and a believed winc charge BEFORE the provider is paid, claims the
+//! single-POST lease, streams the reconstructed bytes to the backend, and on a 2xx commits
 //! the receipt and the final charge — all keyed on the attempt id so the upload is
-//! charged exactly once even under a concurrent retry or a crash. A file within the
-//! free window posts at zero charge with no reservation.
+//! charged exactly once even under a concurrent retry or a crash. A file within the free
+//! window goes the same way; there is only nothing to hold or to charge.
 //!
 //! The route returns 200 with a per-file ok/accepted/error result even when
 //! individual files failed; a concurrent retry of the same in-flight bytes attaches
@@ -25,24 +25,29 @@
 //! files, an over-declared `Content-Length`, an unknown `target`, or a malformed
 //! multipart frame are hard problem responses.
 
-use std::time::Duration;
+use std::sync::Arc;
 
 use axum::extract::{Multipart, Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use rust_decimal::Decimal;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::api::middleware::{idempotency, scope};
+use crate::api::middleware::idempotency::{self, Claim, Renewal, Settled};
+use crate::api::middleware::scope;
 use crate::api::problem::Problem;
 use crate::api::routes::guard;
 use crate::api::state::{AppState, StorageState, UploadSigning};
 use crate::ledger::account::operator_for_account;
+use crate::ledger::charge::{chargeable_bytes, Charge};
+use crate::ledger::journal::load_balance_micros;
 use crate::storage::{
-    authorize_charge, claim_post_lease, commit_attempt, load_attempt, lookup_receipt,
-    persist_receipt, release_attempt, release_post_lease, reserve_attempt, stage_stream, Attempt,
-    AttemptState, AuthorizedFunding, ReleaseReason, ReserveOutcome, ReserveSpec, SettleOutcome,
-    StagedFile, StagingError, StorageChargePrincipal, StorageError, StorageReceipt,
+    authorize_charge, load_attempt, lookup_receipt, reserve_attempt, Attempt, AttemptState,
+    AuthorizedFunding, CompletionClaim, CreditCost, PersistedUpload, PromotedFile, ReleaseReason,
+    ReserveOutcome, ReserveSpec, Sent, StagedFile, StagingError, StorageChargePrincipal,
+    StorageError,
 };
 
 /// The multipart field prefix marking a content file part. Any other field name
@@ -56,8 +61,7 @@ const TARGET_FIELD: &str = "target";
 ///
 /// Requires `poe:create`. See the module docs for the streaming, dedup, billing,
 /// and per-file-result semantics. An `Idempotency-Key` header makes the whole batch
-/// body replayable after it commits (the multipart body is not hashed, so the key is
-/// the caller's promise of sameness).
+/// body replayable after it commits. The key is bound to the files, by content and type.
 pub async fn uploads(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -97,30 +101,31 @@ pub async fn uploads(
         }
     }
 
+    let files = match receive_batch(&state, storage, viewer.account_id, multipart).await {
+        Ok(files) => files,
+        Err(problem) => return problem.into_response_with(base, trace),
+    };
+
     // Whole-request replay (request-replay layer): a same-key retry that arrives
     // AFTER the first request stored its committed batch response replays the body
-    // verbatim and the handler does no work. The hash is over (method, path) only —
-    // the multipart body is multi-GB-streamed and cannot be buffered — so the key is
-    // the caller's promise that the retried batch is the same one.
-    let idem = match resolve_idempotency(&state, viewer.account_id, &headers, trace).await {
-        Ok(idem) => idem,
-        Err(resp) => return resp,
-    };
-    if let IdempotencyState::Replay(response) = idem {
-        return response;
-    }
-    let IdempotencyState::Fresh(idem_ctx) = idem else {
-        unreachable!("idempotency state is replay or fresh");
+    // verbatim and stores nothing. The key is claimed once the files are here, because they
+    // are what tells two requests apart.
+    let path = "/api/v1/poe/uploads";
+    let account = viewer.account_id;
+    let same = fingerprint(&files);
+    let claim = match idempotency::claim(&state, account, &headers, path, &same, trace).await {
+        Ok(claim) => claim,
+        Err(answer) => return answer,
     };
 
-    let ctx = match UploadContext::resolve(&state, storage, viewer.account_id).await {
-        Ok(ctx) => ctx,
-        Err(resp) => return resp.into_response_with(base, trace),
-    };
-
-    let batch = match drive_batch(&state, storage, &ctx, multipart).await {
-        Ok(batch) => batch,
-        Err(resp) => return resp,
+    let batch = match UploadContext::resolve(&state, account).await {
+        Ok(ctx) => store_batch(&state, storage, &ctx, files, claim.as_ref()).await,
+        Err(problem) => {
+            if let Some(claim) = claim {
+                claim.settle(Settled::Nothing).await;
+            }
+            return problem.into_response_with(base, trace);
+        }
     };
 
     let payload = serde_json::to_string(&batch.body).unwrap_or_else(|_| "{}".into());
@@ -131,16 +136,16 @@ pub async fn uploads(
     )
         .into_response();
 
-    // Store the committing batch body for replay under the idempotency key, if one
-    // was supplied. A batch carrying any 402-class (affordability) per-file failure
-    // is NON-committing: a same-key retry after the account tops up must run fresh so
-    // the now-affordable files upload, mirroring the publish-batch policy. A batch
-    // with no 402-class failure (including an all-non-402-error batch) is a recorded
-    // outcome the client should not re-run, so it commits.
-    if let Some(ctx) = idem_ctx {
-        if !batch.any_non_committing {
-            ctx.store(StatusCode::OK, &payload).await;
-        }
+    // Store the batch body for replay under the idempotency key, if one was supplied and no
+    // file is worth another try. Otherwise a retry under the same key runs again: the files
+    // already stored deduplicate against their receipts.
+    if let Some(claim) = claim {
+        let settled = match (batch.settled, batch.begun) {
+            (true, _) => Settled::Whole(StatusCode::OK, &payload),
+            (false, true) => Settled::InPart,
+            (false, false) => Settled::Nothing,
+        };
+        claim.settle(settled).await;
     }
 
     guard::apply_rate_headers(&mut response, &decision);
@@ -151,35 +156,58 @@ pub async fn uploads(
 ///
 /// Resolved once for a single-shot batch and once per resumable-upload `complete`,
 /// so both ingress surfaces price and fund a stored file through the same seam.
+#[derive(Clone)]
 pub(crate) struct UploadContext {
     account_id: Uuid,
     operator_id: Uuid,
-    /// The funding capability the paid path draws, when this caller is entitled.
-    /// `None` means no live grant entitles the caller for the backend; a paid file
-    /// then surfaces a per-file no-funding-grant error, while a free file still
-    /// posts.
-    funding: Option<AuthorizedFunding>,
-    /// The per-byte storage price (femto-USD) the route bills paid bytes at,
-    /// resolved from the pricing seam.
+    /// The per-byte storage price (femto-USD) and the account's markup, resolved from the
+    /// pricing seam: the ones a quote issued now would be priced with.
     ar_usd_per_byte_femto: i64,
+    margin_pct: Decimal,
 }
 
 impl UploadContext {
-    /// The funding capability the paid path draws, when this caller is entitled. The
-    /// session create-time affordability check reads it through the same seam the
-    /// billed path uses.
-    pub(crate) fn funding(&self) -> Option<&AuthorizedFunding> {
-        self.funding.as_ref()
+    /// The source that pays for what this caller stores, or why none does.
+    ///
+    /// Asked for each file once its content is here: receiving it can take hours, in which
+    /// the operator may have replaced the source.
+    pub(crate) async fn funding(
+        &self,
+        pool: &sqlx::PgPool,
+        storage: &StorageState,
+    ) -> Result<AuthorizedFunding, (&'static str, &'static str)> {
+        let principal = StorageChargePrincipal::Account {
+            operator_id: self.operator_id,
+            account_id: self.account_id,
+        };
+        match authorize_charge(pool, storage.backend_name(), principal).await {
+            Ok(Some(funding)) => Ok(funding),
+            Ok(None) => Err((
+                "no-funding-grant",
+                "no storage funding source entitles this account to store content",
+            )),
+            Err(e) => {
+                tracing::error!(account_id = %self.account_id, error = %e, "a funding source could not be looked up");
+                Err((
+                    "service-unavailable",
+                    "content storage funding could not be resolved",
+                ))
+            }
+        }
     }
 
-    /// Resolve the operator, the funding capability, and the storage price. A
-    /// missing pricing seam or operator is a retryable 503; a missing funding grant
-    /// is carried as `None` so a free-window file still succeeds.
-    pub(crate) async fn resolve(
-        state: &AppState,
-        storage: &StorageState,
-        account_id: Uuid,
-    ) -> Result<Self, Problem> {
+    /// What storing `chargeable_bytes` of one file is charged.
+    fn price(&self, chargeable_bytes: u64) -> crate::Result<Charge> {
+        Charge::storage(
+            chargeable_bytes,
+            self.ar_usd_per_byte_femto,
+            self.margin_pct,
+        )
+    }
+
+    /// Resolve the operator and the storage price. A missing pricing seam or operator is a
+    /// retryable 503.
+    pub(crate) async fn resolve(state: &AppState, account_id: Uuid) -> Result<Self, Problem> {
         let operator_id = match operator_for_account(&state.pool, account_id).await {
             Ok(Some(operator_id)) => operator_id,
             Ok(None) => {
@@ -188,25 +216,12 @@ impl UploadContext {
                     "the account is not provisioned under an operator",
                 ))
             }
-            Err(_) => {
+            Err(e) => {
                 return Err(Problem::of(
                     "service-unavailable",
                     "content storage could not be resolved",
-                ))
-            }
-        };
-
-        let principal = StorageChargePrincipal::Account {
-            operator_id,
-            account_id,
-        };
-        let funding = match authorize_charge(&state.pool, storage.backend_name(), principal).await {
-            Ok(funding) => funding,
-            Err(_) => {
-                return Err(Problem::of(
-                    "service-unavailable",
-                    "content storage funding could not be resolved",
-                ))
+                )
+                .caused_by(&e))
             }
         };
 
@@ -221,56 +236,56 @@ impl UploadContext {
         };
         let inputs = match pricing.resolve_dyn(account_id, 0, 0, 0).await {
             Ok(inputs) => inputs,
-            Err(_) => {
+            Err(e) => {
                 return Err(Problem::of(
                     "service-unavailable",
                     "the pricing dependency is unavailable",
-                ))
+                )
+                .caused_by(&e))
             }
         };
 
         Ok(Self {
             account_id,
             operator_id,
-            funding,
             ar_usd_per_byte_femto: inputs.fx.ar_usd_per_byte_femto,
+            margin_pct: inputs.margin.margin_pct,
         })
     }
 }
 
-/// Drive the multipart loop: validate the `target`, stage each `file*` part, and
-/// store it, returning the batch wire body. A hard fault (bad target, crossed
-/// ceiling, too many files, malformed frame) short-circuits with a problem response.
-async fn drive_batch(
+/// One file of a batch, received and not stored yet.
+struct ReceivedFile {
+    content_type: String,
+    staged: StagedFile,
+}
+
+/// Receive the body of a batch: check its `target` and put each `file*` part on the staging
+/// disk. What is wrong with any part of the request refuses all of it, and the files received
+/// so far are gone with their handles.
+async fn receive_batch(
     state: &AppState,
     storage: &StorageState,
-    ctx: &UploadContext,
+    account_id: Uuid,
     mut multipart: Multipart,
-) -> Result<BatchOutcome, Response> {
-    let trace = guard::new_trace_id();
-    let base = &state.config.problem_type_base;
+) -> Result<Vec<ReceivedFile>, Problem> {
     let limits = state.config.upload_limits;
+    let malformed = |e: axum::extract::multipart::MultipartError| {
+        Problem::of(
+            "invalid-body",
+            format!("the multipart body could not be parsed: {e}"),
+        )
+    };
+    let Some(staging) = storage.signing().map(UploadSigning::staging) else {
+        return Err(Problem::of(
+            "service-unavailable",
+            "the upload signing seam is not configured for this deployment",
+        ));
+    };
 
-    let mut results: Vec<Value> = Vec::new();
-    let mut file_count: usize = 0;
+    let mut files: Vec<ReceivedFile> = Vec::new();
     let mut staged_total: u64 = 0;
-    // A 402-class per-file outcome makes the whole batch non-committing for the
-    // idempotency store, so a same-key retry after a top-up uploads fresh.
-    let mut any_non_committing = false;
-
-    loop {
-        let field = match multipart.next_field().await {
-            Ok(Some(f)) => f,
-            Ok(None) => break,
-            Err(e) => {
-                return Err(Problem::of(
-                    "invalid-body",
-                    format!("the multipart body could not be parsed: {e}"),
-                )
-                .into_response_with(base, trace));
-            }
-        };
-
+    while let Some(field) = multipart.next_field().await.map_err(malformed)? {
         let name = field.name().unwrap_or("").to_string();
 
         // The `target` selector is a validated enum: absent or `arweave` is accepted,
@@ -284,97 +299,139 @@ async fn drive_batch(
         // read through a tiny bounded collector; anything else is discarded
         // chunk-by-chunk.
         if name == TARGET_FIELD {
-            let value = match read_bounded_text(field, MAX_METADATA_FIELD_BYTES).await {
-                Ok(value) => value,
-                Err(detail) => {
-                    return Err(Problem::of("invalid-body", detail).into_response_with(base, trace));
-                }
-            };
+            let value = read_bounded_text(field, MAX_METADATA_FIELD_BYTES)
+                .await
+                .map_err(|detail| Problem::of("invalid-body", detail))?;
             if !value.is_empty() && value != "arweave" {
                 return Err(Problem::of(
                     "unsupported-storage-target",
                     format!("storage target {value:?} is not supported; use \"arweave\""),
-                )
-                .into_response_with(base, trace));
+                ));
             }
             continue;
         }
         if !name.starts_with(FILE_FIELD_PREFIX) {
-            if let Err(e) = drain_field(field).await {
-                return Err(Problem::of(
-                    "invalid-body",
-                    format!("the multipart body could not be parsed: {e}"),
-                )
-                .into_response_with(base, trace));
-            }
+            drain_field(field).await.map_err(malformed)?;
             continue;
         }
 
-        file_count += 1;
-        if file_count > limits.max_files {
+        if files.len() == limits.max_files {
             return Err(Problem::of(
                 "envelope-too-large",
                 format!("an upload carries at most {} files", limits.max_files),
-            )
-            .into_response_with(base, trace));
+            ));
         }
 
-        let content_type = field
-            .content_type()
-            .unwrap_or("application/octet-stream")
-            .to_string();
-        let idx = file_count - 1;
-
+        // As it was sent: the parsed one is absent when it could not be parsed.
+        let declared = field.headers().get(header::CONTENT_TYPE);
+        let content_type = checked_content_type(declared.map_or(b"", |value| value.as_bytes()))?;
         let remaining = limits.remaining_batch_budget(staged_total);
         let ceiling = limits.max_file_bytes.min(remaining);
-
-        let staged = match stage_stream(&state.config.staging_dir, ceiling, field).await {
-            Ok(s) => s,
-            Err(StagingError::TooLarge { .. }) => {
-                return Err(Problem::of(
-                    "envelope-too-large",
-                    "an uploaded file exceeded the size ceiling",
-                )
-                .into_response_with(base, trace));
-            }
-            Err(StagingError::Stream(detail)) => {
-                return Err(Problem::of(
-                    "invalid-body",
-                    format!("the upload stream was truncated or malformed: {detail}"),
-                )
-                .into_response_with(base, trace));
-            }
-            Err(StagingError::Io(detail)) => {
-                results.push(upload_error(idx, "internal-error", &detail));
-                continue;
-            }
-        };
-
+        let staged = staging
+            .stage(account_id, ceiling, field)
+            .await
+            .map_err(|refused| staging_problem(&refused))?;
         staged_total = staged_total.saturating_add(staged.bytes);
-
-        let outcome = store_one(state, storage, ctx, &content_type, staged).await;
-        if let StoreOutcome::Error {
-            non_committing: true,
-            ..
-        } = &outcome
-        {
-            any_non_committing = true;
-        }
-        results.push(outcome.into_batch_value(idx));
+        files.push(ReceivedFile {
+            content_type,
+            staged,
+        });
     }
-
-    Ok(BatchOutcome {
-        body: json!({ "uploads": results }),
-        any_non_committing,
-    })
+    Ok(files)
 }
 
-/// The result of driving the multipart batch: the wire body plus whether any
-/// per-file outcome was 402-class (which makes the batch non-committing for the
-/// idempotency store).
+/// The longest content type taken. It is stored as a tag of the data item, whose tags have
+/// 4096 bytes together.
+const MAX_CONTENT_TYPE_BYTES: usize = 1024;
+
+/// The content type a file is stored under: the declared one, or for an empty one that of plain
+/// bytes.
+/// Refused before the content is received when it could not be stored with it.
+pub(crate) fn checked_content_type(declared: &[u8]) -> Result<String, Problem> {
+    if declared.is_empty() {
+        return Ok("application/octet-stream".into());
+    }
+    let printable = declared.iter().all(|b| (b' '..=b'~').contains(b));
+    if printable && declared.len() <= MAX_CONTENT_TYPE_BYTES {
+        return Ok(declared.iter().copied().map(char::from).collect());
+    }
+    Err(Problem::of(
+        "validation-failed",
+        format!("a content type is printable ASCII of at most {MAX_CONTENT_TYPE_BYTES} characters"),
+    ))
+}
+
+/// What tells one batch from another: its files in their order, each by content and type.
+fn fingerprint(files: &[ReceivedFile]) -> Vec<u8> {
+    let mut same = Vec::new();
+    for file in files {
+        same.extend_from_slice(&file.staged.sha256);
+        same.extend_from_slice(&(file.content_type.len() as u64).to_be_bytes());
+        same.extend_from_slice(file.content_type.as_bytes());
+    }
+    same
+}
+
+/// Store the files of a batch one after the other, returning the batch wire body.
+async fn store_batch(
+    state: &AppState,
+    storage: &StorageState,
+    ctx: &UploadContext,
+    files: Vec<ReceivedFile>,
+    claim: Option<&Claim>,
+) -> BatchOutcome {
+    let mut results: Vec<Value> = Vec::new();
+    let mut settled = true;
+    let mut begun = false;
+    for (idx, file) in files.into_iter().enumerate() {
+        let outcome = store_to_the_end(state, storage, ctx, file, claim.map(Claim::renewal)).await;
+        settled &= outcome.is_settled();
+        begun |= matches!(
+            outcome,
+            StoreOutcome::Ok { .. } | StoreOutcome::Accepted { .. }
+        );
+        results.push(outcome.into_batch_value(idx));
+    }
+    BatchOutcome {
+        body: json!({ "uploads": results }),
+        settled,
+        begun,
+    }
+}
+
+const STAGING_FAILED: &str = "the upload could not be written to the staging disk";
+
+/// The problem that answers a refusal to take an upload's bytes.
+pub(crate) fn staging_problem(refused: &StagingError) -> Problem {
+    match refused {
+        StagingError::TooLarge { .. } => Problem::of(
+            "envelope-too-large",
+            "an uploaded file exceeded the size ceiling",
+        ),
+        StagingError::Stream(detail) => Problem::of(
+            "invalid-body",
+            format!("the upload stream was truncated or malformed: {detail}"),
+        ),
+        StagingError::DiskFull => Problem::of(
+            "service-unavailable",
+            "the gateway is short of disk space for uploads, retry later",
+        ),
+        StagingError::AccountOverLimit { limit } => Problem::of(
+            "too-many-open-sessions",
+            format!("this account may have at most {limit} bytes of uploads under way"),
+        ),
+        StagingError::Io(detail) => Problem::of("internal-error", STAGING_FAILED).caused_by(detail),
+    }
+}
+
+/// The result of driving the multipart batch.
 struct BatchOutcome {
+    /// The wire body.
     body: Value,
-    any_non_committing: bool,
+    /// Whether sending the same batch again would change nothing for any of its files.
+    settled: bool,
+    /// Whether any of its files is stored, or on its way.
+    begun: bool,
 }
 
 /// The disposition of storing one logical file, independent of the wire shape it is
@@ -389,50 +446,88 @@ struct BatchOutcome {
 pub(crate) enum StoreOutcome {
     /// A committed (or deduped) upload. `charged_usd_micros` is `None` for a
     /// pre-POST dedup hit (the prior receipt is the source of truth) and `Some` for
-    /// a fresh or settled upload (`0` on a free-window or deduped commit).
+    /// a fresh or settled upload (`0` on a free-window or deduped commit). `upload`
+    /// is the committed receipt itself, never values assembled from the provider's
+    /// response: on a deduped commit the two name different artifacts.
     Ok {
-        uri: String,
-        sha256_hex: String,
-        bytes: u64,
+        upload: PersistedUpload,
         charged_usd_micros: Option<i64>,
     },
-    /// The bytes are already in flight under a concurrent upload of the same content;
-    /// the caller polls the attempt for the terminal outcome.
+    /// The upload is under way and will be finished without this request: a concurrent one
+    /// is sending the same content, or the provider left open whether it has it. The caller
+    /// polls the attempt for the terminal outcome.
     Accepted { attempt_id: Uuid },
-    /// The store failed; retry this content. `non_committing` marks a 402-class
-    /// (affordability) failure that must NOT commit the batch idempotency record, so
-    /// a same-key retry after a top-up runs fresh rather than replaying the failure.
+    /// Nothing was stored: the content is not what its digest says.
+    Mismatch,
+    /// Nothing was stored, and nothing is under way.
     Error {
         code: String,
         detail: String,
-        non_committing: bool,
+        /// The members the problem body carries beyond the code and the detail.
+        extensions: Vec<(&'static str, Value)>,
     },
 }
 
 impl StoreOutcome {
-    fn ok_with(uri: &str, sha256_hex: &str, bytes: u64, charged: Option<i64>) -> Self {
+    fn stored(upload: PersistedUpload, charged_usd_micros: Option<i64>) -> Self {
         StoreOutcome::Ok {
-            uri: uri.to_string(),
-            sha256_hex: sha256_hex.to_string(),
-            bytes,
-            charged_usd_micros: charged,
+            upload,
+            charged_usd_micros,
         }
     }
 
     fn error(code: &str, detail: impl Into<String>) -> Self {
         StoreOutcome::Error {
-            non_committing: is_non_committing_code(code),
             code: code.to_string(),
             detail: detail.into(),
+            extensions: Vec::new(),
         }
+    }
+
+    /// A file that could not be stored because a step of the gateway's own did not work.
+    fn failed(code: &str, detail: &str, cause: &dyn std::fmt::Display) -> Self {
+        tracing::error!(code, detail, cause = %cause, "a file of an upload failed");
+        StoreOutcome::error(code, detail)
+    }
+
+    /// An attempt whose end this request does not get to see. The recovery sweep settles it.
+    fn left_to_the_sweep(attempt_id: Uuid, cause: &crate::Error) -> Self {
+        tracing::warn!(%attempt_id, error = %cause, "an upload attempt is left to the recovery sweep");
+        StoreOutcome::Accepted { attempt_id }
+    }
+
+    fn insufficient_funds(balance_micros: i64, required_micros: i64) -> Self {
+        StoreOutcome::Error {
+            code: INSUFFICIENT_FUNDS.to_string(),
+            detail: INSUFFICIENT_FUNDS_DETAIL.to_string(),
+            extensions: funds_extensions(balance_micros, required_micros),
+        }
+    }
+
+    fn insufficient_credit() -> Self {
+        Self::error(
+            "insufficient-storage-credit",
+            "the storage funding source cannot fund content of this size",
+        )
     }
 
     fn from_storage_error(error: &StorageError) -> Self {
         let (code, detail) = storage_error_parts(error);
         StoreOutcome::Error {
-            non_committing: is_non_committing_code(&code),
             code,
             detail,
+            extensions: Vec::new(),
+        }
+    }
+
+    /// Whether uploading the same content again would change nothing: it is stored, or the
+    /// provider will not have it. An upload under way may still fail, and every other failure
+    /// may pass, by itself or once the account is topped up.
+    fn is_settled(&self) -> bool {
+        match self {
+            StoreOutcome::Ok { .. } => true,
+            StoreOutcome::Accepted { .. } | StoreOutcome::Mismatch => false,
+            StoreOutcome::Error { code, .. } => code == STORAGE_REJECTED,
         }
     }
 
@@ -440,48 +535,116 @@ impl StoreOutcome {
     fn into_batch_value(self, idx: usize) -> Value {
         match self {
             StoreOutcome::Ok {
-                uri,
-                sha256_hex,
-                bytes,
+                upload,
                 charged_usd_micros,
-            } => upload_ok(idx, &uri, &sha256_hex, bytes, charged_usd_micros),
+            } => upload_ok(
+                idx,
+                &upload.uri,
+                &upload.sha256_hex(),
+                upload.bytes,
+                charged_usd_micros,
+            ),
             StoreOutcome::Accepted { attempt_id } => json!({
                 "idx": idx,
                 "accepted": true,
                 "attempt_id": attempt_id.to_string(),
             }),
+            StoreOutcome::Mismatch => {
+                upload_error(idx, "sha256-mismatch", "the file does not match its sha256")
+            }
             StoreOutcome::Error { code, detail, .. } => upload_error(idx, &code, &detail),
         }
     }
 }
 
-/// Whether a per-file error code is 402-class (affordability), so it must not
-/// commit the batch idempotency record. These are exactly the codes the problem
-/// registry maps to HTTP 402: a same-key retry after the account tops up must run
-/// the upload fresh rather than replay the stored failure. Kept as the single
-/// definition both this route and any future caller share, mirroring the
-/// publish-batch `PublishFailure::non_committing` policy.
-fn is_non_committing_code(code: &str) -> bool {
-    matches!(
-        code,
-        "insufficient-funds" | "no-funding-grant" | "insufficient-storage-credit"
+const STORAGE_REJECTED: &str = "storage-rejected";
+const INSUFFICIENT_FUNDS: &str = "insufficient-funds";
+const INSUFFICIENT_FUNDS_DETAIL: &str = "the account balance does not cover the storage charge";
+
+/// The members an `insufficient-funds` problem carries, so a client can tell the
+/// person how much is missing.
+fn funds_extensions(balance_micros: i64, required_micros: i64) -> Vec<(&'static str, Value)> {
+    vec![
+        ("balance_usd_micros", json!(balance_micros.to_string())),
+        ("required_usd_micros", json!(required_micros.to_string())),
+    ]
+}
+
+const CHARGE_FAILED: &str = "the charge for the upload could not be worked out";
+
+/// Refuse an upload the account's balance does not cover, before any byte is sent.
+///
+/// This is an early answer, not the authority: nothing is held, and
+/// [`reserve_attempt`] checks again under the locked balance when the bytes are
+/// there. It spares a client a multi-gigabyte upload that could only end in a 402.
+pub(crate) async fn refuse_uncovered_charge(
+    state: &AppState,
+    ctx: &UploadContext,
+    chargeable_bytes: u64,
+) -> Option<Problem> {
+    let required = match ctx.price(chargeable_bytes) {
+        Ok(charge) => charge.total_usd_micros(),
+        Err(e) => return Some(Problem::of("internal-error", CHARGE_FAILED).caused_by(&e)),
+    };
+    let balance = match load_balance_micros(&state.pool, ctx.account_id).await {
+        Ok(balance) => balance,
+        Err(e) => {
+            return Some(
+                Problem::of("internal-error", "the account balance could not be read")
+                    .caused_by(&e),
+            )
+        }
+    };
+    if balance >= required {
+        return None;
+    }
+    let refusal = Problem::of(INSUFFICIENT_FUNDS, INSUFFICIENT_FUNDS_DETAIL);
+    Some(
+        funds_extensions(balance, required)
+            .into_iter()
+            .fold(refusal, |p, (name, value)| p.with_extension(name, value)),
     )
 }
 
-/// Store one staged file: dedup, free-window fast path, or the full billed
-/// reservation -> sign -> POST -> commit saga.
+/// [`store_one`] as a task of its own, so that an upload once begun is finished even when the
+/// client hangs up in the middle of it. The key of the request stays bound until then.
+async fn store_to_the_end(
+    state: &AppState,
+    storage: &StorageState,
+    ctx: &UploadContext,
+    file: ReceivedFile,
+    key: Option<Arc<Renewal>>,
+) -> StoreOutcome {
+    let (state, storage, ctx) = (state.clone(), storage.clone(), ctx.clone());
+    let work = tokio::spawn(async move {
+        let _key = key;
+        let ReceivedFile {
+            content_type,
+            staged,
+        } = file;
+        store_one(&state, &storage, &ctx, &content_type, staged, None).await
+    });
+    work.await
+        .unwrap_or_else(|e| StoreOutcome::failed("internal-error", "the upload broke off", &e))
+}
+
+/// Store one staged file: dedup, then the reservation -> POST -> commit saga.
+///
+/// Whether the file is within the free window makes no difference to the way it is stored,
+/// only to what is held and charged for it: nothing.
 ///
 /// The source of the staged file (single-shot tmpfs scratch, or a resumable-upload
 /// assembled durable file adopted via [`StagedFile::adopt_durable`]) is invisible
-/// here: this is the single billing/dedup/free-window entry point both ingress
-/// surfaces converge on, so a logical file is charged exactly once regardless of how
-/// its bytes arrived.
+/// here: this is the single billing/dedup entry point both ingress surfaces converge on,
+/// so a logical file is charged exactly once regardless of how its bytes arrived. `session` is
+/// the resumable upload they came through.
 pub(crate) async fn store_one(
     state: &AppState,
     storage: &StorageState,
     ctx: &UploadContext,
     content_type: &str,
     staged: StagedFile,
+    session: Option<CompletionClaim>,
 ) -> StoreOutcome {
     let pool = &state.pool;
     let account_id = ctx.account_id;
@@ -492,181 +655,19 @@ pub(crate) async fn store_one(
     // bytes on a different backend are a separate artifact, so the backend is part of
     // the dedup key.
     match lookup_receipt(pool, account_id, backend, &staged.sha256).await {
-        Ok(Some(existing)) => {
-            return StoreOutcome::ok_with(
-                &existing.uri,
-                &existing.sha256_hex(),
-                existing.bytes,
-                None,
-            )
-        }
+        Ok(Some(existing)) => return StoreOutcome::stored(existing, None),
         Ok(None) => {}
-        Err(_) => return StoreOutcome::error("internal-error", "the upload dedup lookup failed"),
+        Err(e) => {
+            return StoreOutcome::failed("internal-error", "the upload dedup lookup failed", &e)
+        }
     }
 
-    let free_storage_bytes = state.config.free_storage_bytes;
-    let chargeable_bytes = staged.bytes.saturating_sub(free_storage_bytes);
-
-    // The free-window fast path: nothing to charge, so no reservation, hold, or winc
-    // touch. Sign once and POST through the backend, persist the receipt at zero
-    // charge. The committed dedup unique converges concurrent free-window retries.
-    if chargeable_bytes == 0 {
-        return free_window_upload(state, storage, ctx, content_type, &staged).await;
-    }
-
-    billed_upload(state, storage, ctx, content_type, staged, chargeable_bytes).await
-}
-
-/// Sign and POST a free-window file (zero charge), persisting the receipt.
-///
-/// Unlike the billed path, the free path takes no reservation row, so nothing in
-/// the database serialises two concurrent identical free uploads: both would pass
-/// the dedup lookup and each POST the same bytes to the provider (a duplicate
-/// provider store / two data items for one logical file) before `persist_receipt`
-/// converges them on the receipt unique. The dedup-once invariant must hold under
-/// concurrency for free uploads too, so the whole lookup -> sign -> POST -> persist
-/// section runs under a per-(account, backend, sha256) advisory lock: exactly one
-/// concurrent identical upload POSTs, and the losers block until it commits, then
-/// see the committed receipt on their lookup and dedup without a second POST.
-async fn free_window_upload(
-    state: &AppState,
-    storage: &StorageState,
-    ctx: &UploadContext,
-    content_type: &str,
-    staged: &StagedFile,
-) -> StoreOutcome {
-    // Serialise concurrent identical free uploads. The lock is held across the whole
-    // dedup -> POST -> persist critical section (released when `_dedup_lock` drops on
-    // return), so only one contender stores the bytes and the rest converge on its
-    // receipt. The billed path is serialised by its reserved-slot unique instead.
-    let lock_name = upload_dedup_lock_name(ctx.account_id, storage.backend_name(), &staged.sha256);
-    let _dedup_lock =
-        match crate::runtime::locks::AdvisoryLock::acquire(&state.pool, &lock_name).await {
-            Ok(lock) => lock,
-            Err(_) => {
-                return StoreOutcome::error(
-                    "service-unavailable",
-                    "the upload dedup lock could not be acquired",
-                )
-            }
-        };
+    let chargeable_bytes = chargeable_bytes(staged.bytes, state.config.free_storage_bytes);
 
     let Some(signing) = storage.signing() else {
         return StoreOutcome::error(
             "service-unavailable",
             "the upload signing seam is not configured for this deployment",
-        );
-    };
-    // The free path still needs a funding source to name the signer (the operator's
-    // key signs every data item); resolve it the same way the paid path does.
-    let Some(funding) = ctx.funding.as_ref() else {
-        return StoreOutcome::error(
-            "no-funding-grant",
-            "no storage funding source entitles this account to upload content",
-        );
-    };
-
-    // Under the dedup lock: a concurrent identical free upload that already stored
-    // these bytes has committed its receipt before releasing the lock, so this
-    // lookup hits and we dedup without signing or POSTing. The losers of the race
-    // converge here.
-    match lookup_receipt(
-        &state.pool,
-        ctx.account_id,
-        storage.backend_name(),
-        &staged.sha256,
-    )
-    .await
-    {
-        Ok(Some(existing)) => {
-            return StoreOutcome::ok_with(
-                &existing.uri,
-                &existing.sha256_hex(),
-                existing.bytes,
-                None,
-            )
-        }
-        Ok(None) => {}
-        Err(_) => return StoreOutcome::error("internal-error", "the upload dedup re-check failed"),
-    }
-
-    let envelope = match sign_staged(signing, funding, content_type, staged).await {
-        Ok(env) => env,
-        Err(detail) => return StoreOutcome::error("internal-error", detail),
-    };
-    let owner = match signing.keyring().arweave_signer_for(funding) {
-        Some(signer) => signer.owner(),
-        None => {
-            return StoreOutcome::error(
-                "service-unavailable",
-                "this instance does not hold the funding key for the resolved source",
-            )
-        }
-    };
-
-    let receipt = match post_with_deadline(
-        storage,
-        funding,
-        &envelope,
-        &owner,
-        staged.path(),
-        signing.upload_timeout(),
-    )
-    .await
-    {
-        Ok(receipt) => receipt,
-        Err(e) => return StoreOutcome::from_storage_error(&e),
-    };
-
-    match persist_receipt(
-        &state.pool,
-        ctx.account_id,
-        &staged.sha256,
-        staged.bytes,
-        storage.backend_name(),
-        &receipt,
-    )
-    .await
-    {
-        Ok(persisted) => StoreOutcome::ok_with(
-            &persisted.uri,
-            &persisted.sha256_hex(),
-            persisted.bytes,
-            Some(0),
-        ),
-        Err(_) => StoreOutcome::error(
-            "internal-error",
-            "the upload receipt could not be persisted",
-        ),
-    }
-}
-
-/// The full billed saga for a chargeable file. See the §3.3 flow in the module docs:
-/// attach-check -> affords -> sign once -> promote -> reserve+hold+winc-charge ->
-/// claim the POST lease -> POST under the abort deadline -> commit/release.
-#[allow(clippy::too_many_arguments)]
-async fn billed_upload(
-    state: &AppState,
-    storage: &StorageState,
-    ctx: &UploadContext,
-    content_type: &str,
-    staged: StagedFile,
-    chargeable_bytes: u64,
-) -> StoreOutcome {
-    let pool = &state.pool;
-    let backend = storage.backend_name();
-    let account_id = ctx.account_id;
-
-    let Some(signing) = storage.signing() else {
-        return StoreOutcome::error(
-            "service-unavailable",
-            "the upload signing seam is not configured for this deployment",
-        );
-    };
-    let Some(funding) = ctx.funding.as_ref() else {
-        return StoreOutcome::error(
-            "no-funding-grant",
-            "no storage funding source entitles this account to store content beyond the free window",
         );
     };
 
@@ -676,30 +677,49 @@ async fn billed_upload(
     match crate::storage::load_live_attempt(pool, account_id, backend, &staged.sha256).await {
         Ok(Some(live)) => return attach_outcome(&live),
         Ok(None) => {}
-        Err(_) => return StoreOutcome::error("internal-error", "the upload attach lookup failed"),
+        Err(e) => {
+            return StoreOutcome::failed("internal-error", "the upload attach lookup failed", &e)
+        }
     }
 
-    // Affordability against the cached operator credit (no provider call).
-    match storage.backend().affords(funding, chargeable_bytes).await {
-        Ok(()) => {}
-        Err(StorageError::InsufficientCredit) => {
-            return StoreOutcome::error(
-                "insufficient-storage-credit",
-                "the storage funding source cannot fund content of this size",
-            )
+    let funding = match ctx.funding(pool, storage).await {
+        Ok(funding) => funding,
+        Err((code, detail)) => return StoreOutcome::error(code, detail),
+    };
+    let funding = &funding;
+
+    // What the provider will take, from the cached operator credit (no provider call).
+    let credit_cost = if chargeable_bytes == 0 {
+        CreditCost::NOTHING
+    } else {
+        match storage
+            .backend()
+            .credit_cost(funding, &[staged.bytes])
+            .await
+        {
+            Ok(cost) => cost,
+            Err(StorageError::InsufficientCredit) => return StoreOutcome::insufficient_credit(),
+            Err(e) => {
+                return StoreOutcome::failed(
+                    "service-unavailable",
+                    "content storage could not be checked",
+                    &e,
+                )
+            }
         }
-        Err(_) => {
-            return StoreOutcome::error(
-                "service-unavailable",
-                "content storage could not be checked",
-            )
-        }
-    }
+    };
 
     // Sign ONCE. The randomised PSS signature, and so the item id, is fixed here.
     let envelope = match sign_staged(signing, funding, content_type, &staged).await {
-        Ok(env) => env,
-        Err(detail) => return StoreOutcome::error("internal-error", detail),
+        Ok(Some(envelope)) => envelope,
+        Ok(None) => return StoreOutcome::Mismatch,
+        Err(detail) => {
+            return StoreOutcome::failed(
+                "internal-error",
+                "the upload could not be signed",
+                &detail,
+            )
+        }
     };
     let owner = match signing.keyring().arweave_signer_for(funding) {
         Some(signer) => signer.owner(),
@@ -711,36 +731,26 @@ async fn billed_upload(
         }
     };
 
-    // The deterministic user-facing USD charge: chargeable bytes priced at the
-    // engine's femto-USD-per-byte, rounded up (the same arithmetic the quote uses).
-    let charged_usd_micros = match price_storage(chargeable_bytes, ctx.ar_usd_per_byte_femto) {
-        Ok(price) => price,
-        Err(detail) => return StoreOutcome::error("internal-error", detail),
+    // The deterministic user-facing USD charge, markup included: the calculation a quote
+    // makes for a file of this size.
+    let charge = match ctx.price(chargeable_bytes) {
+        Ok(charge) => charge,
+        Err(e) => return StoreOutcome::failed("internal-error", CHARGE_FAILED, &e),
     };
-    let estimated_winc = estimate_winc(state, funding, chargeable_bytes).await;
 
-    // Carry the staged identity before the file is consumed by the durable promotion.
     let sha256 = staged.sha256;
     let bytes = staged.bytes;
 
-    // Mint the attempt id ONCE and name the durable staged file by it, then carry the
-    // same id into the reservation so the attempt row and its content file share one
-    // id (the recovery sweep, the orphan janitor, and operator debugging read one id,
-    // never two). A crash after the POST is recoverable from the row + this file.
+    // Mint the attempt id ONCE: it names the row and, through the recorded path, the
+    // content of a single-shot upload. That file moves only after the row exists, so a
+    // refused reservation leaves the bytes with whoever staged them, and a file under an
+    // attempt's name always has the row that owns it.
     let attempt_id = Uuid::now_v7();
-    let staged_path =
-        match crate::storage::promote_to_durable(staged, signing.durable_staging_dir(), attempt_id)
-            .await
-        {
-            Ok(path) => path,
-            Err(e) => {
-                return StoreOutcome::error(
-                    "internal-error",
-                    format!("durable staging failed: {e}"),
-                )
-            }
-        };
-    let staged_path_str = staged_path.to_string_lossy().into_owned();
+    let staging = signing.staging();
+    let staged_path = staging
+        .content_path(&staged, attempt_id)
+        .to_string_lossy()
+        .into_owned();
 
     let spec = ReserveSpec {
         id: attempt_id,
@@ -751,217 +761,177 @@ async fn billed_upload(
         sha256,
         bytes,
         chargeable_bytes,
-        charged_usd_micros,
-        estimated_winc,
+        charge,
+        margin_pct: ctx.margin_pct,
+        credit_cost,
         data_item_id: &envelope.id_b64url,
         data_item_signature: &envelope.signature,
         data_item_anchor: envelope.anchor.as_ref().map(|a| a.as_slice()),
         data_item_tag_bytes: &envelope.tag_bytes,
-        staged_path: &staged_path_str,
+        staged_path: &staged_path,
         request_id: None,
+        session,
+        lease_ttl: signing.upload_claim_lease_ttl(),
     };
 
-    let outcome = match reserve_attempt(pool, &spec).await {
-        Ok(o) => o,
-        Err(_) => {
-            let _ = crate::storage::delete_durable(&staged_path).await;
-            return StoreOutcome::error("internal-error", "the upload reservation failed");
+    let lease = match reserve_attempt(pool, &spec).await {
+        Ok(ReserveOutcome::Claimed(lease)) => lease,
+        // Lost the live-slot race: a contender owns the logical upload. Drop the
+        // wasted signature and attach to the winner.
+        Ok(ReserveOutcome::Attached(winner)) => return attach_outcome(&winner),
+        // A contender has stored these exact bytes in the meantime: its receipt is a dedup
+        // hit (no charge).
+        Ok(ReserveOutcome::Deduplicated(existing)) => return StoreOutcome::stored(existing, None),
+        Ok(ReserveOutcome::InsufficientFunds { balance_micros }) => {
+            return StoreOutcome::insufficient_funds(balance_micros, charge.total_usd_micros())
         }
-    };
-
-    let attempt = match outcome {
-        ReserveOutcome::Claimed(attempt) => {
-            // Close the committed-receipt race BEFORE paying the provider. Winning
-            // the reserved slot only guards against another LIVE attempt; a
-            // contender that already COMMITTED these exact bytes (between this
-            // request's pre-upload dedup lookup and the reserve insert) left a
-            // storage_upload receipt the reserve insert does not see, because the
-            // live-slot unique is partial on state='reserved'. The live-slot unique
-            // also guarantees no OTHER attempt can be reserved for this key while we
-            // hold the slot, so any receipt that could race our POST is already
-            // visible now: a single re-check here fully closes the window. If a
-            // committed receipt exists, release the reservation (refunding the hold
-            // and believed winc), drop the durable file, and dedup — never POST.
-            match lookup_receipt(pool, account_id, backend, &sha256).await {
-                Ok(Some(existing)) => {
-                    // Resolve the losing reservation: DELETE the staged file FIRST,
-                    // then release. The order is load-bearing for the no-double-POST
-                    // invariant. The storage reconcile sweep re-POSTs a stale `reserved`
-                    // attempt only while its staged file is still present; if the
-                    // release (refund) fails, the attempt stays `reserved`, so the file
-                    // must already be gone or the sweep would re-POST these
-                    // already-deduped bytes (a second provider POST + a leaked hold).
-                    // Deleting this loser's own staged copy is safe: the winner's
-                    // committed content is an independent receipt. A failed release is
-                    // then surfaced as a 5xx (never a silent success over a leaked hold);
-                    // the sweep later releases the now-fileless reserved attempt.
-                    let _ = crate::storage::delete_durable(&staged_path).await;
-                    if let Err(_e) =
-                        release_attempt(pool, attempt.id, ReleaseReason::ProviderRejected, None)
-                            .await
-                    {
-                        return StoreOutcome::error(
-                            "internal-error",
-                            "the upload reservation could not be released after a dedup hit",
-                        );
-                    }
-                    return StoreOutcome::ok_with(
-                        &existing.uri,
-                        &existing.sha256_hex(),
-                        existing.bytes,
-                        None,
-                    );
-                }
-                Ok(None) => attempt,
-                Err(_) => {
-                    // The dedup re-check failed; do not pay the provider on an
-                    // unverified slot. Same delete-first-then-release ordering as the
-                    // dedup-hit branch: the staged file is dropped BEFORE the release so
-                    // a failed release can never leave a sweep-recoverable
-                    // reserved-with-file attempt that re-POSTs. A failed release is
-                    // surfaced (not swallowed) so a leaked hold is never hidden behind
-                    // the re-check error.
-                    let _ = crate::storage::delete_durable(&staged_path).await;
-                    let release =
-                        release_attempt(pool, attempt.id, ReleaseReason::ProviderRejected, None)
-                            .await;
-                    let detail = if release.is_err() {
-                        "the upload dedup re-check failed and the reservation could not be released"
-                    } else {
-                        "the upload dedup re-check failed"
-                    };
-                    return StoreOutcome::error("internal-error", detail);
-                }
-            }
-        }
-        ReserveOutcome::Attached(winner) => {
-            // Lost the live-slot race: a contender owns the logical upload. Drop our
-            // durable file and the wasted signature, and attach to the winner.
-            let _ = crate::storage::delete_durable(&staged_path).await;
-            return attach_outcome(&winner);
-        }
-        ReserveOutcome::Deduplicated(existing) => {
-            // Lost the slot to a contender that has since committed these exact bytes.
-            // Drop our durable file and the wasted signature, and return the winner's
-            // receipt as a dedup hit (no charge).
-            let _ = crate::storage::delete_durable(&staged_path).await;
-            return StoreOutcome::ok_with(
-                &existing.uri,
-                &existing.sha256_hex(),
-                existing.bytes,
-                None,
-            );
-        }
-        ReserveOutcome::InsufficientFunds => {
-            let _ = crate::storage::delete_durable(&staged_path).await;
-            return StoreOutcome::error(
-                "insufficient-funds",
-                "the account balance does not cover the storage charge",
-            );
-        }
-    };
-
-    // Claim the external-POST window. The handler that just inserted wins this
-    // trivially; the lease keeps a sweep worker from POSTing the same item. The
-    // granted token fences the later lease release, so a stalled handler whose lease
-    // has lapsed (and been re-granted to a recovery sweep) cannot wipe the new
-    // owner's lease.
-    let lease_secs = signing.upload_claim_lease_ttl().as_secs() as i64;
-    let claim_token = match claim_post_lease(pool, attempt.id, lease_secs).await {
-        Ok(Some(token)) => token,
-        Ok(None) => {
-            return StoreOutcome::Accepted {
-                attempt_id: attempt.id,
-            }
-        }
-        Err(_) => return StoreOutcome::error("internal-error", "the upload claim lease failed"),
-    };
-
-    // POST the reconstructed bytes under the abort deadline.
-    let receipt = match post_with_deadline(
-        storage,
-        funding,
-        &envelope,
-        &owner,
-        &staged_path,
-        signing.upload_timeout(),
-    )
-    .await
-    {
-        Ok(receipt) => receipt,
-        Err(StorageError::Unavailable(detail)) => {
-            // Ambiguous: the POST may have been accepted before the connection
-            // dropped (or the deadline aborted it). Do NOT release; leave the attempt
-            // reserved and free the lease so the recovery sweep can resolve it. The
-            // release is fenced on the token we claimed, so a lapsed-then-resumed
-            // handler frees only its own lease, never a sweep's fresh one.
-            let _ = release_post_lease(pool, attempt.id, claim_token).await;
+        Ok(ReserveOutcome::InsufficientCredit) => return StoreOutcome::insufficient_credit(),
+        Ok(ReserveOutcome::SourceNotActive) => {
             return StoreOutcome::error(
                 "service-unavailable",
-                format!("storage backend unavailable, retry pending: {detail}"),
-            );
+                "the storage funding source has just been replaced, retry",
+            )
+        }
+        Ok(ReserveOutcome::SessionTakenOver) => {
+            return StoreOutcome::error(
+                "service-unavailable",
+                "the upload session was abandoned or taken over",
+            )
         }
         Err(e) => {
-            // Definite failure (a 402, or a build fault before any bytes were sent):
-            // the bytes never landed. Release the hold and refund the believed winc.
-            if let Ok(SettleOutcome::Settled { .. }) =
-                release_attempt(pool, attempt.id, ReleaseReason::ProviderRejected, None).await
-            {
-                let _ = crate::storage::delete_durable(&staged_path).await;
-            }
-            return StoreOutcome::from_storage_error(&e);
+            return StoreOutcome::failed("internal-error", "the upload reservation failed", &e)
         }
     };
 
-    // Success: commit the receipt + the final charge under the CAS. The reported
-    // charge is the amount the settlement ACTUALLY debited, not the reserve-time
-    // estimate: a deduped commit (the bytes were already stored for this account on
-    // this backend) charges nothing, so it reports `0` and returns the existing
-    // receipt's URI.
-    match commit_attempt(pool, attempt.id, &receipt, None).await {
-        Ok(SettleOutcome::Settled { charged_usd_micros }) => {
-            let _ = crate::storage::delete_durable(&staged_path).await;
-            // A deduped commit returns no new artifact; surface the committed
-            // receipt's URI (which is the existing one on a dedup, ours otherwise).
-            match lookup_receipt(pool, account_id, backend, &sha256).await {
-                Ok(Some(existing)) => StoreOutcome::ok_with(
-                    &existing.uri,
-                    &existing.sha256_hex(),
-                    existing.bytes,
-                    Some(charged_usd_micros),
-                ),
-                _ => StoreOutcome::ok_with(
-                    &receipt.uri,
-                    &hex::encode(sha256),
-                    bytes,
-                    Some(charged_usd_micros),
-                ),
-            }
+    // The attempt owns the content from here: a crash after the POST is recoverable
+    // from the row and this file. Syncing a large file may take longer than the lease lasts,
+    // and the sweep would take content that is not in place yet for lost.
+    let content = match lease.hold(staging.promote(staged, attempt_id)).await {
+        Ok(Some(Ok(content))) => content,
+        Ok(Some(Err(e))) => {
+            let _ = lease
+                .give_up(ReleaseReason::UnrecoverableStagedContentLost)
+                .await;
+            return StoreOutcome::failed("internal-error", STAGING_FAILED, &e);
         }
-        Ok(SettleOutcome::AlreadySettled) => {
-            // The sweep committed it first; read back the receipt and the realized
-            // charge the winning settler stamped on the attempt row.
-            let charged = load_attempt(pool, attempt.id)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|a| a.settled_charge_usd_micros)
-                .unwrap_or(0);
-            match lookup_receipt(pool, account_id, backend, &sha256).await {
-                Ok(Some(existing)) => StoreOutcome::ok_with(
-                    &existing.uri,
-                    &existing.sha256_hex(),
-                    existing.bytes,
-                    Some(charged),
-                ),
-                _ => {
-                    StoreOutcome::ok_with(&receipt.uri, &hex::encode(sha256), bytes, Some(charged))
+        Ok(None) => return StoreOutcome::Accepted { attempt_id },
+        Err(e) => return StoreOutcome::left_to_the_sweep(attempt_id, &e),
+    };
+
+    let sent = lease
+        .send(
+            &**storage.backend(),
+            funding,
+            &envelope,
+            &owner,
+            content.path(),
+        )
+        .await;
+    match sent {
+        // The reported charge is the amount the settlement ACTUALLY debited, not the
+        // reserve-time estimate: a deduped commit (the bytes were already stored for this
+        // account on this backend) charges nothing, so it reports `0` and returns the
+        // existing receipt's URI.
+        Ok(Sent::Committed { charged_usd_micros }) => {
+            let _ = content.discard().await;
+            committed_outcome(
+                pool,
+                account_id,
+                backend,
+                &sha256,
+                attempt_id,
+                charged_usd_micros,
+            )
+            .await
+        }
+        Ok(Sent::Failed(e @ StorageError::Unavailable(_))) => {
+            // Ambiguous: the POST may have been accepted before the connection dropped. The
+            // attempt stays reserved, and the recovery sweep finds out and sends it again.
+            // So the upload is under way, not failed: the client learns from the attempt how
+            // it ends.
+            let _ = lease.put_off(&e).await;
+            StoreOutcome::Accepted { attempt_id }
+        }
+        Ok(Sent::Failed(e)) => {
+            // Definite failure (a refusal, or a fault before any bytes were sent):
+            // the bytes never landed. Release the hold and refund the believed winc, and
+            // only then part with the content: whoever took the attempt over needs it.
+            match lease.give_up(ReleaseReason::ProviderRejected).await {
+                Ok(true) => {
+                    let _ = content.give_back().await;
+                    StoreOutcome::from_storage_error(&e)
                 }
+                Ok(false) => taken_over(pool, attempt_id, content).await,
+                Err(e) => StoreOutcome::left_to_the_sweep(attempt_id, &e),
             }
         }
-        Err(_) => StoreOutcome::error("internal-error", "the upload commit failed"),
+        Ok(Sent::TakenOver) => taken_over(pool, attempt_id, content).await,
+        Err(e) => StoreOutcome::left_to_the_sweep(attempt_id, &e),
     }
 }
+
+/// The outcome of an attempt another worker took over from this one.
+///
+/// The lease lapses when this process is paused or cannot reach the database for too long.
+/// A recovery sweep then has the attempt: it sends these bytes itself, or has settled the
+/// attempt already.
+async fn taken_over(pool: &sqlx::PgPool, attempt_id: Uuid, content: PromotedFile) -> StoreOutcome {
+    let attempt = match load_attempt(pool, attempt_id).await {
+        Ok(Some(attempt)) => attempt,
+        Ok(None) => return StoreOutcome::Accepted { attempt_id },
+        Err(e) => return StoreOutcome::left_to_the_sweep(attempt_id, &e),
+    };
+    match (attempt.state, attempt.settled_charge_usd_micros) {
+        (AttemptState::Committed, Some(charged_usd_micros)) => {
+            committed_outcome(
+                pool,
+                attempt.account_id,
+                &attempt.backend,
+                &attempt.sha256,
+                attempt_id,
+                charged_usd_micros,
+            )
+            .await
+        }
+        (AttemptState::Released, _) => {
+            let _ = content.give_back().await;
+            StoreOutcome::error(
+                "service-unavailable",
+                "the upload was not sent in time, retry",
+            )
+        }
+        // Still being sent: polling the attempt tells how it ends.
+        _ => StoreOutcome::Accepted { attempt_id },
+    }
+}
+
+/// The outcome of a committed attempt, read from the receipt the commit left.
+///
+/// The receipt is the authority on what is stored: on a deduped commit it names the
+/// artifact an earlier upload stored, not the one the provider just returned. When it
+/// cannot be read the upload is reported `accepted` against its attempt, so the
+/// caller polls the committed outcome instead of being handed a URI that a later
+/// lookup would contradict.
+async fn committed_outcome(
+    pool: &sqlx::PgPool,
+    account_id: Uuid,
+    backend: &str,
+    sha256: &[u8; 32],
+    attempt_id: Uuid,
+    charged_usd_micros: i64,
+) -> StoreOutcome {
+    match lookup_receipt(pool, account_id, backend, sha256).await {
+        Ok(Some(upload)) => StoreOutcome::stored(upload, Some(charged_usd_micros)),
+        Ok(None) => StoreOutcome::Accepted { attempt_id },
+        Err(e) => {
+            tracing::warn!(%attempt_id, error = %e, "the receipt of a stored file could not be read");
+            StoreOutcome::Accepted { attempt_id }
+        }
+    }
+}
+
+/// The answer about content that is stored when nothing says where.
+pub(crate) const RECEIPT_MISSING: &str = "the receipt of the stored content is missing";
 
 /// `GET /api/v1/poe/uploads/attempts/{attempt_id}` — the authoritative terminal
 /// outcome of an upload attempt.
@@ -1003,11 +973,12 @@ pub async fn attempt_status(
             return Problem::of("not-found", "no such upload attempt")
                 .into_response_with(base, trace)
         }
-        Err(_) => {
+        Err(e) => {
             return Problem::of(
                 "service-unavailable",
                 "the upload attempt could not be read",
             )
+            .caused_by(&e)
             .into_response_with(base, trace)
         }
     };
@@ -1019,35 +990,55 @@ pub async fn attempt_status(
     }
 
     let body = match attempt.state {
-        AttemptState::Reserved => json!({
-            "attempt_id": attempt.id.to_string(),
-            "state": "reserved",
-            "sha256": attempt.sha256_hex(),
-            "bytes": attempt.bytes,
-            "backend": attempt.backend,
-        }),
+        AttemptState::Reserved => {
+            let mut body = json!({
+                "attempt_id": attempt.id.to_string(),
+                "state": "reserved",
+                "sha256": attempt.sha256_hex(),
+                "bytes": attempt.bytes,
+                "backend": attempt.backend,
+            });
+            if let Some(at) = attempt.next_send_at.filter(|at| *at > chrono::Utc::now()) {
+                body["next_send_at"] = json!(at.to_rfc3339());
+            }
+            body
+        }
         AttemptState::Committed => {
             // Join the committed receipt for the URI; the charge is what the
             // settlement ACTUALLY debited, which is 0 for a deduped commit (the bytes
-            // were already stored) and the held amount for a fresh receipt.
-            let uri = lookup_receipt(
+            // were already stored) and the held amount for a fresh receipt. A failed
+            // receipt read is a 503 the client retries, never a committed outcome
+            // with an empty URI.
+            let receipt = match lookup_receipt(
                 &state.pool,
                 attempt.account_id,
                 &attempt.backend,
                 &attempt.sha256,
             )
             .await
-            .ok()
-            .flatten()
-            .map(|r| r.uri)
-            .unwrap_or_default();
+            {
+                Ok(Some(receipt)) => receipt,
+                Ok(None) => {
+                    tracing::error!(attempt_id = %attempt.id, "a stored upload has no receipt");
+                    return Problem::of("internal-error", RECEIPT_MISSING)
+                        .into_response_with(base, trace);
+                }
+                Err(e) => {
+                    return Problem::of(
+                        "service-unavailable",
+                        "the upload receipt could not be read",
+                    )
+                    .caused_by(&e)
+                    .into_response_with(base, trace)
+                }
+            };
             json!({
                 "attempt_id": attempt.id.to_string(),
                 "state": "committed",
                 "sha256": attempt.sha256_hex(),
                 "bytes": attempt.bytes,
                 "backend": attempt.backend,
-                "uri": uri,
+                "uri": receipt.uri,
                 "charged_usd_micros": attempt.settled_charge_usd_micros.unwrap_or(0),
             })
         }
@@ -1079,7 +1070,11 @@ pub async fn attempt_status(
 // ---------------------------------------------------------------------------
 
 /// Sign a staged file's data item once, streaming the content through the deep-hash
-/// so a multi-GB body is never buffered.
+/// so a multi-GB body is never buffered. `None` when the content is not what its digest says.
+///
+/// The digest is taken of the very bytes that are signed. The assembling file of a session
+/// can still be written to by a late chunk after any earlier look at it, and what changes
+/// after the signature the provider refuses.
 ///
 /// The signer is resolved INSIDE the blocking task from the shared keyring and the
 /// funding capability, so the secret never crosses the await boundary and the
@@ -1091,8 +1086,9 @@ async fn sign_staged(
     funding: &AuthorizedFunding,
     content_type: &str,
     staged: &StagedFile,
-) -> Result<ans104::SignedEnvelope, String> {
+) -> Result<Option<ans104::SignedEnvelope>, String> {
     let path = staged.path().to_path_buf();
+    let declared = staged.sha256;
     let data_len = staged.bytes;
     let content_type = content_type.to_string();
     let keyring = signing.keyring().clone();
@@ -1101,89 +1097,35 @@ async fn sign_staged(
         let signer = keyring
             .arweave_signer_for(&funding)
             .ok_or_else(|| "this instance does not hold the funding key".to_string())?;
-        let mut file = std::fs::File::open(&path)
+        let file = std::fs::File::open(&path)
             .map_err(|e| format!("opening staged file for signing: {e}"))?;
+        let mut content = HashedReader {
+            inner: file,
+            sha256: Sha256::new(),
+        };
         let tags = vec![ans104::Tag::new("Content-Type", content_type.into_bytes())];
-        signer
-            .sign_streaming_envelope(None, None, &tags, &mut file, data_len)
-            .map_err(|e| format!("signing the data item: {e}"))
+        let envelope = signer
+            .sign_streaming_envelope(None, None, &tags, &mut content, data_len)
+            .map_err(|e| format!("signing the data item: {e}"))?;
+        let signed: [u8; 32] = content.sha256.finalize().into();
+        Ok((signed == declared).then_some(envelope))
     })
     .await
     .map_err(|e| format!("the signing task panicked: {e}"))?
 }
 
-/// POST the reconstructed data item under a wall-clock deadline. A timeout maps to
-/// `Unavailable` (the ambiguous path) so the abort fires before the lease lapses.
-async fn post_with_deadline(
-    storage: &StorageState,
-    funding: &AuthorizedFunding,
-    envelope: &ans104::SignedEnvelope,
-    owner: &[u8],
-    staged_path: &std::path::Path,
-    timeout: Duration,
-) -> Result<StorageReceipt, StorageError> {
-    match tokio::time::timeout(
-        timeout,
-        storage
-            .backend()
-            .upload(funding, envelope, owner, staged_path),
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(_) => Err(StorageError::Unavailable(
-            "the upload exceeded the in-flight timeout and was aborted".into(),
-        )),
-    }
+/// Folds everything read through it into a SHA-256.
+struct HashedReader<R> {
+    inner: R,
+    sha256: Sha256,
 }
 
-/// The deterministic USD storage charge for `chargeable_bytes` at the engine's
-/// femto-USD-per-byte price, rounded up (the same arithmetic the quote uses).
-fn price_storage(chargeable_bytes: u64, ar_usd_per_byte_femto: i64) -> Result<i64, String> {
-    if ar_usd_per_byte_femto < 0 {
-        return Err("storage price must be non-negative".into());
+impl<R: std::io::Read> std::io::Read for HashedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        self.sha256.update(&buf[..read]);
+        Ok(read)
     }
-    let product = i128::from(chargeable_bytes) * i128::from(ar_usd_per_byte_femto);
-    let mut micros = product / 1_000_000_000;
-    if product % 1_000_000_000 != 0 {
-        micros += 1;
-    }
-    i64::try_from(micros).map_err(|_| "storage charge overflows i64".into())
-}
-
-/// Estimate the believed winc this upload consumes, for the operator's winc charge.
-///
-/// The user-facing USD charge is deterministic and quotable; the winc figure is a
-/// best-effort belief the reconcile cron corrects against the actual provider
-/// balance. When the cached credit row carries a provider-reported `fundable_bytes`
-/// against a known `winc_balance`, that ratio is the most honest per-byte estimate;
-/// otherwise fall back to a one-winc-per-chargeable-byte proxy. The result is clamped
-/// to at least one winc, because the winc-credit ledger rejects a zero delta and a
-/// charge must always register some belief the reconcile can then correct.
-async fn estimate_winc(
-    state: &AppState,
-    funding: &AuthorizedFunding,
-    chargeable_bytes: u64,
-) -> rust_decimal::Decimal {
-    use rust_decimal::Decimal;
-    let bytes = Decimal::from(chargeable_bytes.max(1));
-    let estimate = match crate::storage::load_credit(&state.pool, funding.funding_source_id()).await
-    {
-        Ok(Some(credit)) => match (credit.fundable_bytes, credit.winc_balance) {
-            (Some(fundable), balance) if fundable > 0 && balance > Decimal::ZERO => {
-                // winc per byte = balance / fundable; scale to the chargeable bytes
-                // and round up so the believed charge never under-reserves.
-                let per_byte = balance / Decimal::from(fundable);
-                (per_byte * bytes)
-                    .round_dp_with_strategy(0, rust_decimal::RoundingStrategy::AwayFromZero)
-            }
-            _ => bytes,
-        },
-        // No cached credit, or a read failure: fall back to the byte-count proxy. The
-        // reconcile cron is the authority on the real consumption regardless.
-        _ => bytes,
-    };
-    estimate.max(Decimal::ONE)
 }
 
 /// The declared request `Content-Length`, when present and parseable.
@@ -1228,18 +1170,6 @@ async fn drain_field(
 ) -> Result<(), axum::extract::multipart::MultipartError> {
     while field.chunk().await?.is_some() {}
     Ok(())
-}
-
-/// The advisory-lock name serialising concurrent free-window uploads of one
-/// logical file. Keyed on the same `(account, backend, sha256)` identity the
-/// receipt dedup uses, so two callers race for the lock exactly when they would
-/// race for the receipt. The `poe:upload-dedup:` namespace keeps it from colliding
-/// with the wallet locks' key space.
-fn upload_dedup_lock_name(account_id: Uuid, backend: &str, sha256: &[u8; 32]) -> String {
-    format!(
-        "poe:upload-dedup:{account_id}:{backend}:{}",
-        hex::encode(sha256)
-    )
 }
 
 /// Project an attached winner onto a store outcome: the caller polls the winner's
@@ -1290,142 +1220,19 @@ fn storage_error_parts(error: &StorageError) -> (String, String) {
             "insufficient-storage-credit".to_string(),
             "the storage backend has insufficient credit to store this content".to_string(),
         ),
-        StorageError::Unavailable(d) => (
+        StorageError::Rejected(d) => (
+            STORAGE_REJECTED.to_string(),
+            format!("the storage provider refused this content: {d}"),
+        ),
+        StorageError::Unavailable(_) | StorageError::Misconfigured(_) => (
             "service-unavailable".to_string(),
-            format!("storage backend unavailable: {d}"),
+            "the storage backend cannot take content now".to_string(),
         ),
-        StorageError::Misconfigured(d) => (
-            "service-unavailable".to_string(),
-            format!("storage backend misconfigured: {d}"),
-        ),
-        StorageError::Build(d) => (
+        StorageError::Build(_) | StorageError::Io(_) => (
             "internal-error".to_string(),
-            format!("storage upload failed: {d}"),
-        ),
-        StorageError::Io(d) => (
-            "internal-error".to_string(),
-            format!("storage staging error: {d}"),
+            "the content could not be prepared for the storage backend".to_string(),
         ),
     }
-}
-
-// ---------------------------------------------------------------------------
-// Idempotency (whole-batch request replay).
-// ---------------------------------------------------------------------------
-
-/// The idempotency decision for an uploads request.
-enum IdempotencyState {
-    /// Replay this stored batch response verbatim.
-    Replay(Response),
-    /// Run the handler; the context (when `Some`) stores the committing batch.
-    Fresh(Option<UploadIdempotencyContext>),
-}
-
-/// The context for storing the committing batch response under an idempotency key.
-struct UploadIdempotencyContext {
-    pool: sqlx::PgPool,
-    account_id: Uuid,
-    key: String,
-    request_hash: Vec<u8>,
-}
-
-impl UploadIdempotencyContext {
-    /// Store the committing batch body for replay. Best-effort: a store failure never
-    /// fails the already-produced response.
-    async fn store(&self, status: StatusCode, body: &str) {
-        if idempotency::is_non_committing(status.as_u16()) {
-            return;
-        }
-        let stored = idempotency::StoredResponse {
-            status: status.as_u16(),
-            body: body.as_bytes().to_vec(),
-            content_type: "application/json".into(),
-        };
-        let _ = idempotency::store(
-            &self.pool,
-            self.account_id,
-            &self.key,
-            &self.request_hash,
-            &stored,
-            chrono::Utc::now(),
-        )
-        .await;
-    }
-}
-
-/// Resolve the idempotency state from the `Idempotency-Key` header. The request hash
-/// is over (method, path) only, because the multipart body is multi-GB-streamed and
-/// cannot be buffered; the key is the caller's promise that the retried batch is the
-/// same.
-async fn resolve_idempotency(
-    state: &AppState,
-    account_id: Uuid,
-    headers: &HeaderMap,
-    trace: Uuid,
-) -> Result<IdempotencyState, Response> {
-    let base = &state.config.problem_type_base;
-    let Some(key) = headers
-        .get("idempotency-key")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-    else {
-        return Ok(IdempotencyState::Fresh(None));
-    };
-
-    let request_hash = idempotency::request_hash("POST", "/api/v1/poe/uploads", b"");
-
-    match idempotency::lookup(
-        &state.pool,
-        account_id,
-        &key,
-        &request_hash,
-        chrono::Utc::now(),
-    )
-    .await
-    {
-        Ok(idempotency::Lookup::Miss) => {
-            Ok(IdempotencyState::Fresh(Some(UploadIdempotencyContext {
-                pool: state.pool.clone(),
-                account_id,
-                key,
-                request_hash,
-            })))
-        }
-        Ok(idempotency::Lookup::Hit(stored)) => {
-            Ok(IdempotencyState::Replay(replay_response(stored)))
-        }
-        // The body is not hashed, so a same-key request can never differ by body; a
-        // Conflict would only arise from a different (method, path), which cannot
-        // happen on this single route. Treat it as a replay of the recorded response.
-        Ok(idempotency::Lookup::Conflict) => Err(Problem::of(
-            "idempotency-key-conflict",
-            "the idempotency key was reused with a different request",
-        )
-        .into_response_with(base, trace)),
-        Err(_) => Err(Problem::of(
-            "service-unavailable",
-            "the idempotency store is temporarily unavailable",
-        )
-        .into_response_with(base, trace)),
-    }
-}
-
-/// Replay a stored batch response, stamping `Idempotent-Replayed`.
-fn replay_response(stored: idempotency::StoredResponse) -> Response {
-    let status = StatusCode::from_u16(stored.status).unwrap_or(StatusCode::OK);
-    let content_type = header::HeaderValue::from_str(&stored.content_type)
-        .unwrap_or_else(|_| header::HeaderValue::from_static("application/json"));
-    let mut response = (status, stored.body).into_response();
-    response
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, content_type);
-    response.headers_mut().insert(
-        "idempotent-replayed",
-        header::HeaderValue::from_static("true"),
-    );
-    response
 }
 
 #[cfg(test)]
@@ -1470,7 +1277,15 @@ mod tests {
 
     #[test]
     fn store_outcome_renders_the_batch_dispositions() {
-        let ok = StoreOutcome::ok_with("ar://abc", "ff00", 42, Some(7)).into_batch_value(2);
+        let upload = PersistedUpload {
+            id: Uuid::nil(),
+            uri: "ar://abc".to_string(),
+            data_item_id: "abc".to_string(),
+            sha256: [0xff; 32],
+            bytes: 42,
+            attempt_id: None,
+        };
+        let ok = StoreOutcome::stored(upload, Some(7)).into_batch_value(2);
         assert_eq!(ok["idx"], 2);
         assert_eq!(ok["ok"], true);
         assert_eq!(ok["uri"], "ar://abc");
@@ -1488,17 +1303,6 @@ mod tests {
     }
 
     #[test]
-    fn price_storage_rounds_up_like_the_quote() {
-        // 1 byte at 1 femto-USD rounds up to 1 micro-USD.
-        assert_eq!(price_storage(1, 1).unwrap(), 1);
-        // Exact multiples do not over-round.
-        assert_eq!(price_storage(1_000_000_000, 1).unwrap(), 1);
-        assert_eq!(price_storage(2_000_000_000, 1).unwrap(), 2);
-        // Zero price is zero charge.
-        assert_eq!(price_storage(5_000, 0).unwrap(), 0);
-    }
-
-    #[test]
     fn attach_outcome_is_accepted_keyed_to_the_winner() {
         let attempt = Attempt {
             id: Uuid::now_v7(),
@@ -1513,6 +1317,7 @@ mod tests {
             data_item_id: "id".into(),
             state: AttemptState::Reserved,
             release_reason: None,
+            next_send_at: None,
         };
         match attach_outcome(&attempt) {
             StoreOutcome::Accepted { attempt_id } => assert_eq!(attempt_id, attempt.id),

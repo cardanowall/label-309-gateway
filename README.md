@@ -76,7 +76,7 @@ export GATEWAY_CONTROL_URL=http://127.0.0.1:8080/control/v1
 export GATEWAY_CONTROL_TOKEN='ctl_…the printed root secret…'
 gateway admin wallet register primary addr_test1… preprod
 gateway admin account create
-gateway admin account fund <account_id> 10000000 "starter credit"   # $10
+gateway admin account fund <account_id> 10000000 "starter credit" starter-1   # $10
 gateway admin key create <account_id> poe:create,poe:read,account:read
 ```
 

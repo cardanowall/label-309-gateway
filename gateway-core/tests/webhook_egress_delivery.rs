@@ -20,7 +20,7 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::sync::mpsc;
 use std::thread;
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
 use gateway_core::webhook::{deliver, sign_delivery, DeliveryError, EgressConfig};
@@ -210,6 +210,26 @@ fn dual_signed_delivery_validates_with_either_secret() {
     // the successor matches the second — either secret validates the delivery.
     assert!(v1s.contains(&recompute_v1(webhook_id, &primary, timestamp, body)));
     assert!(v1s.contains(&recompute_v1(webhook_id, &successor, timestamp, body)));
+}
+
+/// A receiver has taken the event when it says so. What it sends after that, however much and
+/// however slowly, does not make a delivery fail that has been made.
+#[test]
+fn a_delivery_ends_with_the_status_and_not_with_the_body() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let url = format!("http://{}/hook", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = stream.read(&mut [0u8; 4096]);
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000000\r\n\r\n");
+        while stream.write_all(&[b'x'; 4096]).is_ok() {
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+    let started = std::time::Instant::now();
+    let answer = deliver(&url, b"{}", &[], test_seam()).expect("deliver");
+    assert!(answer.is_success());
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
 }
 
 #[test]

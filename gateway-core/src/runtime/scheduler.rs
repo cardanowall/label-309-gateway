@@ -118,8 +118,9 @@ pub fn tick_id(occurrence: DateTime<Utc>) -> String {
 ///
 /// Returns `true` if this caller won the tick (the `cron_tick` row did not yet
 /// exist), `false` if another replica had already claimed the occurrence. The
-/// `cron_tick` insert is what serializes replicas; the enqueue only runs for
-/// the single winner — and even then it is a no-op when the job a previous
+/// `cron_tick` insert is what serializes replicas. The enqueue only runs for
+/// the single winner, in the same transaction, so an occurrence is never marked
+/// as fired without its job. Even then it is a no-op when the job a previous
 /// tick seeded is still alive (see the module docs: a tick is a liveness
 /// guarantee, not a work producer). A self-pacing handler that parks its job
 /// with a long deferral must wake on its own schedule, not once per tick.
@@ -129,13 +130,14 @@ pub async fn try_enqueue_tick(
     occurrence: DateTime<Utc>,
 ) -> Result<bool> {
     let tick = tick_id(occurrence);
+    let mut tx = pool.begin().await?;
     let inserted = sqlx::query(
         "INSERT INTO cw_core.cron_tick (queue, tick_id) VALUES ($1, $2) \
          ON CONFLICT DO NOTHING",
     )
     .bind(&schedule.queue)
     .bind(&tick)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
 
@@ -145,7 +147,7 @@ pub async fn try_enqueue_tick(
     }
 
     enqueue::enqueue_dedupe(
-        pool,
+        &mut *tx,
         &schedule.queue,
         &schedule.payload,
         EnqueueOptions {
@@ -154,6 +156,7 @@ pub async fn try_enqueue_tick(
         },
     )
     .await?;
+    tx.commit().await?;
     Ok(true)
 }
 

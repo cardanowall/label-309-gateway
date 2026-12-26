@@ -49,10 +49,11 @@ no host port, so drive the control plane from inside the network:
 
 ```sh
 export GATEWAY_CONTROL_URL=http://127.0.0.1:8080/control/v1
-export GATEWAY_CONTROL_TOKEN='ctl_…the printed root secret…'
-docker compose exec gateway sh -c \
-  'GATEWAY_CONTROL_URL='"$GATEWAY_CONTROL_URL"' GATEWAY_CONTROL_TOKEN='"$GATEWAY_CONTROL_TOKEN"' \
-   gateway admin wallet register primary addr_test1… preprod'
+# Paste the printed root secret; it is not echoed and stays out of the shell history.
+read -rs GATEWAY_CONTROL_TOKEN && export GATEWAY_CONTROL_TOKEN
+# `-e NAME` hands the value over by name, so that it does not show in `ps`.
+docker compose exec -e GATEWAY_CONTROL_URL -e GATEWAY_CONTROL_TOKEN gateway \
+  gateway admin wallet register primary addr_test1… preprod
 ```
 
 ## Network posture

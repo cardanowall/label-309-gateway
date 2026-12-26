@@ -14,6 +14,7 @@
 
 use std::net::SocketAddr;
 use std::process::Command;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use ans104::{Ans104Signer, ArweaveJwkSigner};
 use chrono::Duration;
@@ -79,7 +80,7 @@ fn config() -> GatewayConfig {
         keyring_passphrase: Zeroizing::new(String::new()),
         http: None,
         storage: None,
-        fx: None,
+        rates: None,
         control: ControlSettings {
             secret_prefix: SECRET_PREFIX.to_string(),
             operator_token_ttl_secs: 3600,
@@ -115,6 +116,7 @@ fn control_state(pool: sqlx::PgPool) -> ControlState {
         },
         vec![ControlWalletKey {
             address: held_wallet_address(),
+            network: Network::Preprod,
             label: "held-wallet".to_string(),
         }],
         vec![ControlFundingKey {
@@ -861,6 +863,34 @@ async fn admin_cli_drives_margin_override_and_source_drain_over_http() {
     .await
     .expect("the CLI-registered source exists");
 
+    // The uploads that draw from it go to another source first.
+    let successor = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO cw_core.storage_funding_source \
+           (id, owner_operator_id, label, backend, arweave_address, key_ref) \
+         SELECT $1, owner_operator_id, 'successor', backend, 'successor', 'successor' \
+         FROM cw_core.storage_funding_source WHERE id = $2",
+    )
+    .bind(successor)
+    .bind(source_id)
+    .execute(&db.pool)
+    .await
+    .expect("seed the successor");
+    let (ok, stdout, stderr) = run_admin(
+        &base_url,
+        &operator_token,
+        &[
+            "storage",
+            "source",
+            "transfer",
+            &source_id.to_string(),
+            &successor.to_string(),
+        ],
+    )
+    .await;
+    assert!(ok, "storage source transfer failed: {stderr}");
+    assert!(stdout.contains("1 grants transferred"), "got: {stdout}");
+
     let (ok, stdout, stderr) = run_admin(
         &base_url,
         &operator_token,
@@ -960,6 +990,27 @@ async fn admin_ui_serves_when_mounted_is_absent_when_not_and_its_api_requires_a_
     server.abort();
 }
 
+/// A command whose answer breaks off has been carried out all the same. It must not look like
+/// a success with a dash where the secret should be.
+#[tokio::test(flavor = "multi_thread")]
+async fn admin_cli_reports_an_answer_that_broke_off() {
+    for (length, body) in [(400, r#"{"credential_id":"#), (17, r#"{"credential_id":"#)] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0_u8; 4096]).await.unwrap();
+            let answer = format!("HTTP/1.1 201 Created\r\ncontent-length: {length}\r\n\r\n{body}");
+            socket.write_all(answer.as_bytes()).await.unwrap();
+        });
+        let (ok, stdout, stderr) =
+            run_admin_env_token(&base_url, "root", &["credential", "rotate-root"]).await;
+        assert!(!ok, "got: {stdout}");
+        assert!(stderr.contains("did what it was asked"), "got: {stderr}");
+        server.await.unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn admin_cli_rotates_the_root_and_revokes_tokens_over_http() {
     let db = TestDb::fresh().await.expect("fresh db");
@@ -1017,6 +1068,18 @@ async fn admin_cli_rotates_the_root_and_revokes_tokens_over_http() {
     let new_root_id: uuid::Uuid = parse_field_line(&stdout, "  credential_id")
         .and_then(|s| s.parse().ok())
         .expect("the successor credential id printed on stdout");
+
+    // The old root works until the successor takes over, which it cannot do for it.
+    let commit = ["credential", "rotate-root-commit"];
+    let (ok, _, stderr) = run_admin_env_token(&base_url, &root.secret, &commit).await;
+    assert!(
+        !ok && stderr.contains("nothing was revoked"),
+        "got: {stderr}"
+    );
+    let (ok, _, stderr) = run_admin_env_token(&base_url, &doomed_token, &["account", "list"]).await;
+    assert!(ok, "the old root's tokens work for now: {stderr}");
+    let (ok, _, stderr) = run_admin_env_token(&base_url, &new_root, &commit).await;
+    assert!(ok, "credential rotate-root-commit failed: {stderr}");
 
     // The old root is dead: it can no longer mint.
     let (ok, _, _) =
@@ -1192,7 +1255,7 @@ async fn control_docs_ui_serves_the_vendored_renderer_offline() {
 /// all. Right after bootstrap the operator holds no accounts and no registered
 /// wallets, so both list commands render their empty notice on stdout.
 #[tokio::test(flavor = "multi_thread")]
-async fn admin_cli_empty_lists_print_a_notice_not_a_blank() {
+async fn admin_cli_lists_print_every_row_or_a_notice() {
     let db = TestDb::fresh().await.expect("fresh db");
     bootstrap::run(
         &db.pool,
@@ -1235,6 +1298,29 @@ async fn admin_cli_empty_lists_print_a_notice_not_a_blank() {
         "no wallets",
         "an empty wallet list prints the notice, got: {stdout:?}"
     );
+
+    // More accounts than the control plane has on a page: the list has them all.
+    sqlx::query(
+        "WITH ids AS MATERIALIZED (SELECT gen_random_uuid() AS id FROM generate_series(1, 230)), \
+              anchors AS (INSERT INTO cw_api.account (id) SELECT id FROM ids) \
+         INSERT INTO cw_core.account_detail (account_id, operator_id) SELECT id, $1 FROM ids",
+    )
+    .bind(operator_id)
+    .execute(&db.pool)
+    .await
+    .expect("seed accounts");
+    let (ok, stdout, stderr) = run_admin(&base_url, &operator_token, &["account", "list"]).await;
+    assert!(ok, "account list failed: {stderr}");
+    let listed: std::collections::HashSet<&str> = stdout.lines().collect();
+    assert_eq!((stdout.lines().count(), listed.len()), (230, 230));
+
+    // And no more than was asked for of one that is cut on purpose.
+    let mint = ["token", "mint", "operator"];
+    assert!(run_admin(&base_url, &root.secret, &mint).await.0);
+    let (ok, stdout, stderr) = run_admin(&base_url, &operator_token, &["audit", "tail", "1"]).await;
+    assert!(ok, "audit tail failed: {stderr}");
+    assert_eq!(stdout.lines().count(), 1);
+    assert!(stdout.contains("token"), "the last thing done: {stdout:?}");
 
     server.abort();
 }

@@ -15,7 +15,6 @@
 use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use age::secrecy::SecretString;
 use ans104::{Ans104Signer, ArweaveJwkSigner, Tag};
@@ -25,11 +24,9 @@ use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use gateway_core::storage::{
     ArLocalBackend, AuthorizedFunding, DataItemStatus, StorageBackendExt, StorageError,
-    TurboBackend,
 };
 use gateway_core::wallet::config::Network;
 use gateway_core::wallet::keyring::{arweave_address, unlock, UnlockedKeyring};
-use rust_decimal::Decimal;
 use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
@@ -265,6 +262,38 @@ async fn retry_resolves_to_the_same_inner_uri() {
     );
 }
 
+/// The emulator refuses content above its limit with a 400 or a 413. That is its last word on
+/// the item, unlike an answer that says something about the emulator.
+#[tokio::test]
+async fn only_an_answer_about_the_content_refuses_it_for_good() {
+    let (envelope, owner, staged) = sign_inner_item(b"content");
+    for (status, for_good) in [(400, true), (413, true), (429, false), (500, false)] {
+        let answer = StatusCode::from_u16(status).expect("status");
+        let app = Router::new()
+            .route("/mint/{address}/{balance}", get(|| async {}))
+            .route("/tx", post(move || async move { answer }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let backend = ArLocalBackend::new(format!("http://{addr}"), false, fixture_keyring())
+            .expect("arlocal backend (dev)");
+        let error = backend
+            .upload(&fixture_funding(), &envelope, &owner, staged.path())
+            .await
+            .expect_err("refused");
+        assert_eq!(
+            matches!(error, StorageError::Rejected(_)),
+            for_good,
+            "{status}"
+        );
+        assert_eq!(
+            matches!(error, StorageError::Unavailable(_)),
+            !for_good,
+            "{status}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn upload_surfaces_a_missing_funding_key_as_misconfigured() {
     // A funding capability the keyring cannot back (a different address) must fail
@@ -351,81 +380,6 @@ async fn lookup_maps_transport_error_to_unavailable() {
         .await
         .expect("lookup returns a status, never errors on transport failure");
     assert_eq!(status, DataItemStatus::Unavailable);
-}
-
-// ---------------------------------------------------------------------------
-// The Turbo backend's client-level upload timeout — the direct regression guard
-// for STORAGE-01.
-//
-// This drives TurboBackend::upload DIRECTLY (no route, no outer
-// tokio::time::timeout), which is the exact shape the singleton crash-recovery
-// sweep uses. If the upload client were ever built without a timeout, this test
-// hangs past its outer guard and FAILS, so it genuinely proves the client-level
-// deadline rather than an outer wrapper.
-// ---------------------------------------------------------------------------
-
-/// A Turbo upload stand-in that accepts `POST /v1/tx/arweave` and then NEVER
-/// answers, holding the request open far past any reasonable deadline so only a
-/// client-level timeout breaks the wait. Returns the base URL.
-async fn serve_stalling_turbo() -> String {
-    async fn stall(_body: axum::body::Bytes) -> StatusCode {
-        // Hold the connection open without responding. A timeout-less client waits
-        // here forever; a client with a deadline aborts.
-        tokio::time::sleep(Duration::from_secs(3600)).await;
-        StatusCode::OK
-    }
-    let app = Router::new().route("/v1/tx/arweave", post(stall));
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind stall");
-    let addr = listener.local_addr().expect("addr");
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.expect("serve stall");
-    });
-    format!("http://{addr}")
-}
-
-/// A lazy pool to an unreachable URL: TurboBackend::upload never queries the pool
-/// (only `affords` does), so the upload path needs no live database and this test
-/// stays DB-free.
-fn idle_pool() -> sqlx::PgPool {
-    sqlx::PgPool::connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
-        .expect("a lazy pool builds without connecting")
-}
-
-#[tokio::test]
-async fn turbo_upload_aborts_on_the_client_timeout_against_a_stalling_provider() {
-    let upstream = serve_stalling_turbo().await;
-    // A 2-second upload timeout baked into the client; the gateway URL is unused on
-    // the upload path.
-    let upload_timeout = Duration::from_secs(2);
-    let backend = TurboBackend::new(
-        idle_pool(),
-        &upstream,
-        "http://gateway.invalid",
-        Decimal::ZERO,
-        upload_timeout,
-    );
-
-    let payload = b"stall-probe content".to_vec();
-    let (envelope, owner, staged) = sign_inner_item(&payload);
-    let funding = fixture_funding();
-
-    // The outer guard is far above the 2s client timeout but far below "hangs
-    // forever". If the upload client had no timeout, this guard would trip (the call
-    // would still be parked in the stalled POST) and `expect` would panic — that is
-    // the regression this test catches.
-    let result = tokio::time::timeout(
-        Duration::from_secs(20),
-        backend.upload(&funding, &envelope, &owner, staged.path()),
-    )
-    .await
-    .expect("the upload aborts on the client-level timeout, not a hang");
-
-    // The aborted POST surfaces as the ambiguous Unavailable (the bytes may or may
-    // not have landed), which the recovery path leaves reserved for a later pass.
-    match result {
-        Err(StorageError::Unavailable(_)) => {}
-        other => panic!("expected an Unavailable timeout abort, got {other:?}"),
-    }
 }
 
 // ---------------------------------------------------------------------------

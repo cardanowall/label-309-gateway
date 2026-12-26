@@ -17,6 +17,7 @@
 
 #![cfg(feature = "pg-tests")]
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
@@ -29,11 +30,11 @@ use gateway_core::chain::gateway::{
 use gateway_core::chain::params::Network as ChainNetwork;
 use gateway_core::chain::submit::{
     ForcedInput, SplitResumeJob, SubmitError, SubmitHandler, SubmitJob, SubmitOutcome,
-    INDEXER_ABSENCE_HORIZON, SUBMIT_MAX_ATTEMPTS, SUBMIT_QUEUE,
+    SPLIT_GIVE_UP_AFTER, SUBMIT_QUEUE,
 };
 use gateway_core::runtime::claim::{self};
 use gateway_core::runtime::enqueue::{enqueue, EnqueueOptions};
-use gateway_core::runtime::{JobContext, JobHandler, JobOutcome, JobState};
+use gateway_core::runtime::{JobContext, JobHandler, JobOutcome, JobState, Runtime};
 use gateway_core::testsupport::TestDb;
 use gateway_core::wallet::config::{LovelaceBand, Network, WalletConfig};
 use gateway_core::wallet::keyring::{derive_enterprise_address, unlock, UnlockedKeyring};
@@ -64,48 +65,20 @@ enum SubmitMode {
     Exhausted,
     /// Report a DETERMINISTIC node rejection: the node returned a 400/422 carrying
     /// a ledger validation error body, which the submit path classifies as a typed
-    /// `NodeReject`. The classifier abandons the recorded attempt with its inputs
-    /// restored only when the confirmation lookup also proves the attempt's own
-    /// transaction absent from chain (the gateway's `ConfirmationsMode`) and, on
-    /// a resume re-broadcast, the attempt has outlived the indexer-lag horizon.
+    /// `NodeReject`.
     NodeReject,
     /// Report a TRANSIENT HTTP failure (a 5xx the failover wrapper retries, or a
     /// provider-side 401/403/404 misconfig). The classifier leaves the recorded
     /// attempt in-flight, never abandons — a provider failure must not permanently
     /// fail a well-formed transaction.
     TransientHttp,
-    /// Report a provider-side HTTP 404 (a routing/auth misconfig). Under the GC-2
-    /// classification this is TRANSIENT, not a ledger reject, so it must never
-    /// abandon+refund a well-formed transaction.
+    /// Report a provider-side HTTP 404 (a routing/auth misconfig). This is TRANSIENT,
+    /// not a ledger reject, so it must never abandon+refund a well-formed transaction.
     ProviderMisconfig404,
-}
-
-/// How the test gateway answers the confirmation lookup the deterministic-reject
-/// classifier gates its abandon-with-restore on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConfirmationsMode {
-    /// Every hash is reported AFFIRMATIVELY not on chain (the default): a
-    /// rejected body is proven absent, so the classifier may abandon and refund.
-    NotOnChain,
-    /// Every hash is reported ON CHAIN with real coordinates, modelling an
-    /// attempt whose earlier "failed" broadcast actually reached a relay and
-    /// confirmed — the self-landed case a re-broadcast reject must never refund.
-    OnChain,
-    /// Every hash is reported with a POSITIVE but incomplete signal (a status
-    /// count whose detail row lagged — no coordinates): exactly the shape a
-    /// just-confirmed transaction produces while the provider is mid-hydration.
-    /// The classifier must treat it like a failed lookup, never as absence.
-    Inconclusive,
-    /// The lookup itself fails (provider down / rate-limited): the other
-    /// inconclusive case, from which the classifier must never abandon or refund.
-    LookupFails,
 }
 
 struct TestGateway {
     mode: SubmitMode,
-    /// How confirmation lookups answer, so a test can stage the self-landed and
-    /// inconclusive-lookup reject paths.
-    confirmations: ConfirmationsMode,
     /// The instant the storm cooldown lifts, carried in the typed storm error.
     cooldown_until: chrono::DateTime<chrono::Utc>,
     /// How many submits were attempted, so a test can assert the gateway was hit.
@@ -113,20 +86,18 @@ struct TestGateway {
     /// The exact bytes of the last accepted submit, so a test can assert a retry
     /// re-broadcast the SAME recorded transaction rather than building a fresh one.
     last_submitted: std::sync::Mutex<Option<Vec<u8>>>,
+    /// What happens elsewhere while the next submit is under way.
+    meanwhile: std::sync::Mutex<Option<(sqlx::PgPool, &'static str)>>,
 }
 
 impl TestGateway {
     fn new(mode: SubmitMode) -> Self {
-        Self::with_confirmations(mode, ConfirmationsMode::NotOnChain)
-    }
-
-    fn with_confirmations(mode: SubmitMode, confirmations: ConfirmationsMode) -> Self {
         Self {
             mode,
-            confirmations,
             cooldown_until: chrono::Utc::now() + chrono::Duration::seconds(300),
             submits: AtomicU32::new(0),
             last_submitted: std::sync::Mutex::new(None),
+            meanwhile: std::sync::Mutex::new(None),
         }
     }
 }
@@ -135,6 +106,10 @@ impl ChainGateway for TestGateway {
     async fn submit_tx(&self, signed_tx: &[u8]) -> gateway_core::Result<[u8; 32]> {
         self.submits.fetch_add(1, Ordering::SeqCst);
         *self.last_submitted.lock().unwrap() = Some(signed_tx.to_vec());
+        let meanwhile = self.meanwhile.lock().unwrap().take();
+        if let Some((pool, sql)) = meanwhile {
+            sqlx::raw_sql(sql).execute(&pool).await?;
+        }
         match self.mode {
             SubmitMode::Accept => Ok(body_hash_of(signed_tx)),
             SubmitMode::Cooldown => Err(gateway_core::Error::ChainRateLimitStorm {
@@ -155,7 +130,7 @@ impl ChainGateway for TestGateway {
                 gateway_core::chain::gateway::ChainErrorClass::Http { status: 503 },
                 "provider temporarily unavailable",
             )),
-            // A provider-side 404 (routing/auth misconfig): transient under GC-2,
+            // A provider-side 404 (routing/auth misconfig): transient,
             // NEVER a ledger reject — must not abandon+refund a well-formed tx.
             SubmitMode::ProviderMisconfig404 => Err(gateway_core::chain::gateway::chain_error(
                 gateway_core::chain::gateway::ChainErrorClass::Http { status: 404 },
@@ -168,27 +143,13 @@ impl ChainGateway for TestGateway {
         &self,
         tx_hashes: &[[u8; 32]],
     ) -> gateway_core::Result<TxConfirmationMap> {
-        match self.confirmations {
-            ConfirmationsMode::NotOnChain => Ok(tx_hashes
-                .iter()
-                .map(|h| (*h, TxConfirmation::not_on_chain()))
-                .collect()),
-            ConfirmationsMode::OnChain => Ok(tx_hashes
-                .iter()
-                .map(|h| (*h, TxConfirmation::on_chain(2, 100, chrono::Utc::now())))
-                .collect()),
-            ConfirmationsMode::Inconclusive => Ok(tx_hashes
-                .iter()
-                .map(|h| (*h, TxConfirmation::inconclusive()))
-                .collect()),
-            ConfirmationsMode::LookupFails => Err(gateway_core::Error::ChainProvider(
-                "confirmation lookup unavailable".to_string(),
-            )),
-        }
+        unreachable!(
+            "the submit path leaves the chain to the confirm loop, asked for {tx_hashes:?}"
+        )
     }
 
-    async fn get_block_info(&self, _block_height: u64) -> gateway_core::Result<Option<BlockInfo>> {
-        Ok(None)
+    async fn get_block_info(&self, _block_height: u64) -> gateway_core::Result<BlockInfo> {
+        unreachable!("nothing here reads a block")
     }
 
     async fn get_tip(&self) -> gateway_core::Result<ChainTip> {
@@ -205,24 +166,13 @@ impl ChainGateway for TestGateway {
         Ok(TxCborMap::new())
     }
 
-    async fn fetch_label309_records_since(
+    async fn fetch_label309_page(
         &self,
-        _after_block_height: u64,
-        _exclude_tx_hashes: &[[u8; 32]],
-        _tip_block_height: u64,
-        _max_records: u32,
-    ) -> gateway_core::Result<gateway_core::chain::gateway::Label309RecordsResult> {
-        Ok(gateway_core::chain::gateway::Label309RecordsResult::default())
-    }
-
-    async fn fetch_label309_records_since_alternate(
-        &self,
-        _after_block_height: u64,
-        _exclude_tx_hashes: &[[u8; 32]],
-        _tip_block_height: u64,
-        _max_records: u32,
-    ) -> gateway_core::Result<gateway_core::chain::gateway::Label309RecordsResult> {
-        Ok(gateway_core::chain::gateway::Label309RecordsResult::default())
+        _after: u64,
+        _up_to: u64,
+        _max_records: usize,
+    ) -> gateway_core::Result<gateway_core::chain::gateway::Label309Page> {
+        unreachable!("nothing here scans the chain")
     }
 }
 
@@ -240,6 +190,9 @@ impl SharedGateway {
     fn submits(&self) -> u32 {
         self.0.submits.load(Ordering::SeqCst)
     }
+    fn meanwhile(&self, pool: &sqlx::PgPool, sql: &'static str) {
+        *self.0.meanwhile.lock().unwrap() = Some((pool.clone(), sql));
+    }
     fn last_submitted(&self) -> Option<Vec<u8>> {
         self.0.last_submitted.lock().unwrap().clone()
     }
@@ -255,7 +208,7 @@ impl ChainGateway for SharedGateway {
     ) -> gateway_core::Result<TxConfirmationMap> {
         self.0.get_tx_confirmations(tx_hashes).await
     }
-    async fn get_block_info(&self, block_height: u64) -> gateway_core::Result<Option<BlockInfo>> {
+    async fn get_block_info(&self, block_height: u64) -> gateway_core::Result<BlockInfo> {
         self.0.get_block_info(block_height).await
     }
     async fn get_tip(&self) -> gateway_core::Result<ChainTip> {
@@ -267,37 +220,13 @@ impl ChainGateway for SharedGateway {
     ) -> gateway_core::Result<TxCborMap> {
         self.0.fetch_tx_cbor_by_hashes(tx_hashes).await
     }
-    async fn fetch_label309_records_since(
+    async fn fetch_label309_page(
         &self,
-        after_block_height: u64,
-        exclude_tx_hashes: &[[u8; 32]],
-        tip_block_height: u64,
-        max_records: u32,
-    ) -> gateway_core::Result<gateway_core::chain::gateway::Label309RecordsResult> {
-        self.0
-            .fetch_label309_records_since(
-                after_block_height,
-                exclude_tx_hashes,
-                tip_block_height,
-                max_records,
-            )
-            .await
-    }
-    async fn fetch_label309_records_since_alternate(
-        &self,
-        after_block_height: u64,
-        exclude_tx_hashes: &[[u8; 32]],
-        tip_block_height: u64,
-        max_records: u32,
-    ) -> gateway_core::Result<gateway_core::chain::gateway::Label309RecordsResult> {
-        self.0
-            .fetch_label309_records_since_alternate(
-                after_block_height,
-                exclude_tx_hashes,
-                tip_block_height,
-                max_records,
-            )
-            .await
+        after: u64,
+        up_to: u64,
+        max_records: usize,
+    ) -> gateway_core::Result<gateway_core::chain::gateway::Label309Page> {
+        self.0.fetch_label309_page(after, up_to, max_records).await
     }
 }
 
@@ -350,12 +279,12 @@ impl ChainGateway for StormThenAcceptGateway {
     ) -> gateway_core::Result<TxConfirmationMap> {
         Ok(tx_hashes
             .iter()
-            .map(|h| (*h, TxConfirmation::not_on_chain()))
+            .map(|h| (*h, TxConfirmation::NotOnChain))
             .collect())
     }
 
-    async fn get_block_info(&self, _block_height: u64) -> gateway_core::Result<Option<BlockInfo>> {
-        Ok(None)
+    async fn get_block_info(&self, _block_height: u64) -> gateway_core::Result<BlockInfo> {
+        unreachable!("nothing here reads a block")
     }
 
     async fn get_tip(&self) -> gateway_core::Result<ChainTip> {
@@ -372,24 +301,13 @@ impl ChainGateway for StormThenAcceptGateway {
         Ok(TxCborMap::new())
     }
 
-    async fn fetch_label309_records_since(
+    async fn fetch_label309_page(
         &self,
-        _after_block_height: u64,
-        _exclude_tx_hashes: &[[u8; 32]],
-        _tip_block_height: u64,
-        _max_records: u32,
-    ) -> gateway_core::Result<gateway_core::chain::gateway::Label309RecordsResult> {
-        Ok(gateway_core::chain::gateway::Label309RecordsResult::default())
-    }
-
-    async fn fetch_label309_records_since_alternate(
-        &self,
-        _after_block_height: u64,
-        _exclude_tx_hashes: &[[u8; 32]],
-        _tip_block_height: u64,
-        _max_records: u32,
-    ) -> gateway_core::Result<gateway_core::chain::gateway::Label309RecordsResult> {
-        Ok(gateway_core::chain::gateway::Label309RecordsResult::default())
+        _after: u64,
+        _up_to: u64,
+        _max_records: usize,
+    ) -> gateway_core::Result<gateway_core::chain::gateway::Label309Page> {
+        unreachable!("nothing here scans the chain")
     }
 }
 
@@ -563,6 +481,8 @@ async fn register_queue_policies(pool: &sqlx::PgPool) {
     for policy in [
         gateway_core::chain::submit::submit_policy(),
         gateway_core::chain::confirm::confirm_policy(),
+        gateway_core::chain::params::params_populate_policy(),
+        gateway_core::wallet::replenish::replenish_policy(),
     ] {
         gateway_core::runtime::policy::reconcile(pool, &policy)
             .await
@@ -572,20 +492,9 @@ async fn register_queue_policies(pool: &sqlx::PgPool) {
 
 /// A handler over the test gateway in a given submit mode.
 fn handler(pool: &sqlx::PgPool, wallet: &Wallet, mode: SubmitMode) -> SubmitHandler<TestGateway> {
-    handler_with_confirmations(pool, wallet, mode, ConfirmationsMode::NotOnChain)
-}
-
-/// A handler over the test gateway with an explicit confirmation-lookup answer,
-/// for staging the self-landed and inconclusive-lookup deterministic-reject paths.
-fn handler_with_confirmations(
-    pool: &sqlx::PgPool,
-    wallet: &Wallet,
-    mode: SubmitMode,
-    confirmations: ConfirmationsMode,
-) -> SubmitHandler<TestGateway> {
     SubmitHandler::new(
         pool.clone(),
-        TestGateway::with_confirmations(mode, confirmations),
+        TestGateway::new(mode),
         config(),
         wallet.keyring.clone(),
     )
@@ -780,17 +689,15 @@ async fn current_attempt_id(pool: &sqlx::PgPool, record_id: Uuid) -> Option<Uuid
     .expect("read current_attempt_id")
 }
 
-/// Backdate an attempt's `created_at` past the indexer-lag horizon, so the
-/// age-gated absence corroboration reads the attempt as old enough that a
-/// self-landed transaction would have been indexed by now.
-async fn backdate_attempt_past_absence_horizon(pool: &sqlx::PgPool, attempt_id: Uuid) {
+/// Shift an attempt into the past.
+async fn make_attempt_older(pool: &sqlx::PgPool, attempt_id: Uuid, by: chrono::Duration) {
     sqlx::query(
-        "UPDATE cw_core.chain_attempt \
-         SET created_at = created_at - make_interval(secs => $2) \
+        "UPDATE cw_core.chain_attempt SET created_at = created_at - $2, \
+             updated_at = updated_at - $2 \
          WHERE id = $1",
     )
     .bind(attempt_id)
-    .bind(INDEXER_ABSENCE_HORIZON.as_secs_f64() + 60.0)
+    .bind(by)
     .execute(pool)
     .await
     .expect("backdate attempt");
@@ -937,7 +844,7 @@ async fn submit_refuses_a_wallet_the_principal_cannot_spend() {
         matches!(
             outcome,
             SubmitOutcome::Failed {
-                error: SubmitError::WalletLockContention
+                error: SubmitError::NoWalletReady
             }
         ),
         "a non-entitled principal must not sign; got {outcome:?}"
@@ -1359,69 +1266,174 @@ async fn a_terminal_arm_writes_exactly_one_refund_even_when_it_converges_twice()
 }
 
 // ---------------------------------------------------------------------------
-// Wallet lock contention: a held per-wallet lock makes the submit retryable.
+// Choosing a wallet, and waiting for one.
 // ---------------------------------------------------------------------------
 
+/// A second wallet of the same operator, holding one canonical output.
+async fn seed_second_wallet(pool: &sqlx::PgPool, operator_id: Uuid, byte: u8) -> (Uuid, Wallet) {
+    let wallet = wallet_from_seed([byte; 32]);
+    let wallet_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO cw_core.operator_wallet \
+           (id, registrar_operator_id, label, address, network, status) \
+         VALUES ($1, $2, 'second', $3, 'preprod', 'active')",
+    )
+    .bind(wallet_id)
+    .bind(operator_id)
+    .bind(&wallet.address)
+    .execute(pool)
+    .await
+    .expect("insert wallet");
+    seed_canonical_utxo(pool, wallet_id, byte, 0, band().mid as i64).await;
+    (wallet_id, wallet)
+}
+
+/// A batch many times larger than the number of wallets is a queue, not a failure:
+/// every record is sent, however many of them wait for the one wallet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_burst_on_one_wallet_is_sent_in_full() {
+    const RECORDS: u8 = 50;
+    let db = TestDb::fresh().await.expect("test database");
+    let pool = db.pool_with(32).await.expect("sized pool");
+    let wallet = wallet_from_seed([60u8; 32]);
+    let (operator_id, wallet_id) = seed_operator_and_wallet(&pool, &wallet.address, "active").await;
+    seed_protocol_params(&pool, 16384).await;
+    let runtime = Arc::new(
+        Runtime::builder(pool.clone())
+            .worker_id("burst")
+            .queue_policy(gateway_core::chain::submit::submit_policy())
+            .queue_policy(gateway_core::chain::confirm::confirm_policy())
+            .handler(SUBMIT_QUEUE, handler(&pool, &wallet, SubmitMode::Accept))
+            .poll_interval(std::time::Duration::from_millis(50))
+            .build()
+            .await
+            .expect("build runtime"),
+    );
+    for byte in 0..RECORDS {
+        seed_canonical_utxo(&pool, wallet_id, 0x80 + byte, 0, band().mid as i64).await;
+        let record_id = seed_record(&pool, operator_id, &[byte; 40], None).await;
+        let job = SubmitJob {
+            request_id: "req-1".to_string(),
+            record_id,
+            replacement_for: None,
+            forced_inputs: Vec::new(),
+        };
+        enqueue(&pool, SUBMIT_QUEUE, &job, EnqueueOptions::default())
+            .await
+            .expect("enqueue");
+    }
+
+    let run = tokio::spawn({
+        let runtime = runtime.clone();
+        async move { runtime.run().await }
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+    let mut submitted = 0i64;
+    while submitted < i64::from(RECORDS) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        submitted = sqlx::query_scalar(
+            "SELECT count(*) FROM cw_core.poe_record WHERE status = 'submitted'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("count submitted");
+    }
+    runtime.shutdown();
+    let _ = run.await;
+
+    assert_eq!(submitted, i64::from(RECORDS));
+}
+
+/// A busy or empty wallet does not hold a record while another one could send it.
 #[tokio::test]
-async fn a_locked_wallet_yields_a_retryable_contention() {
+async fn a_record_goes_to_a_wallet_that_can_take_it() {
     let db = TestDb::fresh().await.expect("test database");
     register_queue_policies(&db.pool).await;
-    let wallet = wallet_from_seed([6u8; 32]);
+    let first = wallet_from_seed([6u8; 32]);
+    let (operator_id, first_id) =
+        seed_operator_and_wallet(&db.pool, &first.address, "active").await;
+    seed_protocol_params(&db.pool, 16384).await;
+    let (second_id, second) = seed_second_wallet(&db.pool, operator_id, 0x67).await;
+    let handler = handler(&db.pool, &second, SubmitMode::Accept);
+
+    // Empty, although an earlier try bound the record to it.
+    let record_id = seed_record(&db.pool, operator_id, b"first-empty", Some(first_id)).await;
+    let outcome = deliver(&handler, record_id).await;
+    assert!(matches!(outcome, JobOutcome::Complete), "got {outcome:?}");
+    assert_eq!(read_record(&db.pool, record_id).await.3, Some(second_id));
+
+    // Better stocked, and so the first choice, but busy.
+    for byte in 0x70..0x73 {
+        seed_canonical_utxo(&db.pool, first_id, byte, 0, band().mid as i64).await;
+    }
+    seed_canonical_utxo(&db.pool, second_id, 0x74, 0, band().mid as i64).await;
+    let _held = gateway_core::wallet::pool::lock_wallet(&db.pool, first_id)
+        .await
+        .expect("hold the first wallet");
+    let record_id = seed_record(&db.pool, operator_id, b"first-busy", None).await;
+    let outcome = deliver(&handler, record_id).await;
+    assert!(matches!(outcome, JobOutcome::Complete), "got {outcome:?}");
+    assert_eq!(read_record(&db.pool, record_id).await.3, Some(second_id));
+}
+
+/// With no wallet to take it, a record waits without using up the job's attempts, and
+/// after an hour it is refunded, once.
+#[tokio::test]
+async fn a_record_no_wallet_can_take_waits_and_is_then_refunded_once() {
+    let db = TestDb::fresh().await.expect("test database");
+    register_queue_policies(&db.pool).await;
+    let wallet = wallet_from_seed([59u8; 32]);
+    let (operator_id, _) = seed_operator_and_wallet(&db.pool, &wallet.address, "active").await;
+    seed_protocol_params(&db.pool, 16384).await;
+    let record_id = seed_record(&db.pool, operator_id, b"no-funds", None).await;
+    let handler = handler(&db.pool, &wallet, SubmitMode::Accept);
+    let recorded_ago = |age: &'static str| {
+        sqlx::query("UPDATE cw_core.poe_record SET created_at = now() - $1::text::interval")
+            .bind(age)
+            .execute(&db.pool)
+    };
+
+    recorded_ago("50 minutes").await.expect("age the record");
+    let outcome = deliver(&handler, record_id).await;
+    assert!(
+        matches!(outcome, JobOutcome::Defer { .. }),
+        "got {outcome:?}"
+    );
+    assert_eq!(read_record(&db.pool, record_id).await.0, "submitting");
+
+    recorded_ago("61 minutes").await.expect("age the record");
+    for _ in 0..2 {
+        let outcome = deliver(&handler, record_id).await;
+        assert!(matches!(outcome, JobOutcome::Complete), "got {outcome:?}");
+    }
+    assert_eq!(
+        read_record(&db.pool, record_id).await.0,
+        "permanent_failure"
+    );
+    assert_eq!(count_refunds(&db.pool, record_id).await, 1);
+}
+
+/// A transaction already recorded is sent from the wallet it spends, whatever became
+/// of that wallet since.
+#[tokio::test]
+async fn a_recorded_transaction_is_sent_although_its_wallet_is_draining() {
+    let db = TestDb::fresh().await.expect("test database");
+    register_queue_policies(&db.pool).await;
+    let wallet = wallet_from_seed([61u8; 32]);
     let (operator_id, wallet_id) =
         seed_operator_and_wallet(&db.pool, &wallet.address, "active").await;
-    seed_canonical_utxo(&db.pool, wallet_id, 0x66, 0, band().mid as i64).await;
+    seed_canonical_utxo(&db.pool, wallet_id, 0x7A, 0, band().mid as i64).await;
     seed_protocol_params(&db.pool, 16384).await;
-    let record_id = seed_record(&db.pool, operator_id, b"contended-record", Some(wallet_id)).await;
+    let record_id = seed_record(&db.pool, operator_id, b"draining", None).await;
+    let unsent = handler(&db.pool, &wallet, SubmitMode::TransientHttp);
+    deliver(&unsent, record_id).await;
+    let status = current_attempt_status(&db.pool, record_id).await;
+    assert_eq!(status.as_deref(), Some("recorded"));
+    set_wallet_status(&db.pool, wallet_id, "draining").await;
 
-    // Hold the wallet's advisory lock so the submit cannot take it.
-    let held = gateway_core::wallet::pool::lock_wallet(&db.pool, wallet_id)
-        .await
-        .expect("hold the wallet lock");
+    deliver(&handler(&db.pool, &wallet, SubmitMode::Accept), record_id).await;
 
-    let handler = handler(&db.pool, &wallet, SubmitMode::Accept);
-    let job = SubmitJob {
-        request_id: "req-1".to_string(),
-        record_id,
-        replacement_for: None,
-        forced_inputs: Vec::new(),
-    };
-    let outcome = handler.submit_once(&job, 1).await.expect("submit once");
-    assert!(
-        matches!(
-            outcome,
-            SubmitOutcome::Failed {
-                error: SubmitError::WalletLockContention
-            }
-        ),
-        "a locked wallet yields lock contention, got {outcome:?}"
-    );
-
-    // On a NON-final attempt the handler maps contention to a retry (Fail), not a
-    // refund: another worker holds the wallet, so a requeue lets a later attempt
-    // proceed once the lock frees. (The final-attempt terminal refund that prevents a
-    // charged publish from stranding is covered by
-    // `a_final_wallet_contention_refunds_a_charged_first_submit_instead_of_stranding_it`.)
-    let ctx = JobContext {
-        job_id: Uuid::now_v7(),
-        queue: SUBMIT_QUEUE.to_string(),
-        payload: serde_json::to_value(&job).unwrap(),
-        attempt: 1,
-        is_final_attempt: false,
-        defer_count: 0,
-    };
-    let job_outcome = handler.handle(ctx).await;
-    assert!(
-        matches!(job_outcome, JobOutcome::Fail { .. }),
-        "a non-final contention retries (never refunds), got {job_outcome:?}"
-    );
-    let (status, ..) = read_record(&db.pool, record_id).await;
-    assert_eq!(
-        status, "submitting",
-        "a non-final contention never flips the record"
-    );
-    assert_eq!(count_refunds(&db.pool, record_id).await, 0);
-
-    held.release().await.expect("release the wallet lock");
+    assert_eq!(read_record(&db.pool, record_id).await.0, "submitted");
 }
 
 // ---------------------------------------------------------------------------
@@ -1462,117 +1474,234 @@ async fn an_unpinned_record_picks_a_pool_wallet_and_binds_it() {
     );
 }
 
+/// Instances may hold different keys. One goes by the wallets it can sign for, however
+/// well stocked another's is.
+#[tokio::test]
+async fn a_wallet_whose_key_is_elsewhere_does_not_stand_in_the_way() {
+    let db = TestDb::fresh().await.expect("test database");
+    register_queue_policies(&db.pool).await;
+    let ours = wallet_from_seed([71u8; 32]);
+    let (operator_id, our_wallet) =
+        seed_operator_and_wallet(&db.pool, &ours.address, "active").await;
+    let (other_wallet, _) = seed_second_wallet(&db.pool, operator_id, 72).await;
+    seed_canonical_utxo(&db.pool, our_wallet, 0x7C, 0, band().mid as i64).await;
+    for index in 0..2 {
+        seed_canonical_utxo(&db.pool, other_wallet, 0x7D, index, band().mid as i64).await;
+    }
+    seed_protocol_params(&db.pool, 16384).await;
+    let record_id = seed_record(&db.pool, operator_id, b"two-wallets", None).await;
+
+    deliver(&handler(&db.pool, &ours, SubmitMode::Accept), record_id).await;
+
+    let (status, _, _, bound_wallet) = read_record(&db.pool, record_id).await;
+    assert_eq!(status, "submitted");
+    assert_eq!(bound_wallet, Some(our_wallet));
+}
+
 // ---------------------------------------------------------------------------
 // Replacement path: a cancelling replacement re-leases a rolled-back input and
 // spends it alongside a fresh canonical input.
 // ---------------------------------------------------------------------------
 
+/// The inputs a recorded transaction really spends, read from its signed bytes.
+async fn signed_inputs(pool: &sqlx::PgPool, tx_hash: [u8; 32]) -> BTreeSet<([u8; 32], u32)> {
+    let signed: Vec<u8> =
+        sqlx::query_scalar("SELECT signed_tx FROM cw_core.chain_attempt WHERE tx_hash = $1")
+            .bind(tx_hash.as_slice())
+            .fetch_one(pool)
+            .await
+            .expect("the transaction is recorded");
+    let tx = ConwayTx::decode_fragment(&signed).expect("decode signed tx");
+    tx.transaction_body
+        .inputs
+        .iter()
+        .map(|input| (*input.transaction_id, input.index as u32))
+        .collect()
+}
+
+/// The original's input alone would pay for the replacement, and the replacement would
+/// then be the original over again, byte for byte.
 #[tokio::test]
-async fn a_cancelling_replacement_spends_a_rolled_back_input() {
+async fn a_cancelling_replacement_is_another_transaction_on_the_same_input() {
     let db = TestDb::fresh().await.expect("test database");
     register_queue_policies(&db.pool).await;
     let wallet = wallet_from_seed([8u8; 32]);
     let (operator_id, wallet_id) =
         seed_operator_and_wallet(&db.pool, &wallet.address, "active").await;
-    // A fresh canonical input for the replacement to draw on.
-    let (fresh_hash, fresh_index) =
-        seed_canonical_utxo(&db.pool, wallet_id, 0x88, 0, band().mid as i64).await;
-    // A rolled-back input: a pending_spent row the replacement must re-lease and
-    // spend so the old metadata-only transaction can never land.
-    let rolled_back_hash = [0x99u8; 32];
-    sqlx::query(
-        "INSERT INTO cw_core.wallet_utxo \
-           (wallet_id, tx_hash, output_index, lovelace, state, canonical, source) \
-         VALUES ($1, $2, 0, $3, 'pending_spent', false, 'snapshot')",
-    )
-    .bind(wallet_id)
-    .bind(rolled_back_hash.as_slice())
-    .bind(band().mid as i64)
-    .execute(&db.pool)
-    .await
-    .expect("insert rolled-back input");
-
     seed_protocol_params(&db.pool, 16384).await;
-    // A rollback resubmit's record is `submitted` with cleared coordinates.
-    let record_id = seed_record(
-        &db.pool,
-        operator_id,
-        b"replacement-record",
-        Some(wallet_id),
-    )
-    .await;
-    sqlx::query("UPDATE cw_core.poe_record SET status = 'submitted' WHERE id = $1")
+    let mid = band().mid;
+    let (old_hash, _) = seed_canonical_utxo(&db.pool, wallet_id, 0x99, 0, mid as i64).await;
+    let record_id = seed_record(&db.pool, operator_id, b"to-replace", Some(wallet_id)).await;
+    let handler = handler(&db.pool, &wallet, SubmitMode::Accept);
+    let publish = SubmitJob {
+        request_id: "req-1".to_string(),
+        record_id,
+        replacement_for: None,
+        forced_inputs: vec![],
+    };
+    let SubmitOutcome::Submitted {
+        tx_hash: original_tx,
+        ..
+    } = handler.submit_once(&publish, 1).await.expect("publish")
+    else {
+        panic!("the original must be submitted");
+    };
+    let original_id = current_attempt_id(&db.pool, record_id)
+        .await
+        .expect("the record rides the original");
+
+    // What the confirm authority hands over: the record lets go of the original, which
+    // stays an active broadcaster until the replacement is recorded.
+    sqlx::query("UPDATE cw_core.poe_record SET current_attempt_id = NULL WHERE id = $1")
         .bind(record_id)
         .execute(&db.pool)
         .await
-        .expect("set submitted for replacement");
-
-    // Seed the live ORIGINAL attempt the replacement supersedes: a broadcast publish
-    // attempt for this record whose tx is the rolled-back one (0x99) and which spent
-    // the rolled-back input. The replacement re-spends that input, so the gateway
-    // intersection check passes and the atomic supersede-and-record handoff fires.
-    let (original_id, original_tx) = seed_original_attempt(
-        &db.pool,
-        record_id,
-        wallet_id,
-        0x99,
-        &[(rolled_back_hash, 0, band().mid)],
-    )
-    .await;
-
-    let handler = handler(&db.pool, &wallet, SubmitMode::Accept);
-    let job = SubmitJob {
-        request_id: "req-1".to_string(),
-        record_id,
+        .expect("clear the attempt pointer");
+    let (fresh_hash, _) = seed_canonical_utxo(&db.pool, wallet_id, 0x88, 0, mid as i64).await;
+    let replace = SubmitJob {
         replacement_for: Some(hex::encode(original_tx)),
         forced_inputs: vec![ForcedInput {
-            tx_hash: hex::encode(rolled_back_hash),
+            tx_hash: hex::encode(old_hash),
             index: 0,
-            lovelace: band().mid,
+            lovelace: mid,
         }],
+        ..publish
     };
-    let outcome = handler.submit_once(&job, 1).await.expect("submit once");
-
-    let SubmitOutcome::Submitted { spent_inputs, .. } = outcome else {
+    let outcome = handler.submit_once(&replace, 1).await.expect("replace");
+    let SubmitOutcome::Submitted {
+        tx_hash,
+        spent_inputs,
+        ..
+    } = outcome
+    else {
         panic!("expected a submitted replacement, got {outcome:?}");
     };
-    assert_eq!(
-        spent_inputs.len(),
-        2,
-        "a cancelling replacement spends the fresh input plus the rolled-back one"
-    );
 
-    // Both inputs are now pending_spent: the fresh canonical one and the
-    // re-leased rolled-back one.
-    assert_eq!(
-        utxo_state(&db.pool, wallet_id, fresh_hash, fresh_index).await,
-        Some("pending_spent".to_string()),
-        "the fresh canonical input is spent"
-    );
-    assert_eq!(
-        utxo_state(&db.pool, wallet_id, rolled_back_hash, 0).await,
-        Some("pending_spent".to_string()),
-        "the re-leased rolled-back input is spent by the replacement"
-    );
+    assert_ne!(tx_hash, original_tx);
+    let both = BTreeSet::from([(old_hash, 0), (fresh_hash, 0)]);
+    assert_eq!(signed_inputs(&db.pool, tx_hash).await, both);
+    let accounted: BTreeSet<_> = spent_inputs
+        .iter()
+        .map(|input| (input.tx_hash, input.output_index))
+        .collect();
+    assert_eq!(accounted, both);
+    for hash in [old_hash, fresh_hash] {
+        assert_eq!(
+            utxo_state(&db.pool, wallet_id, hash, 0).await.as_deref(),
+            Some("pending_spent")
+        );
+    }
 
-    // The atomic supersede-and-record handoff superseded the original and linked it
-    // to the replacement, and the record now rides the replacement attempt: at no
-    // instant were two active broadcasters sharing the rolled-back input.
+    // One handoff: the original is superseded, the record rides the replacement.
     assert_eq!(
-        attempt_status(&db.pool, original_id).await,
-        Some("superseded".to_string()),
-        "the original is superseded by the replacement handoff"
+        attempt_status(&db.pool, original_id).await.as_deref(),
+        Some("superseded")
     );
-    let now_riding = current_attempt_id(&db.pool, record_id)
-        .await
-        .expect("the record rides an attempt after the replacement");
     assert_ne!(
-        now_riding, original_id,
-        "the record now rides the replacement, not the superseded original"
+        current_attempt_id(&db.pool, record_id).await,
+        Some(original_id)
     );
-    // Exactly two attempts survive for the record: the superseded original and its
-    // recorded/broadcast replacement, both reconcilable.
     assert_eq!(count_record_attempts(&db.pool, record_id).await, 2);
+}
+
+/// A replacement that cannot be made leaves the original as it was: it can still land, so
+/// the record is not refunded, and rides it again so that it can be replaced later.
+#[tokio::test]
+async fn a_replacement_that_cannot_be_built_hands_the_record_back() {
+    let db = TestDb::fresh().await.expect("test database");
+    register_queue_policies(&db.pool).await;
+    let wallet = wallet_from_seed([8u8; 32]);
+    let (operator_id, wallet_id) =
+        seed_operator_and_wallet(&db.pool, &wallet.address, "active").await;
+    seed_protocol_params(&db.pool, 16384).await;
+    let mid = band().mid;
+    seed_canonical_utxo(&db.pool, wallet_id, 0x99, 0, mid as i64).await;
+    let record_id = seed_record(&db.pool, operator_id, b"to-replace", Some(wallet_id)).await;
+    let handler = handler(&db.pool, &wallet, SubmitMode::Accept);
+    assert!(matches!(
+        deliver(&handler, record_id).await,
+        JobOutcome::Complete
+    ));
+    let original_id = current_attempt_id(&db.pool, record_id)
+        .await
+        .expect("the record rides the original");
+    let original_tx: Vec<u8> =
+        sqlx::query_scalar("SELECT tx_hash FROM cw_core.chain_attempt WHERE id = $1")
+            .bind(original_id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("read the original");
+    seed_canonical_utxo(&db.pool, wallet_id, 0x88, 0, mid as i64).await;
+
+    let not_the_wallets = ForcedInput {
+        tx_hash: hex::encode([0xEE; 32]),
+        index: 0,
+        lovelace: mid,
+    };
+    for forced_inputs in [vec![], vec![not_the_wallets]] {
+        sqlx::query("UPDATE cw_core.poe_record SET current_attempt_id = NULL WHERE id = $1")
+            .bind(record_id)
+            .execute(&db.pool)
+            .await
+            .expect("clear the attempt pointer");
+        let job = SubmitJob {
+            request_id: "req-1".to_string(),
+            record_id,
+            replacement_for: Some(hex::encode(&original_tx)),
+            forced_inputs,
+        };
+        let outcome = handler
+            .handle(JobContext {
+                job_id: Uuid::now_v7(),
+                queue: SUBMIT_QUEUE.to_string(),
+                payload: serde_json::to_value(&job).unwrap(),
+                attempt: 5,
+                is_final_attempt: true,
+                defer_count: 0,
+            })
+            .await;
+        assert!(matches!(outcome, JobOutcome::Complete), "got {outcome:?}");
+        assert_eq!(read_record(&db.pool, record_id).await.0, "submitted");
+        assert_eq!(count_refunds(&db.pool, record_id).await, 0);
+        assert_eq!(
+            current_attempt_id(&db.pool, record_id).await,
+            Some(original_id)
+        );
+    }
+}
+
+/// Two records with the same bytes on the same input make the same transaction. If the
+/// books wrongly offer the input again while the first is live, the second publish has
+/// not been sent, and must not end as if it had.
+#[tokio::test]
+async fn a_transaction_another_record_rides_is_no_lost_race() {
+    let db = TestDb::fresh().await.expect("test database");
+    register_queue_policies(&db.pool).await;
+    let wallet = wallet_from_seed([8u8; 32]);
+    let (operator_id, wallet_id) =
+        seed_operator_and_wallet(&db.pool, &wallet.address, "active").await;
+    seed_protocol_params(&db.pool, 16384).await;
+    seed_canonical_utxo(&db.pool, wallet_id, 0x99, 0, band().mid as i64).await;
+    let handler = handler(&db.pool, &wallet, SubmitMode::Accept);
+    let first = seed_record(&db.pool, operator_id, b"same-bytes", Some(wallet_id)).await;
+    let second = seed_record(&db.pool, operator_id, b"same-bytes", Some(wallet_id)).await;
+
+    assert!(matches!(
+        deliver(&handler, first).await,
+        JobOutcome::Complete
+    ));
+    sqlx::query(
+        "UPDATE cw_core.wallet_utxo SET state = 'available', canonical = true \
+         WHERE state = 'pending_spent'",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("offer the spent input again");
+    let outcome = deliver(&handler, second).await;
+    assert!(
+        matches!(outcome, JobOutcome::Fail { .. }),
+        "got {outcome:?}"
+    );
 }
 
 /// Regression: a cancelling replacement records and supersedes the original even
@@ -2258,7 +2387,7 @@ async fn a_replacement_settles_its_original_wallet_after_grant_revocation_and_dr
         matches!(
             new_spend_outcome,
             SubmitOutcome::Failed {
-                error: SubmitError::WalletLockContention
+                error: SubmitError::NoWalletReady
             }
         ),
         "a NEW spend after revoke+drain resolves to no wallet; got {new_spend_outcome:?}"
@@ -2648,6 +2777,25 @@ async fn a_conflicting_replacement_records_and_broadcasts() {
         "the original is superseded by the conflicting replacement"
     );
     assert_eq!(count_record_attempts(&db.pool, record_id).await, 2);
+
+    // The original lands after all. Sending the replacement once more does not put its
+    // name to the original's block.
+    sqlx::query("UPDATE cw_core.poe_record SET tx_hash = $2, block_height = 100 WHERE id = $1")
+        .bind(record_id)
+        .bind(original_tx.as_slice())
+        .execute(&db.pool)
+        .await
+        .expect("show the original");
+    handler
+        .submit_once(&job, 2)
+        .await
+        .expect("a second delivery");
+    let shown: Vec<u8> = sqlx::query_scalar("SELECT tx_hash FROM cw_core.poe_record WHERE id = $1")
+        .bind(record_id)
+        .fetch_one(&db.pool)
+        .await
+        .expect("read the record");
+    assert_eq!(shown, original_tx);
 }
 
 // ---------------------------------------------------------------------------
@@ -2658,33 +2806,17 @@ async fn a_conflicting_replacement_records_and_broadcasts() {
 // transient (5xx) failure NEVER abandons and leaves the input reserved.
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
-async fn a_deterministic_node_reject_abandons_the_recorded_attempt_and_restores_its_input() {
-    let db = TestDb::fresh().await.expect("test database");
-    register_queue_policies(&db.pool).await;
-    let wallet = wallet_from_seed([44u8; 32]);
-    let (operator_id, wallet_id) =
-        seed_operator_and_wallet(&db.pool, &wallet.address, "active").await;
-    let (utxo_hash, utxo_index) =
-        seed_canonical_utxo(&db.pool, wallet_id, 0x4C, 0, band().mid as i64).await;
-    seed_protocol_params(&db.pool, 16384).await;
-    let record_id = seed_record(&db.pool, operator_id, b"reject-record", Some(wallet_id)).await;
-
-    let handler = handler(&db.pool, &wallet, SubmitMode::NodeReject);
+/// Deliver a record's submit job once, as the worker does.
+async fn deliver<G: ChainGateway + 'static>(
+    handler: &SubmitHandler<G>,
+    record_id: Uuid,
+) -> JobOutcome {
     let job = SubmitJob {
-        request_id: "req-reject".to_string(),
+        request_id: "req-1".to_string(),
         record_id,
         replacement_for: None,
         forced_inputs: Vec::new(),
     };
-
-    // Drive the full handler once (the realistic delivery): it records the attempt
-    // before broadcast, the node deterministically rejects the body on the
-    // attempt's genuine FIRST broadcast — the one entry where self-landing is
-    // impossible, so the affirmative absence needs no age corroboration — and the
-    // attempt is abandoned with its input restored AND the record terminalised
-    // with one refund in the same delivery. The handler completes (no node can
-    // accept the body, so retrying is futile).
     let ctx = JobContext {
         job_id: Uuid::now_v7(),
         queue: SUBMIT_QUEUE.to_string(),
@@ -2693,52 +2825,124 @@ async fn a_deterministic_node_reject_abandons_the_recorded_attempt_and_restores_
         is_final_attempt: false,
         defer_count: 0,
     };
-    let job_outcome = handler.handle(ctx).await;
+    handler.handle(ctx).await
+}
+
+/// The input of a refused transaction is most likely spent, so neither this record nor
+/// the next one is given it again: the record is built anew on another input, and the
+/// customer is not refunded over one bad output.
+#[tokio::test]
+async fn a_rejected_record_is_built_again_on_another_input() {
+    let db = TestDb::fresh().await.expect("test database");
+    register_queue_policies(&db.pool).await;
+    let wallet = wallet_from_seed([44u8; 32]);
+    let (operator_id, wallet_id) =
+        seed_operator_and_wallet(&db.pool, &wallet.address, "active").await;
+    let mid = band().mid as i64;
+    let (rejected, _) = seed_canonical_utxo(&db.pool, wallet_id, 0x4C, 0, mid).await;
+    let (good, _) = seed_canonical_utxo(&db.pool, wallet_id, 0x4D, 0, mid).await;
+    seed_protocol_params(&db.pool, 16384).await;
+    let record_id = seed_record(&db.pool, operator_id, b"reject-record", Some(wallet_id)).await;
+
+    let outcome = deliver(
+        &handler(&db.pool, &wallet, SubmitMode::NodeReject),
+        record_id,
+    )
+    .await;
+
     assert!(
-        matches!(job_outcome, JobOutcome::Complete),
-        "a deterministic reject terminates the job, got {job_outcome:?}"
+        matches!(outcome, JobOutcome::Defer { .. }),
+        "got {outcome:?}"
     );
+    assert_eq!(read_record(&db.pool, record_id).await.0, "submitting");
+    assert_eq!(count_refunds(&db.pool, record_id).await, 0);
+    let state = utxo_state(&db.pool, wallet_id, rejected, 0).await;
+    assert_eq!(state.as_deref(), Some("quarantined"));
+    // The wallet is checked against the chain and the fee parameters are read again,
+    // the two things a refusal puts in doubt.
+    let woken: Vec<String> = sqlx::query_scalar(
+        "SELECT queue FROM cw_core.job \
+         WHERE queue IN ('cardano_params_populate', 'wallet_replenish') ORDER BY queue",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .expect("queued jobs");
+    assert_eq!(woken, ["cardano_params_populate", "wallet_replenish"]);
 
-    // The recorded attempt is ABANDONED (the body can never land) and its input is
-    // RESTORED to available (the one abandon-with-restore not gated on a confirmed
-    // conflicting spend, safe because the tx was never accepted by any node).
-    assert_eq!(
-        count_record_attempts(&db.pool, record_id).await,
-        1,
-        "exactly one attempt exists, now abandoned"
-    );
-    let abandoned_status: Option<String> =
-        sqlx::query_scalar("SELECT status FROM cw_core.chain_attempt WHERE record_id = $1")
-            .bind(record_id)
-            .fetch_optional(&db.pool)
-            .await
-            .expect("read attempt status");
-    assert_eq!(abandoned_status, Some("abandoned".to_string()));
-    assert_eq!(
-        utxo_state(&db.pool, wallet_id, utxo_hash, utxo_index).await,
-        Some("available".to_string()),
-        "the deterministic reject restores the never-landed input to available"
-    );
+    let outcome = deliver(&handler(&db.pool, &wallet, SubmitMode::Accept), record_id).await;
 
-    // The record is refunded exactly once with the node-rejected reason. The abandon
-    // and the refund committed in ONE transaction (the deterministic tx_hash stays in
-    // the ledger, so an abandoned-but-unrefunded record could never be recovered by a
-    // redelivery): exactly one refund-intent event accompanies the single refund.
-    let (status, ..) = read_record(&db.pool, record_id).await;
+    assert!(matches!(outcome, JobOutcome::Complete), "got {outcome:?}");
+    assert_eq!(read_record(&db.pool, record_id).await.0, "submitted");
+    let state = utxo_state(&db.pool, wallet_id, good, 0).await;
+    assert_eq!(state.as_deref(), Some("pending_spent"));
+}
+
+/// A record no transaction of which is accepted is refunded once, after a bounded
+/// number of them.
+#[tokio::test]
+async fn a_record_refused_on_every_input_is_refunded_once() {
+    let db = TestDb::fresh().await.expect("test database");
+    register_queue_policies(&db.pool).await;
+    let wallet = wallet_from_seed([45u8; 32]);
+    let (operator_id, wallet_id) =
+        seed_operator_and_wallet(&db.pool, &wallet.address, "active").await;
+    for byte in 0x50..0x58 {
+        seed_canonical_utxo(&db.pool, wallet_id, byte, 0, band().mid as i64).await;
+    }
+    seed_protocol_params(&db.pool, 16384).await;
+    let record_id = seed_record(&db.pool, operator_id, b"never-accepted", Some(wallet_id)).await;
+    let handler = handler(&db.pool, &wallet, SubmitMode::NodeReject);
+
+    let mut waits = Vec::new();
+    while let JobOutcome::Defer { until } = deliver(&handler, record_id).await {
+        waits.push((until - chrono::Utc::now()).num_minutes());
+        assert_eq!(count_refunds(&db.pool, record_id).await, 0);
+    }
+
+    assert_eq!(waits, [0, 1, 7], "each wait is longer than the one before");
+    assert_eq!(count_record_attempts(&db.pool, record_id).await, 4);
     assert_eq!(
-        status, "permanent_failure",
-        "the record is refunded after a deterministic reject"
+        read_record(&db.pool, record_id).await.0,
+        "permanent_failure"
     );
     assert_eq!(count_refunds(&db.pool, record_id).await, 1);
-    assert_eq!(
-        refund_reason(&db.pool, record_id).await,
-        Some("node_rejected".to_string())
-    );
-    assert_eq!(
-        count_events(&db.pool, record_id, "poe.refund-intent").await,
-        1,
-        "exactly one refund-intent event accompanies the atomic abandon-and-refund"
-    );
+    let reason = refund_reason(&db.pool, record_id).await;
+    assert_eq!(reason.as_deref(), Some("node_rejected"));
+    let events = count_events(&db.pool, record_id, "poe.refund-intent").await;
+    assert_eq!(events, 1);
+}
+
+/// Building is deterministic, so a record given the same input again, once the chain
+/// has cleared it, is the very transaction refused before.
+#[tokio::test]
+async fn a_rejected_transaction_can_be_sent_again() {
+    let db = TestDb::fresh().await.expect("test database");
+    register_queue_policies(&db.pool).await;
+    let wallet = wallet_from_seed([46u8; 32]);
+    let (operator_id, wallet_id) =
+        seed_operator_and_wallet(&db.pool, &wallet.address, "active").await;
+    seed_canonical_utxo(&db.pool, wallet_id, 0x5A, 0, band().mid as i64).await;
+    seed_protocol_params(&db.pool, 16384).await;
+    let record_id = seed_record(&db.pool, operator_id, b"sent-again", Some(wallet_id)).await;
+    // Nobody has a copy after the first refusal, so the second ends the transaction as well.
+    for _ in 0..2 {
+        deliver(
+            &handler(&db.pool, &wallet, SubmitMode::NodeReject),
+            record_id,
+        )
+        .await;
+        assert_eq!(current_attempt_id(&db.pool, record_id).await, None);
+        sqlx::query("UPDATE cw_core.wallet_utxo SET state = 'available'")
+            .execute(&db.pool)
+            .await
+            .expect("clear the input");
+    }
+
+    deliver(&handler(&db.pool, &wallet, SubmitMode::Accept), record_id).await;
+
+    assert_eq!(read_record(&db.pool, record_id).await.0, "submitted");
+    let status = current_attempt_status(&db.pool, record_id).await;
+    assert_eq!(status.as_deref(), Some("broadcast"));
 }
 
 #[tokio::test]
@@ -2789,7 +2993,7 @@ async fn a_transient_broadcast_failure_never_abandons_and_keeps_the_input_reserv
     assert_eq!(status, "submitting");
 }
 
-/// GC-2: a provider-side HTTP 404 (a routing/auth misconfig) on submit must NOT be
+/// A provider-side HTTP 404 (a routing/auth misconfig) on submit must NOT be
 /// treated as a ledger reject. It is transient, so the recorded attempt stays
 /// in-flight (the secondary or a retry can still land it), its input stays
 /// reserved, and the record is NEVER permanently-failed + auto-refunded. A
@@ -2842,25 +3046,12 @@ async fn a_provider_misconfig_404_on_submit_never_abandons_or_refunds() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Self-landed re-broadcast. A first broadcast that fails transiently to OUR view
-// can still reach a relay and confirm; the 30s retry then re-broadcasts the same
-// recorded bytes and the node deterministically rejects them, because their
-// inputs are already spent — by themselves. The classifier must not read that
-// reject as "never landed": abandon+refund would refund a CONFIRMED publish and
-// hand its on-chain-spent input back to the pool as available. The gate is a
-// fresh own-tx lookup with a THREE-way verdict: on chain => repair the
-// projection and hand the attempt to the confirm authority; a
-// positive-but-incomplete observation (a status count whose detail row lagged —
-// the exact shape a just-confirmed tx produces mid-hydration) or a failed
-// lookup => leave everything in flight; only an AFFIRMATIVELY absent
-// transaction abandons and refunds — and on a RESUME even that absence must be
-// corroborated by the attempt outliving the indexer-lag horizon, because the
-// provider's indexer can lag the very node that rejected the re-broadcast.
-// ---------------------------------------------------------------------------
-
+/// A send whose answer was lost may have got through, and then the node refuses the next
+/// copy because it has the transaction already. That copy can wait for its block for any
+/// length of time, so however late the refusal comes, the record is neither published by
+/// another transaction nor refunded. The confirm loop has it from there.
 #[tokio::test]
-async fn a_self_landed_tx_rejected_on_rebroadcast_is_never_refunded_regression() {
+async fn a_transaction_refused_when_sent_again_is_not_given_up() {
     let db = TestDb::fresh().await.expect("test database");
     register_queue_policies(&db.pool).await;
     let wallet = wallet_from_seed([70u8; 32]);
@@ -2869,369 +3060,208 @@ async fn a_self_landed_tx_rejected_on_rebroadcast_is_never_refunded_regression()
     let (utxo_hash, utxo_index) =
         seed_canonical_utxo(&db.pool, wallet_id, 0x70, 0, band().mid as i64).await;
     seed_protocol_params(&db.pool, 16384).await;
-    let record_id = seed_record(
-        &db.pool,
-        operator_id,
-        b"self-landed-record",
-        Some(wallet_id),
-    )
-    .await;
+    let record_id = seed_record(&db.pool, operator_id, b"sent-twice", Some(wallet_id)).await;
     let job = SubmitJob {
-        request_id: "req-self-landed".to_string(),
+        request_id: "req-sent-twice".to_string(),
         record_id,
         replacement_for: None,
         forced_inputs: Vec::new(),
     };
 
-    // First delivery: the broadcast fails transiently to our view (but, per the
-    // scenario, the bytes reached a relay anyway). The attempt stays recorded,
-    // in flight, its input reserved.
-    let first = handler(&db.pool, &wallet, SubmitMode::TransientHttp);
-    let outcome = first.submit_once(&job, 1).await.expect("first submit");
+    let unanswered = handler(&db.pool, &wallet, SubmitMode::TransientHttp);
+    let outcome = unanswered.submit_once(&job, 1).await.expect("first send");
     assert!(
         matches!(outcome, SubmitOutcome::RecordedInFlight),
-        "the ambiguous first broadcast leaves the attempt recorded, got {outcome:?}"
+        "got {outcome:?}"
     );
-    let attempt_id = current_attempt_id(&db.pool, record_id)
-        .await
-        .expect("the record rides the recorded attempt");
+    let attempt_id = current_attempt_id(&db.pool, record_id).await.expect("ride");
+    make_attempt_older(&db.pool, attempt_id, chrono::Duration::days(1)).await;
 
-    // Retry delivery ~1 block later: the transaction has CONFIRMED, so the node
-    // deterministically rejects the re-broadcast (its inputs are spent by its own
-    // landed body) while the fresh own-tx lookup reports it on chain.
-    let retry = handler_with_confirmations(
-        &db.pool,
-        &wallet,
-        SubmitMode::NodeReject,
-        ConfirmationsMode::OnChain,
-    );
-    let outcome = retry.submit_once(&job, 2).await.expect("retry submit");
+    let refused = handler(&db.pool, &wallet, SubmitMode::NodeReject);
+    let outcome = refused.submit_once(&job, 2).await.expect("second send");
     assert!(
         matches!(outcome, SubmitOutcome::AlreadyResolved),
-        "a self-landed reject resolves to the confirm authority, got {outcome:?}"
+        "got {outcome:?}"
     );
-
-    // NO refund and NO terminalisation: the publish landed.
     assert_eq!(
-        count_refunds(&db.pool, record_id).await,
-        0,
-        "a self-landed transaction is never refunded on its re-broadcast reject"
-    );
-    let (status, has_tx, ..) = read_record(&db.pool, record_id).await;
-    assert_eq!(
-        status, "submitted",
-        "the record projection is repaired to submitted, never terminalised"
-    );
-    assert!(has_tx, "the repaired projection carries the landed tx hash");
-    // The attempt advanced to broadcast — the confirm loaders own it from here —
-    // and the record still rides it.
-    assert_eq!(
-        attempt_status(&db.pool, attempt_id).await,
-        Some("broadcast".to_string()),
-        "the self-landed attempt is handed to the confirm authority, never abandoned"
+        attempt_status(&db.pool, attempt_id).await.as_deref(),
+        Some("broadcast")
     );
     assert_eq!(
         current_attempt_id(&db.pool, record_id).await,
-        Some(attempt_id),
-        "the record still rides its landed attempt"
+        Some(attempt_id)
     );
-    // The input stays reserved: it is spent ON CHAIN by this attempt's own
-    // transaction, so restoring it would corrupt the wallet accounting.
+    let (status, has_tx, ..) = read_record(&db.pool, record_id).await;
+    assert_eq!((status.as_str(), has_tx), ("submitted", true));
+    assert_eq!(count_refunds(&db.pool, record_id).await, 0);
     assert_eq!(
-        utxo_state(&db.pool, wallet_id, utxo_hash, utxo_index).await,
-        Some("pending_spent".to_string()),
-        "the on-chain-spent input is never returned to available"
+        utxo_state(&db.pool, wallet_id, utxo_hash, utxo_index)
+            .await
+            .as_deref(),
+        Some("pending_spent")
     );
 }
 
+/// A worker can lose its wallet lock and its job while its first send is under way, and the
+/// next one sends the same transaction. The refusal the first gets may then be due to the copy
+/// of the second, and ends nothing.
 #[tokio::test]
-async fn an_inconclusive_own_tx_lookup_on_a_node_reject_never_refunds_regression() {
+async fn a_refusal_does_not_end_a_transaction_another_worker_has_sent() {
     let db = TestDb::fresh().await.expect("test database");
     register_queue_policies(&db.pool).await;
-    let wallet = wallet_from_seed([71u8; 32]);
+    let wallet = wallet_from_seed([77u8; 32]);
     let (operator_id, wallet_id) =
         seed_operator_and_wallet(&db.pool, &wallet.address, "active").await;
     let (utxo_hash, utxo_index) =
-        seed_canonical_utxo(&db.pool, wallet_id, 0x71, 0, band().mid as i64).await;
+        seed_canonical_utxo(&db.pool, wallet_id, 0x77, 0, band().mid as i64).await;
     seed_protocol_params(&db.pool, 16384).await;
-    let record_id = seed_record(
+    let record_id = seed_record(&db.pool, operator_id, b"two-workers", Some(wallet_id)).await;
+
+    let (handler, gateway) = handler_observable(&db.pool, &wallet, SubmitMode::NodeReject);
+    gateway.meanwhile(
         &db.pool,
-        operator_id,
-        b"inconclusive-record",
-        Some(wallet_id),
-    )
-    .await;
-    let job = SubmitJob {
-        request_id: "req-inconclusive".to_string(),
-        record_id,
-        replacement_for: None,
-        forced_inputs: Vec::new(),
-    };
+        "UPDATE cw_core.chain_attempt SET sends = sends + 1",
+    );
+    deliver(&handler, record_id).await;
 
-    // First delivery: an ambiguous broadcast failure leaves the attempt recorded.
-    let first = handler(&db.pool, &wallet, SubmitMode::TransientHttp);
-    let outcome = first.submit_once(&job, 1).await.expect("first submit");
-    assert!(
-        matches!(outcome, SubmitOutcome::RecordedInFlight),
-        "the ambiguous first broadcast leaves the attempt recorded, got {outcome:?}"
-    );
-
-    // Retry delivery: the node deterministically rejects the re-broadcast, but the
-    // own-tx lookup FAILS — absence is unproven, so the classifier must leave the
-    // attempt in flight rather than refund on an inconclusive observation.
-    let retry = handler_with_confirmations(
-        &db.pool,
-        &wallet,
-        SubmitMode::NodeReject,
-        ConfirmationsMode::LookupFails,
-    );
-    let outcome = retry.submit_once(&job, 2).await.expect("retry submit");
-    assert!(
-        matches!(outcome, SubmitOutcome::RecordedInFlight),
-        "an inconclusive lookup leaves the recorded attempt in flight, got {outcome:?}"
-    );
-
-    // Nothing moved: no abandon, no refund, no restore, no terminalisation. The
-    // next retry re-evaluates with a fresh lookup.
     assert_eq!(
-        current_attempt_status(&db.pool, record_id).await,
-        Some("recorded".to_string()),
-        "an inconclusive lookup never abandons the attempt"
+        current_attempt_status(&db.pool, record_id).await.as_deref(),
+        Some("broadcast")
     );
+    assert_eq!(read_record(&db.pool, record_id).await.0, "submitted");
     assert_eq!(
-        utxo_state(&db.pool, wallet_id, utxo_hash, utxo_index).await,
-        Some("pending_spent".to_string()),
-        "an inconclusive lookup keeps the input reserved"
+        utxo_state(&db.pool, wallet_id, utxo_hash, utxo_index)
+            .await
+            .as_deref(),
+        Some("pending_spent")
     );
-    assert_eq!(
-        count_refunds(&db.pool, record_id).await,
-        0,
-        "a refund never rides an inconclusive observation"
-    );
-    let (status, ..) = read_record(&db.pool, record_id).await;
-    assert_eq!(status, "submitting");
 }
 
-/// The provider-lag shape of the same hole: the lookup SUCCEEDS but answers a
-/// positive-but-incomplete observation — the status endpoint counted our own
-/// just-confirmed transaction while the detail endpoint lagged (no coordinates).
-/// That is exactly what a self-landed transaction looks like mid-hydration, so
-/// reading it as absence would refund a confirmed publish. The classifier must
-/// treat it like a failed lookup: everything stays in flight, nothing is
-/// refunded, and a later retry re-evaluates.
+/// A worker that lost its wallet lock before its first send may find that the next one has
+/// sent the transaction, been refused, and let go of its inputs. Its own copy, landing now,
+/// would do so next to the record's new transaction.
 #[tokio::test]
-async fn a_positive_but_incomplete_observation_on_a_node_reject_never_refunds_regression() {
+async fn an_attempt_that_is_over_is_not_sent() {
     let db = TestDb::fresh().await.expect("test database");
     register_queue_policies(&db.pool).await;
-    let wallet = wallet_from_seed([72u8; 32]);
+    let wallet = wallet_from_seed([78u8; 32]);
     let (operator_id, wallet_id) =
         seed_operator_and_wallet(&db.pool, &wallet.address, "active").await;
-    let (utxo_hash, utxo_index) =
-        seed_canonical_utxo(&db.pool, wallet_id, 0x72, 0, band().mid as i64).await;
+    seed_canonical_utxo(&db.pool, wallet_id, 0x78, 0, band().mid as i64).await;
     seed_protocol_params(&db.pool, 16384).await;
-    let record_id = seed_record(&db.pool, operator_id, b"lag-window-record", Some(wallet_id)).await;
-    let job = SubmitJob {
-        request_id: "req-lag-window".to_string(),
-        record_id,
-        replacement_for: None,
-        forced_inputs: Vec::new(),
-    };
+    let record_id = seed_record(&db.pool, operator_id, b"over", Some(wallet_id)).await;
+    for statement in [
+        "CREATE FUNCTION abandon() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN NEW.status := 'abandoned'; RETURN NEW; END $$",
+        "CREATE TRIGGER abandon BEFORE INSERT ON cw_core.chain_attempt \
+         FOR EACH ROW EXECUTE FUNCTION abandon()",
+    ] {
+        sqlx::query(statement)
+            .execute(&db.pool)
+            .await
+            .expect("the other worker");
+    }
 
-    // First delivery: an ambiguous broadcast failure leaves the attempt recorded.
-    let first = handler(&db.pool, &wallet, SubmitMode::TransientHttp);
-    let outcome = first.submit_once(&job, 1).await.expect("first submit");
-    assert!(
-        matches!(outcome, SubmitOutcome::RecordedInFlight),
-        "the ambiguous first broadcast leaves the attempt recorded, got {outcome:?}"
-    );
-
-    // Retry delivery: the node deterministically rejects the re-broadcast, and the
-    // own-tx lookup answers positive-but-incomplete (counted, no coordinates).
-    let retry = handler_with_confirmations(
-        &db.pool,
-        &wallet,
-        SubmitMode::NodeReject,
-        ConfirmationsMode::Inconclusive,
-    );
-    let outcome = retry.submit_once(&job, 2).await.expect("retry submit");
-    assert!(
-        matches!(outcome, SubmitOutcome::RecordedInFlight),
-        "a positive-but-incomplete observation leaves the attempt in flight, got {outcome:?}"
-    );
-
-    // Nothing moved: no abandon, no refund, no restore, no terminalisation.
-    assert_eq!(
-        current_attempt_status(&db.pool, record_id).await,
-        Some("recorded".to_string()),
-        "a lag-window observation never abandons the attempt"
-    );
-    assert_eq!(
-        utxo_state(&db.pool, wallet_id, utxo_hash, utxo_index).await,
-        Some("pending_spent".to_string()),
-        "a lag-window observation keeps the input reserved"
-    );
-    assert_eq!(
-        count_refunds(&db.pool, record_id).await,
-        0,
-        "a refund never rides a positive-but-incomplete observation"
-    );
-    let (status, ..) = read_record(&db.pool, record_id).await;
-    assert_eq!(status, "submitting");
+    let (handler, gateway) = handler_observable(&db.pool, &wallet, SubmitMode::Accept);
+    deliver(&handler, record_id).await;
+    assert_eq!(gateway.submits(), 0);
+    assert_eq!(read_record(&db.pool, record_id).await.0, "submitting");
 }
 
-/// The indexer-lag shape of the ABSENCE signal itself: on a RESUME re-broadcast
-/// even an affirmative "no record" answer is not yet trustworthy while the
-/// attempt is young. The submit and the confirmation lookup ride the same
-/// provider, whose indexer (db-sync) can lag the very node that rejected the
-/// re-broadcast — a self-landed transaction reads as affirmatively absent until
-/// the indexer catches up. A young absence must defer exactly like an
-/// inconclusive observation, never refund.
+/// While every provider refuses to take requests, nobody gets a copy of the transaction. The
+/// first node that sees one and refuses it has refused the only one.
 #[tokio::test]
-async fn a_resume_reject_with_a_young_affirmative_absence_defers_the_refund_regression() {
+async fn a_send_no_provider_took_is_no_copy() {
     let db = TestDb::fresh().await.expect("test database");
     register_queue_policies(&db.pool).await;
-    let wallet = wallet_from_seed([73u8; 32]);
+    let wallet = wallet_from_seed([79u8; 32]);
     let (operator_id, wallet_id) =
         seed_operator_and_wallet(&db.pool, &wallet.address, "active").await;
-    let (utxo_hash, utxo_index) =
-        seed_canonical_utxo(&db.pool, wallet_id, 0x73, 0, band().mid as i64).await;
+    seed_canonical_utxo(&db.pool, wallet_id, 0x79, 0, band().mid as i64).await;
     seed_protocol_params(&db.pool, 16384).await;
-    let record_id = seed_record(
-        &db.pool,
-        operator_id,
-        b"young-absence-record",
-        Some(wallet_id),
-    )
-    .await;
-    let job = SubmitJob {
-        request_id: "req-young-absence".to_string(),
-        record_id,
-        replacement_for: None,
-        forced_inputs: Vec::new(),
-    };
+    let record_id = seed_record(&db.pool, operator_id, b"not-taken", Some(wallet_id)).await;
 
-    // First delivery: an ambiguous broadcast failure leaves the attempt recorded.
-    let first = handler(&db.pool, &wallet, SubmitMode::TransientHttp);
-    let outcome = first.submit_once(&job, 1).await.expect("first submit");
-    assert!(
-        matches!(outcome, SubmitOutcome::RecordedInFlight),
-        "the ambiguous first broadcast leaves the attempt recorded, got {outcome:?}"
-    );
-
-    // Retry delivery seconds later: deterministic reject + AFFIRMATIVE absence,
-    // but the attempt is far younger than the indexer-lag horizon, so the
-    // absence is uncorroborated and the classifier must defer.
-    let retry = handler(&db.pool, &wallet, SubmitMode::NodeReject);
-    let outcome = retry.submit_once(&job, 2).await.expect("retry submit");
-    assert!(
-        matches!(outcome, SubmitOutcome::RecordedInFlight),
-        "a young affirmative absence defers instead of refunding, got {outcome:?}"
-    );
-
-    assert_eq!(
-        current_attempt_status(&db.pool, record_id).await,
-        Some("recorded".to_string()),
-        "a young absence never abandons the attempt"
-    );
-    assert_eq!(
-        utxo_state(&db.pool, wallet_id, utxo_hash, utxo_index).await,
-        Some("pending_spent".to_string()),
-        "a young absence keeps the input reserved"
-    );
-    assert_eq!(
-        count_refunds(&db.pool, record_id).await,
-        0,
-        "a refund never rides an uncorroborated absence"
-    );
-    let (status, ..) = read_record(&db.pool, record_id).await;
-    assert_eq!(status, "submitting");
-}
-
-/// Past the horizon the same affirmative absence IS trustworthy — a self-landed
-/// transaction would have been indexed by now — so the resume abandons and
-/// refunds: the terminal guarantee for a truly-dead attempt survives the age
-/// gate (the recovery sweep keeps re-driving the resume until this fires).
-#[tokio::test]
-async fn a_resume_reject_with_absence_past_the_indexer_horizon_abandons_and_refunds() {
-    let db = TestDb::fresh().await.expect("test database");
-    register_queue_policies(&db.pool).await;
-    let wallet = wallet_from_seed([74u8; 32]);
-    let (operator_id, wallet_id) =
-        seed_operator_and_wallet(&db.pool, &wallet.address, "active").await;
-    let (utxo_hash, utxo_index) =
-        seed_canonical_utxo(&db.pool, wallet_id, 0x74, 0, band().mid as i64).await;
-    seed_protocol_params(&db.pool, 16384).await;
-    let record_id = seed_record(
-        &db.pool,
-        operator_id,
-        b"aged-absence-record",
-        Some(wallet_id),
-    )
-    .await;
-    let job = SubmitJob {
-        request_id: "req-aged-absence".to_string(),
-        record_id,
-        replacement_for: None,
-        forced_inputs: Vec::new(),
-    };
-
-    // First delivery: an ambiguous broadcast failure leaves the attempt recorded.
-    let first = handler(&db.pool, &wallet, SubmitMode::TransientHttp);
-    let outcome = first.submit_once(&job, 1).await.expect("first submit");
-    assert!(
-        matches!(outcome, SubmitOutcome::RecordedInFlight),
-        "the ambiguous first broadcast leaves the attempt recorded, got {outcome:?}"
-    );
+    let parked = handler(&db.pool, &wallet, SubmitMode::Cooldown);
+    deliver(&parked, record_id).await;
     let attempt_id = current_attempt_id(&db.pool, record_id)
         .await
-        .expect("the record rides the recorded attempt");
-
-    // The attempt has now outlived the indexer-lag horizon and a fresh lookup
-    // STILL affirms absence: the absence is corroborated, the attempt is truly
-    // dead, and the resume may finally abandon and refund.
-    backdate_attempt_past_absence_horizon(&db.pool, attempt_id).await;
-    let retry = handler(&db.pool, &wallet, SubmitMode::NodeReject);
-    let outcome = retry.submit_once(&job, 2).await.expect("retry submit");
-    assert!(
-        matches!(
-            outcome,
-            SubmitOutcome::Failed {
-                error: SubmitError::NodeRejected { .. }
-            }
-        ),
-        "a corroborated absence terminalises the attempt, got {outcome:?}"
-    );
-
+        .expect("recorded");
+    let refused = handler(&db.pool, &wallet, SubmitMode::NodeReject);
+    deliver(&refused, record_id).await;
     assert_eq!(
-        attempt_status(&db.pool, attempt_id).await,
-        Some("abandoned".to_string()),
-        "the corroborated-absent attempt is abandoned"
-    );
-    assert_eq!(
-        utxo_state(&db.pool, wallet_id, utxo_hash, utxo_index).await,
-        Some("available".to_string()),
-        "the proven-dead attempt's input is restored to the pool"
-    );
-    let (status, ..) = read_record(&db.pool, record_id).await;
-    assert_eq!(
-        status, "permanent_failure",
-        "the record is terminalised once absence is corroborated"
-    );
-    assert_eq!(count_refunds(&db.pool, record_id).await, 1);
-    assert_eq!(
-        refund_reason(&db.pool, record_id).await,
-        Some("node_rejected".to_string())
+        attempt_status(&db.pool, attempt_id).await.as_deref(),
+        Some("abandoned")
     );
 }
 
-/// The intra-call failover shape of the same hole: on the attempt's genuine
+/// An attempt known to be on the wire and a record that still says `submitting` is a pair
+/// the confirm loop cannot settle, so the two change together or not at all.
+#[tokio::test]
+async fn a_broadcast_is_noted_on_the_attempt_and_its_record_together() {
+    let db = TestDb::fresh().await.expect("test database");
+    register_queue_policies(&db.pool).await;
+    let wallet = wallet_from_seed([76u8; 32]);
+    let (operator_id, wallet_id) =
+        seed_operator_and_wallet(&db.pool, &wallet.address, "active").await;
+    seed_canonical_utxo(&db.pool, wallet_id, 0x76, 0, band().mid as i64).await;
+    seed_protocol_params(&db.pool, 16384).await;
+    let record_id = seed_record(&db.pool, operator_id, b"noted-together", Some(wallet_id)).await;
+    let job = SubmitJob {
+        request_id: "req-noted-together".to_string(),
+        record_id,
+        replacement_for: None,
+        forced_inputs: Vec::new(),
+    };
+    for statement in [
+        "CREATE FUNCTION refuse_submitted() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'connection lost'; END $$",
+        "CREATE TRIGGER refuse_submitted BEFORE UPDATE ON cw_core.poe_record \
+         FOR EACH ROW WHEN (NEW.status = 'submitted') EXECUTE FUNCTION refuse_submitted()",
+    ] {
+        sqlx::query(statement)
+            .execute(&db.pool)
+            .await
+            .expect("fault");
+    }
+
+    let handler = handler(&db.pool, &wallet, SubmitMode::Accept);
+    handler
+        .submit_once(&job, 1)
+        .await
+        .expect_err("the record cannot be written");
+    let attempt_id = current_attempt_id(&db.pool, record_id)
+        .await
+        .expect("the attempt was recorded before the send");
+    assert_eq!(
+        attempt_status(&db.pool, attempt_id).await.as_deref(),
+        Some("recorded")
+    );
+
+    sqlx::query("DROP TRIGGER refuse_submitted ON cw_core.poe_record")
+        .execute(&db.pool)
+        .await
+        .expect("clear the fault");
+    handler.submit_once(&job, 2).await.expect("redelivery");
+    assert_eq!(
+        attempt_status(&db.pool, attempt_id).await.as_deref(),
+        Some("broadcast")
+    );
+    let record_status: String =
+        sqlx::query_scalar("SELECT status FROM cw_core.poe_record WHERE id = $1")
+            .bind(record_id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("read record status");
+    assert_eq!(record_status, "submitted");
+}
+
+/// The failover shape of the same: on the attempt's genuine
 /// FIRST broadcast, the failover's PRIMARY arm fails transiently (an ambiguous
 /// wire contact — the bytes may have reached the primary's node) and the
 /// SECONDARY answers a deterministic reject. That reject may be the transaction
 /// conflicting with its own copy the primary delivered, so it must NOT ride the
 /// first-broadcast immediate refund: the failover downgrades it to the
-/// transient ambiguous-broadcast class and everything stays in flight for the
-/// corroborated resume path.
+/// transient ambiguous-broadcast class and everything stays in flight.
 #[tokio::test]
 async fn a_first_broadcast_reject_after_a_failed_over_transient_primary_never_refunds_regression() {
     let db = TestDb::fresh().await.expect("test database");
@@ -3281,7 +3311,7 @@ async fn a_first_broadcast_reject_after_a_failed_over_transient_primary_never_re
     );
 
     // NO refund, NO abandon, NO restore: the bytes may be on the wire via the
-    // primary, so only the corroborated resume path may ever terminalise this.
+    // primary.
     assert_eq!(
         current_attempt_status(&db.pool, record_id).await,
         Some("recorded".to_string()),
@@ -3299,6 +3329,89 @@ async fn a_first_broadcast_reject_after_a_failed_over_transient_primary_never_re
     );
     let (status, ..) = read_record(&db.pool, record_id).await;
     assert_eq!(status, "submitting");
+}
+
+/// The original of a refused replacement can have landed while that was being sent, without
+/// anyone having said that they took it. It has to come back as a transaction that is
+/// watched to its settlement, not as one that was never sent.
+#[tokio::test]
+async fn an_original_that_landed_meanwhile_is_handed_back_as_sent() {
+    let db = TestDb::fresh().await.expect("test database");
+    register_queue_policies(&db.pool).await;
+    let wallet = wallet_from_seed([78u8; 32]);
+    let (operator_id, wallet_id) =
+        seed_operator_and_wallet(&db.pool, &wallet.address, "active").await;
+    // The replacement's fresh canonical input (exclusive to it) ...
+    seed_canonical_utxo(&db.pool, wallet_id, 0x78, 0, band().mid as i64).await;
+    // ... and the shared input the live original spent, which the replacement is
+    // forced to re-spend so it conflicts with the original.
+    let shared = [0x79u8; 32];
+    sqlx::query(
+        "INSERT INTO cw_core.wallet_utxo \
+           (wallet_id, tx_hash, output_index, lovelace, state, canonical, source) \
+         VALUES ($1, $2, 0, $3, 'pending_spent', false, 'snapshot')",
+    )
+    .bind(wallet_id)
+    .bind(shared.as_slice())
+    .bind(band().mid as i64)
+    .execute(&db.pool)
+    .await
+    .expect("insert shared input");
+    seed_protocol_params(&db.pool, 16384).await;
+
+    // A record that already submitted, landed in a mempool, then was rolled back: the
+    // original is the live broadcaster the replacement supersedes. The record is
+    // `submitted` riding the original.
+    let record_id = seed_record(&db.pool, operator_id, b"landed-original", Some(wallet_id)).await;
+    sqlx::query("UPDATE cw_core.poe_record SET status = 'submitted' WHERE id = $1")
+        .bind(record_id)
+        .execute(&db.pool)
+        .await
+        .expect("set submitted");
+    let (original_id, original_tx) = seed_original_attempt(
+        &db.pool,
+        record_id,
+        wallet_id,
+        0x9D,
+        &[(shared, 0, band().mid)],
+    )
+    .await;
+
+    let (handler, gateway) = handler_observable(&db.pool, &wallet, SubmitMode::NodeReject);
+    gateway.meanwhile(
+        &db.pool,
+        "UPDATE cw_core.chain_attempt \
+         SET block_height = 100, block_time = now(), first_seen_on_chain_at = now(), \
+             mempool_entered_at = NULL \
+         WHERE status = 'superseded'",
+    );
+    let job = SubmitJob {
+        request_id: "req-landed-original".to_string(),
+        record_id,
+        replacement_for: Some(hex::encode(original_tx)),
+        forced_inputs: vec![ForcedInput {
+            tx_hash: hex::encode(shared),
+            index: 0,
+            lovelace: band().mid,
+        }],
+    };
+    handler.submit_once(&job, 1).await.expect("submit once");
+
+    assert_eq!(
+        current_attempt_id(&db.pool, record_id).await,
+        Some(original_id)
+    );
+    assert_eq!(
+        attempt_status(&db.pool, original_id).await.as_deref(),
+        Some("broadcast")
+    );
+    let watched = gateway_core::chain::attempt::load_landed_attempts(&db.pool, 101, 10, 10)
+        .await
+        .expect("load the watched attempts");
+    assert_eq!(
+        watched.iter().map(|a| a.id).collect::<Vec<_>>(),
+        [original_id]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -3428,7 +3541,7 @@ async fn a_rejected_replacement_does_not_refund_and_hands_the_record_back_to_the
     );
 
     // The shared input stays the original's reservation; only the replacement's
-    // exclusive (fresh canonical) input returns to the pool.
+    // exclusive (fresh canonical) input is let go, to be checked first.
     assert_eq!(
         utxo_state(&db.pool, wallet_id, shared, 0).await,
         Some("pending_spent".to_string()),
@@ -3436,92 +3549,287 @@ async fn a_rejected_replacement_does_not_refund_and_hands_the_record_back_to_the
     );
     assert_eq!(
         utxo_state(&db.pool, wallet_id, canonical_hash, canonical_index).await,
-        Some("available".to_string()),
-        "the replacement's exclusive input returns to the pool"
+        Some("quarantined".to_string()),
+        "the replacement's exclusive input is let go"
     );
 }
 
-// ---------------------------------------------------------------------------
-// A charged publish must always reach a terminal state (landed or refunded), never
-// silent limbo. The final wallet-contention retry, which fires BEFORE any attempt is
-// recorded, must not leave a first submit stranded in `submitting` with no recorded
-// attempt and no refund.
-// ---------------------------------------------------------------------------
-
+/// A replacement that got stuck is replaced in its turn. The job that asks for it finds
+/// the record riding a replacement, but not one of its own making, and must not take the
+/// stuck transaction for its own work already done.
 #[tokio::test]
-async fn a_final_wallet_contention_refunds_a_charged_first_submit_instead_of_stranding_it() {
+async fn a_stuck_replacement_is_itself_replaced() {
     let db = TestDb::fresh().await.expect("test database");
     register_queue_policies(&db.pool).await;
-    let wallet = wallet_from_seed([59u8; 32]);
+    let wallet = wallet_from_seed([60u8; 32]);
     let (operator_id, wallet_id) =
         seed_operator_and_wallet(&db.pool, &wallet.address, "active").await;
+    for marker in [0x5B, 0x5C] {
+        seed_canonical_utxo(&db.pool, wallet_id, marker, 0, band().mid as i64).await;
+    }
+    let shared = [0x5Du8; 32];
+    sqlx::query(
+        "INSERT INTO cw_core.wallet_utxo \
+           (wallet_id, tx_hash, output_index, lovelace, state, canonical, source) \
+         VALUES ($1, $2, 0, $3, 'pending_spent', false, 'snapshot')",
+    )
+    .bind(wallet_id)
+    .bind(shared.as_slice())
+    .bind(band().mid as i64)
+    .execute(&db.pool)
+    .await
+    .expect("insert shared input");
     seed_protocol_params(&db.pool, 16384).await;
-    // No canonical UTxO is seeded, so the claim finds none and the submit raises
-    // WalletLockContention before any attempt is recorded — the exact pre-record
-    // contention that would otherwise strand a charged publish forever.
-    let record_id = seed_record(&db.pool, operator_id, b"contention-strand", Some(wallet_id)).await;
-
-    let handler = handler(&db.pool, &wallet, SubmitMode::Accept);
-    let job = SubmitJob {
-        request_id: "req-contention".to_string(),
+    let record_id = seed_record(&db.pool, operator_id, b"replaced-twice", Some(wallet_id)).await;
+    sqlx::query("UPDATE cw_core.poe_record SET status = 'submitted' WHERE id = $1")
+        .bind(record_id)
+        .execute(&db.pool)
+        .await
+        .expect("set submitted");
+    let (_, original_tx) = seed_original_attempt(
+        &db.pool,
         record_id,
-        replacement_for: None,
-        forced_inputs: Vec::new(),
+        wallet_id,
+        0x9E,
+        &[(shared, 0, band().mid)],
+    )
+    .await;
+    let handler = handler(&db.pool, &wallet, SubmitMode::Accept);
+    let replace = |replaced: [u8; 32], inputs: Vec<ForcedInput>| SubmitJob {
+        request_id: "req-replaced-twice".to_string(),
+        record_id,
+        replacement_for: Some(hex::encode(replaced)),
+        forced_inputs: inputs,
     };
 
-    // A non-final attempt is a plain retry (no refund, record stays submitting).
-    let ctx = JobContext {
-        job_id: Uuid::now_v7(),
-        queue: SUBMIT_QUEUE.to_string(),
-        payload: serde_json::to_value(&job).unwrap(),
-        attempt: 1,
-        is_final_attempt: false,
-        defer_count: 0,
+    let shared_input = ForcedInput {
+        tx_hash: hex::encode(shared),
+        index: 0,
+        lovelace: band().mid,
     };
-    let mid = handler.handle(ctx).await;
-    assert!(
-        matches!(mid, JobOutcome::Fail { .. }),
-        "a non-final contention retries, got {mid:?}"
-    );
-    let (status, ..) = read_record(&db.pool, record_id).await;
-    assert_eq!(
-        status, "submitting",
-        "a non-final contention leaves the record submitting"
-    );
-    assert_eq!(count_refunds(&db.pool, record_id).await, 0);
+    let job = replace(original_tx, vec![shared_input]);
+    handler.submit_once(&job, 1).await.expect("replace once");
+    let first_id = current_attempt_id(&db.pool, record_id).await.expect("ride");
+    let first = gateway_core::chain::attempt::load_attempt(&db.pool, first_id)
+        .await
+        .expect("load")
+        .expect("exists");
 
-    // The FINAL attempt terminalises the stranded charged publish with one refund.
-    let ctx_final = JobContext {
-        job_id: Uuid::now_v7(),
-        queue: SUBMIT_QUEUE.to_string(),
-        payload: serde_json::to_value(&job).unwrap(),
-        attempt: SUBMIT_MAX_ATTEMPTS,
-        is_final_attempt: true,
-        defer_count: 0,
-    };
-    let last = handler.handle(ctx_final).await;
+    let inputs = first.spent_inputs.iter().map(|input| ForcedInput {
+        tx_hash: input.tx_hash.clone(),
+        index: input.index,
+        lovelace: input.lovelace,
+    });
+    let job = replace(first.tx_hash, inputs.collect());
+    handler.submit_once(&job, 1).await.expect("replace twice");
+    let second_id = current_attempt_id(&db.pool, record_id).await.expect("ride");
+    assert_ne!(second_id, first_id);
+    assert_eq!(
+        attempt_status(&db.pool, first_id).await.as_deref(),
+        Some("superseded")
+    );
+
+    // Its own redelivery makes no third one.
+    handler.submit_once(&job, 2).await.expect("redelivery");
+    assert_eq!(
+        current_attempt_id(&db.pool, record_id).await,
+        Some(second_id)
+    );
+}
+
+/// A replacement whose first send went unanswered may be on its way when the node refuses
+/// the second. Giving it up for its original then would leave a published record riding a
+/// transaction that can no longer land.
+#[tokio::test]
+async fn a_replacement_refused_when_sent_again_is_not_given_up() {
+    let db = TestDb::fresh().await.expect("test database");
+    let wallet = wallet_from_seed([59u8; 32]);
+    let replaced = replaced_once(&db.pool, &wallet, 0x59, SubmitMode::TransientHttp).await;
+
+    let refused = handler(&db.pool, &wallet, SubmitMode::NodeReject);
+    refused.submit_once(&replaced.job, 2).await.expect("resend");
+    assert_eq!(
+        current_attempt_id(&db.pool, replaced.record_id).await,
+        Some(replaced.replacement_id)
+    );
+    let statuses: Vec<String> = sqlx::query_scalar(
+        "SELECT status FROM cw_core.chain_attempt WHERE record_id = $1 ORDER BY created_at",
+    )
+    .bind(replaced.record_id)
+    .fetch_all(&db.pool)
+    .await
+    .expect("statuses");
+    assert_eq!(statuses, ["superseded", "broadcast"]);
+}
+
+/// When what a replacement cancels dies while it is being made, and the node refuses it
+/// too, nothing can publish the record any more, and nobody else would give the money back.
+#[tokio::test]
+async fn a_replacement_that_dies_last_refunds_the_record() {
+    let db = TestDb::fresh().await.expect("test database");
+    let wallet = wallet_from_seed([61u8; 32]);
+    let replaced = replaced_once(&db.pool, &wallet, 0x61, SubmitMode::Accept).await;
+    seed_canonical_utxo(&db.pool, replaced.wallet_id, 0x64, 0, band().mid as i64).await;
+    for statement in [
+        "CREATE FUNCTION the_others_die() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN UPDATE cw_core.chain_attempt SET status = 'abandoned' \
+                  WHERE record_id = NEW.record_id AND id <> NEW.id; \
+            RETURN NULL; END $$",
+        "CREATE TRIGGER the_others_die AFTER INSERT ON cw_core.chain_attempt \
+         FOR EACH ROW EXECUTE FUNCTION the_others_die()",
+    ] {
+        sqlx::query(statement)
+            .execute(&db.pool)
+            .await
+            .expect("the originals die");
+    }
+
+    let job = replacement_of(&db.pool, &replaced).await;
+    let refused = handler(&db.pool, &wallet, SubmitMode::NodeReject);
+    refused.submit_once(&job, 1).await.expect("replace again");
+    let (status, ..) = read_record(&db.pool, replaced.record_id).await;
+    assert_eq!(status, "permanent_failure");
+    assert_eq!(count_refunds(&db.pool, replaced.record_id).await, 1);
+}
+
+/// Two transactions of one record must never both land. One that conflicts with the
+/// replacement it takes over from, but not with what that one had replaced, is not made.
+#[tokio::test]
+async fn a_replacement_cancels_everything_that_came_before_it() {
+    let db = TestDb::fresh().await.expect("test database");
+    let wallet = wallet_from_seed([62u8; 32]);
+    let replaced = replaced_once(&db.pool, &wallet, 0x63, SubmitMode::Accept).await;
+    seed_canonical_utxo(&db.pool, replaced.wallet_id, 0x65, 0, band().mid as i64).await;
+    let job = replacement_of(&db.pool, &replaced).await;
+    assert_eq!(
+        job.forced_inputs.len(),
+        2,
+        "the original's input and its own"
+    );
+    // Another lease holds the input all three would have in common.
+    sqlx::query(
+        "UPDATE cw_core.wallet_utxo SET state = 'in_flight', lease_token = $2, \
+                lease_expires_at = now() + interval '1 hour' WHERE tx_hash = $1",
+    )
+    .bind(replaced.shared.as_slice())
+    .bind(Uuid::now_v7())
+    .execute(&db.pool)
+    .await
+    .expect("lease the input");
+
+    let outcome = handler(&db.pool, &wallet, SubmitMode::Accept)
+        .submit_once(&job, 1)
+        .await
+        .expect("a verdict");
     assert!(
-        matches!(last, JobOutcome::Complete),
-        "the final contention terminalises the job, got {last:?}"
+        matches!(
+            outcome,
+            SubmitOutcome::Failed {
+                error: SubmitError::ReplacementDoesNotConflict { .. }
+            }
+        ),
+        "got {outcome:?}"
     );
-    let (status, ..) = read_record(&db.pool, record_id).await;
     assert_eq!(
-        status, "permanent_failure",
-        "the final contention refunds the charged publish instead of stranding it"
+        current_attempt_id(&db.pool, replaced.record_id).await,
+        Some(replaced.replacement_id)
     );
-    assert_eq!(
-        count_refunds(&db.pool, record_id).await,
-        1,
-        "exactly one refund is written for the stranded charged publish"
-    );
+}
+
+/// A record whose transaction has been replaced once.
+struct ReplacedOnce {
+    wallet_id: Uuid,
+    record_id: Uuid,
+    replacement_id: Uuid,
+    /// The input the original and the replacement have in common.
+    shared: [u8; 32],
+    /// The job that made the replacement.
+    job: SubmitJob,
+}
+
+/// The job that replaces the replacement in its turn.
+async fn replacement_of(pool: &sqlx::PgPool, replaced: &ReplacedOnce) -> SubmitJob {
+    let first = gateway_core::chain::attempt::load_attempt(pool, replaced.replacement_id)
+        .await
+        .expect("load")
+        .expect("exists");
+    SubmitJob {
+        request_id: "req-next".to_string(),
+        record_id: replaced.record_id,
+        replacement_for: Some(hex::encode(first.tx_hash)),
+        forced_inputs: first
+            .spent_inputs
+            .into_iter()
+            .map(|input| ForcedInput {
+                tx_hash: input.tx_hash,
+                index: input.index,
+                lovelace: input.lovelace,
+            })
+            .collect(),
+    }
+}
+
+/// Publish a record from `wallet`, whose outputs are named by `marker` and the byte after
+/// it, and replace its transaction by one that is sent as `mode` says.
+async fn replaced_once(
+    pool: &sqlx::PgPool,
+    wallet: &Wallet,
+    marker: u8,
+    mode: SubmitMode,
+) -> ReplacedOnce {
+    register_queue_policies(pool).await;
+    let (operator_id, wallet_id) = seed_operator_and_wallet(pool, &wallet.address, "active").await;
+    seed_canonical_utxo(pool, wallet_id, marker, 0, band().mid as i64).await;
+    let shared = [marker + 1; 32];
+    sqlx::query(
+        "INSERT INTO cw_core.wallet_utxo \
+           (wallet_id, tx_hash, output_index, lovelace, state, canonical, source) \
+         VALUES ($1, $2, 0, $3, 'pending_spent', false, 'snapshot')",
+    )
+    .bind(wallet_id)
+    .bind(shared.as_slice())
+    .bind(band().mid as i64)
+    .execute(pool)
+    .await
+    .expect("insert shared input");
+    seed_protocol_params(pool, 16384).await;
+    let record_id = seed_record(pool, operator_id, b"replaced-once", Some(wallet_id)).await;
+    sqlx::query("UPDATE cw_core.poe_record SET status = 'submitted' WHERE id = $1")
+        .bind(record_id)
+        .execute(pool)
+        .await
+        .expect("set submitted");
+    let spent = [(shared, 0, band().mid)];
+    let (original_id, original_tx) =
+        seed_original_attempt(pool, record_id, wallet_id, 0x9F, &spent).await;
+    let job = SubmitJob {
+        request_id: "req-replaced-once".to_string(),
+        record_id,
+        replacement_for: Some(hex::encode(original_tx)),
+        forced_inputs: vec![ForcedInput {
+            tx_hash: hex::encode(shared),
+            index: 0,
+            lovelace: band().mid,
+        }],
+    };
+    let sent = handler(pool, wallet, mode).submit_once(&job, 1).await;
+    sent.expect("replace");
+    let replacement_id = current_attempt_id(pool, record_id).await.expect("ride");
+    assert_ne!(replacement_id, original_id);
+    ReplacedOnce {
+        wallet_id,
+        record_id,
+        replacement_id,
+        shared,
+        job,
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Split-resume re-broadcast. A stranded `kind='split'` attempt (recorded before
 // broadcast, never reached the wire, no record) is recovered by the submit handler
 // re-broadcasting its durable bytes: an accept marks it broadcast for the confirm
-// authority; a deterministic reject abandons it and restores its source — but only
-// once a fresh lookup proves the split's own transaction absent from chain —
+// authority; a deterministic reject of an old one abandons it and lets go of its source,
 // closing the strand that would otherwise leave the source pending_spent forever.
 // ---------------------------------------------------------------------------
 
@@ -3627,8 +3935,10 @@ async fn a_split_resume_re_broadcasts_and_marks_the_split_broadcast_on_accept() 
     );
 }
 
+/// A split refused again and again may be in a mempool all the same. After a while it leaves
+/// its source to others, and is watched on.
 #[tokio::test]
-async fn a_split_resume_deterministic_reject_abandons_the_split_and_restores_its_source() {
+async fn a_split_refused_for_long_lets_its_source_go_and_is_still_watched() {
     let db = TestDb::fresh().await.expect("test database");
     register_queue_policies(&db.pool).await;
     let wallet = wallet_from_seed([61u8; 32]);
@@ -3636,11 +3946,7 @@ async fn a_split_resume_deterministic_reject_abandons_the_split_and_restores_its
         seed_operator_and_wallet(&db.pool, &wallet.address, "active").await;
     let (attempt_id, source) =
         seed_recorded_split(&db.pool, &wallet, operator_id, wallet_id, 0x61).await;
-    // The abandon requires the absence to be corroborated by age: a split resume
-    // is always a re-broadcast, so a young "no record" could still be indexer
-    // lag. Age the attempt past the horizon so the affirmative absence is
-    // trustworthy and the abandon may fire.
-    backdate_attempt_past_absence_horizon(&db.pool, attempt_id).await;
+    make_attempt_older(&db.pool, attempt_id, SPLIT_GIVE_UP_AFTER * 2).await;
 
     let handler = handler(&db.pool, &wallet, SubmitMode::NodeReject);
     let ctx = JobContext {
@@ -3657,29 +3963,63 @@ async fn a_split_resume_deterministic_reject_abandons_the_split_and_restores_its
     let outcome = handler.handle(ctx).await;
     assert!(matches!(outcome, JobOutcome::Complete), "got {outcome:?}");
 
-    // The node rejected the body, the lookup proved the split's own transaction
-    // absent, AND the attempt outlived the indexer-lag horizon, so the split is
-    // abandoned and its source returns to the pool: the strand that would leave
-    // the source pending_spent forever is closed.
     assert_eq!(
         attempt_status(&db.pool, attempt_id).await,
-        Some("abandoned".to_string()),
-        "a deterministic reject of a corroborated-absent split abandons it"
+        Some("superseded".to_string()),
     );
     assert_eq!(
         utxo_state(&db.pool, wallet_id, source, 0).await,
-        Some("available".to_string()),
-        "the rejected split's source is restored to the pool"
+        Some("quarantined".to_string()),
+        "the rejected split's source is let go"
     );
 }
 
-/// The split analogue of the young-absence deferral: a split resume is always a
-/// re-broadcast, so an affirmative "no record" on a young split can still be
-/// indexer lag on a self-landed transaction. The resume must leave the split
-/// recorded (source reserved) for the next sweep rather than restore a source
-/// the split may have spent on chain.
+/// The process died between recording the split and sending it. So the refused copy is the
+/// only one there is, and the split is dead however young it is.
 #[tokio::test]
-async fn a_split_resume_reject_with_a_young_absence_leaves_the_split_recorded_regression() {
+async fn a_split_refused_on_its_only_send_is_abandoned_at_once() {
+    let db = TestDb::fresh().await.expect("test database");
+    register_queue_policies(&db.pool).await;
+    let wallet = wallet_from_seed([66u8; 32]);
+    let (operator_id, wallet_id) =
+        seed_operator_and_wallet(&db.pool, &wallet.address, "active").await;
+    let (attempt_id, source) =
+        seed_recorded_split(&db.pool, &wallet, operator_id, wallet_id, 0x66).await;
+    sqlx::query("UPDATE cw_core.chain_attempt SET sends = 0 WHERE id = $1")
+        .bind(attempt_id)
+        .execute(&db.pool)
+        .await
+        .expect("never sent");
+
+    let handler = handler(&db.pool, &wallet, SubmitMode::NodeReject);
+    let outcome = handler
+        .handle(JobContext {
+            job_id: Uuid::now_v7(),
+            queue: SUBMIT_QUEUE.to_string(),
+            payload: serde_json::to_value(SplitResumeJob {
+                split_attempt_id: attempt_id,
+            })
+            .unwrap(),
+            attempt: 1,
+            is_final_attempt: false,
+            defer_count: 0,
+        })
+        .await;
+
+    assert!(matches!(outcome, JobOutcome::Complete), "got {outcome:?}");
+    assert_eq!(
+        attempt_status(&db.pool, attempt_id).await.as_deref(),
+        Some("abandoned")
+    );
+    assert_eq!(
+        utxo_state(&db.pool, wallet_id, source, 0).await.as_deref(),
+        Some("quarantined")
+    );
+}
+
+/// When a split is sent again, the node most likely refuses it for having it already. It is left recorded, its source reserved, for the next sweep.
+#[tokio::test]
+async fn a_split_refused_soon_after_it_was_made_stays_recorded() {
     let db = TestDb::fresh().await.expect("test database");
     register_queue_policies(&db.pool).await;
     let wallet = wallet_from_seed([65u8; 32]);
@@ -3688,8 +4028,6 @@ async fn a_split_resume_reject_with_a_young_absence_leaves_the_split_recorded_re
     let (attempt_id, source) =
         seed_recorded_split(&db.pool, &wallet, operator_id, wallet_id, 0x65).await;
 
-    // Deterministic reject + affirmative absence on a seconds-old split: the
-    // absence is uncorroborated, so nothing may move.
     let handler = handler(&db.pool, &wallet, SubmitMode::NodeReject);
     let ctx = JobContext {
         job_id: Uuid::now_v7(),
@@ -3708,152 +4046,12 @@ async fn a_split_resume_reject_with_a_young_absence_leaves_the_split_recorded_re
     assert_eq!(
         attempt_status(&db.pool, attempt_id).await,
         Some("recorded".to_string()),
-        "a young absence leaves the split recorded for the next sweep"
+        "the split waits for the next sweep"
     );
     assert_eq!(
         utxo_state(&db.pool, wallet_id, source, 0).await,
         Some("pending_spent".to_string()),
-        "a young absence keeps the source reserved"
-    );
-}
-
-#[tokio::test]
-async fn a_self_landed_split_rejected_on_rebroadcast_keeps_its_source_reserved_regression() {
-    let db = TestDb::fresh().await.expect("test database");
-    register_queue_policies(&db.pool).await;
-    let wallet = wallet_from_seed([62u8; 32]);
-    let (operator_id, wallet_id) =
-        seed_operator_and_wallet(&db.pool, &wallet.address, "active").await;
-    let (attempt_id, source) =
-        seed_recorded_split(&db.pool, &wallet, operator_id, wallet_id, 0x62).await;
-
-    // The split's earlier "failed" broadcast actually landed and confirmed: the
-    // re-broadcast is deterministically rejected (its source is spent by its own
-    // body) while the fresh own-tx lookup reports the split on chain.
-    let handler = handler_with_confirmations(
-        &db.pool,
-        &wallet,
-        SubmitMode::NodeReject,
-        ConfirmationsMode::OnChain,
-    );
-    let ctx = JobContext {
-        job_id: Uuid::now_v7(),
-        queue: SUBMIT_QUEUE.to_string(),
-        payload: serde_json::to_value(SplitResumeJob {
-            split_attempt_id: attempt_id,
-        })
-        .unwrap(),
-        attempt: 1,
-        is_final_attempt: false,
-        defer_count: 0,
-    };
-    let outcome = handler.handle(ctx).await;
-    assert!(matches!(outcome, JobOutcome::Complete), "got {outcome:?}");
-
-    // The self-landed split is handed to the confirm authority, never abandoned,
-    // and its source stays reserved: it is spent ON CHAIN by the split's own
-    // transaction, so restoring it would hand a spent UTxO back to the pool.
-    assert_eq!(
-        attempt_status(&db.pool, attempt_id).await,
-        Some("broadcast".to_string()),
-        "a self-landed split advances to broadcast for the confirm authority"
-    );
-    assert_eq!(
-        utxo_state(&db.pool, wallet_id, source, 0).await,
-        Some("pending_spent".to_string()),
-        "the on-chain-spent source is never returned to available"
-    );
-}
-
-#[tokio::test]
-async fn an_inconclusive_lookup_on_a_split_reject_leaves_the_split_recorded_regression() {
-    let db = TestDb::fresh().await.expect("test database");
-    register_queue_policies(&db.pool).await;
-    let wallet = wallet_from_seed([63u8; 32]);
-    let (operator_id, wallet_id) =
-        seed_operator_and_wallet(&db.pool, &wallet.address, "active").await;
-    let (attempt_id, source) =
-        seed_recorded_split(&db.pool, &wallet, operator_id, wallet_id, 0x63).await;
-
-    // The node deterministically rejects the re-broadcast, but the own-tx lookup
-    // FAILS: absence is unproven, so the resume must leave the split recorded for
-    // the next sweep rather than restore its source on an inconclusive observation.
-    let handler = handler_with_confirmations(
-        &db.pool,
-        &wallet,
-        SubmitMode::NodeReject,
-        ConfirmationsMode::LookupFails,
-    );
-    let ctx = JobContext {
-        job_id: Uuid::now_v7(),
-        queue: SUBMIT_QUEUE.to_string(),
-        payload: serde_json::to_value(SplitResumeJob {
-            split_attempt_id: attempt_id,
-        })
-        .unwrap(),
-        attempt: 1,
-        is_final_attempt: false,
-        defer_count: 0,
-    };
-    let outcome = handler.handle(ctx).await;
-    assert!(matches!(outcome, JobOutcome::Complete), "got {outcome:?}");
-
-    assert_eq!(
-        attempt_status(&db.pool, attempt_id).await,
-        Some("recorded".to_string()),
-        "an inconclusive lookup leaves the split recorded for the next sweep"
-    );
-    assert_eq!(
-        utxo_state(&db.pool, wallet_id, source, 0).await,
-        Some("pending_spent".to_string()),
-        "an inconclusive lookup keeps the source reserved"
-    );
-}
-
-#[tokio::test]
-async fn a_positive_but_incomplete_observation_on_a_split_reject_leaves_it_recorded_regression() {
-    let db = TestDb::fresh().await.expect("test database");
-    register_queue_policies(&db.pool).await;
-    let wallet = wallet_from_seed([64u8; 32]);
-    let (operator_id, wallet_id) =
-        seed_operator_and_wallet(&db.pool, &wallet.address, "active").await;
-    let (attempt_id, source) =
-        seed_recorded_split(&db.pool, &wallet, operator_id, wallet_id, 0x64).await;
-
-    // The node deterministically rejects the re-broadcast, and the own-tx lookup
-    // answers positive-but-incomplete (the provider counted the split's own
-    // just-landed transaction but its detail row lagged). Absence is unproven, so
-    // the resume must leave the split recorded rather than restore a source the
-    // split may have spent on chain.
-    let handler = handler_with_confirmations(
-        &db.pool,
-        &wallet,
-        SubmitMode::NodeReject,
-        ConfirmationsMode::Inconclusive,
-    );
-    let ctx = JobContext {
-        job_id: Uuid::now_v7(),
-        queue: SUBMIT_QUEUE.to_string(),
-        payload: serde_json::to_value(SplitResumeJob {
-            split_attempt_id: attempt_id,
-        })
-        .unwrap(),
-        attempt: 1,
-        is_final_attempt: false,
-        defer_count: 0,
-    };
-    let outcome = handler.handle(ctx).await;
-    assert!(matches!(outcome, JobOutcome::Complete), "got {outcome:?}");
-
-    assert_eq!(
-        attempt_status(&db.pool, attempt_id).await,
-        Some("recorded".to_string()),
-        "a lag-window observation leaves the split recorded for the next sweep"
-    );
-    assert_eq!(
-        utxo_state(&db.pool, wallet_id, source, 0).await,
-        Some("pending_spent".to_string()),
-        "a lag-window observation keeps the source reserved"
+        "its source stays reserved"
     );
 }
 
@@ -3916,7 +4114,7 @@ async fn two_concurrent_submits_on_one_wallet_serialize_on_the_wallet_lock() {
             matches!(
                 o,
                 SubmitOutcome::Failed {
-                    error: SubmitError::WalletLockContention
+                    error: SubmitError::NoWalletReady
                 }
             )
         })
@@ -3947,4 +4145,69 @@ async fn two_concurrent_submits_on_one_wallet_serialize_on_the_wallet_lock() {
         total_attempts, 1,
         "exactly one attempt was recorded across the race"
     );
+}
+
+/// A transaction a node took is sent again as it is, and stays what it was whatever the
+/// node answers: accepted once more, it has still not landed; refused, it is most likely
+/// in the mempool already.
+#[tokio::test]
+async fn an_unlanded_transaction_is_sent_again_and_stays_unlanded() {
+    let db = TestDb::fresh().await.expect("test database");
+    register_queue_policies(&db.pool).await;
+    let wallet = wallet_from_seed([68u8; 32]);
+    let (operator_id, wallet_id) =
+        seed_operator_and_wallet(&db.pool, &wallet.address, "active").await;
+    let (split_id, split_source) =
+        seed_recorded_split(&db.pool, &wallet, operator_id, wallet_id, 0x68).await;
+    let (source, _) = seed_canonical_utxo(&db.pool, wallet_id, 0x69, 0, band().mid as i64).await;
+    let record_id = seed_record(&db.pool, operator_id, b"sent-again", Some(wallet_id)).await;
+    let job = SubmitJob {
+        request_id: "req-sent-again".to_string(),
+        record_id,
+        replacement_for: None,
+        forced_inputs: Vec::new(),
+    };
+    handler(&db.pool, &wallet, SubmitMode::Accept)
+        .submit_once(&job, 1)
+        .await
+        .expect("first send");
+    let publish_id = current_attempt_id(&db.pool, record_id).await.expect("ride");
+    sqlx::query(
+        "UPDATE cw_core.chain_attempt SET status = 'stuck', \
+             mempool_entered_at = now() - interval '2 hours'",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("both have been waiting");
+
+    for mode in [SubmitMode::NodeReject, SubmitMode::Accept] {
+        let (handler, gateway) = handler_observable(&db.pool, &wallet, mode);
+        handler.submit_once(&job, 1).await.expect("send again");
+        let resume = JobContext {
+            job_id: Uuid::now_v7(),
+            queue: SUBMIT_QUEUE.to_string(),
+            payload: serde_json::to_value(SplitResumeJob {
+                split_attempt_id: split_id,
+            })
+            .expect("payload"),
+            attempt: 1,
+            is_final_attempt: false,
+            defer_count: 0,
+        };
+        assert!(matches!(handler.handle(resume).await, JobOutcome::Complete));
+        assert_eq!(gateway.submits(), 2, "both were sent");
+
+        for (attempt_id, source) in [(publish_id, source), (split_id, split_source)] {
+            assert_eq!(
+                attempt_status(&db.pool, attempt_id).await.as_deref(),
+                Some("stuck"),
+                "the operator still has to see it"
+            );
+            assert_eq!(
+                utxo_state(&db.pool, wallet_id, source, 0).await,
+                Some("pending_spent".to_string())
+            );
+        }
+        assert_eq!(count_refunds(&db.pool, record_id).await, 0);
+    }
 }

@@ -6,7 +6,7 @@
 //! - [`ChainGateway`] is the surface the submit and confirm paths call. Every
 //!   method is batched where the underlying provider supports a batch, and every
 //!   requested transaction hash is answered (a hash absent from the chain comes
-//!   back as [`TxConfirmation::not_on_chain`]) so a caller never has to
+//!   back as [`TxConfirmation::NotOnChain`]) so a caller never has to
 //!   distinguish "missing from the map" from "not on chain".
 //! - [`KoiosGateway`] is the Koios implementation, mirroring the
 //!   protocol-parameter source's transport patterns (lenient numerics, per-network
@@ -17,10 +17,9 @@
 //!   batch confirmation endpoint, so it fetches per hash and reads the tip once
 //!   per batch; the project id is read from a configured file path, never
 //!   hardcoded.
-//! - [`FailoverGateway`] wraps a primary and a secondary: a transient failure on
-//!   the primary (timeout/connect, 5xx, 425, 429) fails over to the secondary;
-//!   a non-transient error (a 4xx that is not 425/429) propagates without
-//!   failover. The secondary is a Blockfrost gateway when a project id is
+//! - [`FailoverGateway`] wraps a primary and a secondary: any failure of the primary
+//!   fails over to the secondary, except a proven ledger reject, which propagates. The
+//!   secondary is a Blockfrost gateway when a project id is
 //!   configured, else a second Koios instance, so the wrapper's shape is the same
 //!   on every deployment (see [`build_failover_gateway`]).
 //! - [`StubChainGateway`] is the offline test gateway. Like the wallet's stub
@@ -62,6 +61,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeZone, Utc};
+use serde_json::value::RawValue;
 use zeroize::Zeroizing;
 
 use super::egress::{ChainEgress, EgressLimits, ProviderEgress};
@@ -69,111 +69,42 @@ use super::params::{KoiosConfig, Network};
 use crate::http::{read_capped_json, read_capped_text, read_diagnostic_body, JSON_BODY_CEILING};
 use crate::{Error, Result};
 
-/// The confirmation status of a single transaction as observed on chain.
+/// What a provider knows of a transaction.
 ///
-/// `num_confirmations` is `0` and the coordinates are `None` when the
-/// transaction is not on chain (still in the mempool, or never submitted). A
-/// caller distinguishes "in mempool" from "rolled back" with the record's own
-/// `first_seen_on_chain_at`, never from this struct alone.
+/// "Not known to be on chain" is two different answers, and money hangs on the
+/// difference: a refund or a rollback that takes a provider's silence for absence undoes
+/// a transaction that is on chain. So the two are never the same value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TxConfirmation {
-    /// Confirmations the transaction has accrued (`tip - block_height + 1`), or
-    /// `0` when it is not on chain.
-    pub num_confirmations: u64,
-    /// The block height the transaction landed in, or `None` when not on chain.
-    pub block_height: Option<u64>,
-    /// The block time the transaction landed in, or `None` when not on chain.
-    pub block_time: Option<DateTime<Utc>>,
-    /// Whether the provider gave a POSITIVE signal that the transaction exists
-    /// (a `/tx_status` confirmation count, a found transaction row) even though
-    /// the complete coordinates above may be missing. This is what separates a
-    /// positive-but-incomplete observation from affirmative absence when the
-    /// numeric fields are the same not-on-chain shape; [`Self::presence`]
-    /// derives the three-way verdict from it. The confirm/reorg authority never
-    /// reads it — its incomplete-observation handling keys on the numeric
-    /// fields alone and is unchanged by this flag.
-    pub positively_seen: bool,
+pub enum TxConfirmation {
+    /// On chain. A sighting without real coordinates is never this: settling on it would
+    /// write a fabricated height or time.
+    OnChain {
+        /// Confirmations the transaction has accrued, its own block being the first.
+        num_confirmations: u64,
+        /// The height of the block the transaction landed in.
+        block_height: u64,
+        /// The time of that block.
+        block_time: DateTime<Utc>,
+    },
+    /// The provider affirmatively has no such transaction on chain. It may be in a
+    /// mempool, or on chain where this provider has not looked yet.
+    NotOnChain,
+    /// Neither: the provider knows of the transaction but gave no complete coordinates
+    /// (its endpoints lag each other, the row is half filled, a rollback is under way),
+    /// or gave no usable answer about it. To be asked again.
+    Inconclusive,
 }
 
 impl TxConfirmation {
-    /// The sentinel for a transaction the provider AFFIRMATIVELY has no record
-    /// of: not counted by a status endpoint and no transaction row (e.g. a
-    /// Blockfrost 404, or a Koios `/tx_status` null).
-    #[must_use]
-    pub fn not_on_chain() -> Self {
-        Self {
-            num_confirmations: 0,
-            block_height: None,
-            block_time: None,
-            positively_seen: false,
-        }
-    }
-
-    /// A positive-but-incomplete observation: the provider signalled the
-    /// transaction exists (a status count, a found row) but complete on-chain
-    /// coordinates were not returned — cross-endpoint replica lag, a truncated
-    /// response, a not-yet-in-a-block row, or a rollback race mid-poll.
-    ///
-    /// Numerically identical to [`Self::not_on_chain`], so the confirm
-    /// authority still treats it as not-yet-observed and never settles on a
-    /// fabricated coordinate; only [`Self::presence`] tells the two apart.
-    #[must_use]
-    pub fn inconclusive() -> Self {
-        Self {
-            num_confirmations: 0,
-            block_height: None,
-            block_time: None,
-            positively_seen: true,
-        }
-    }
-
-    /// A complete on-chain observation: a confirmation count with BOTH real
-    /// coordinates.
+    /// A complete on-chain observation.
     #[must_use]
     pub fn on_chain(num_confirmations: u64, block_height: u64, block_time: DateTime<Utc>) -> Self {
-        Self {
+        Self::OnChain {
             num_confirmations,
-            block_height: Some(block_height),
-            block_time: Some(block_time),
-            positively_seen: true,
+            block_height,
+            block_time,
         }
     }
-
-    /// The three-way presence verdict of this observation.
-    ///
-    /// Money decisions (the submit path's abandon-and-refund gate) MUST consume
-    /// this, never the bare numeric fields: the not-on-chain numeric shape is
-    /// shared by affirmative absence and a positive-but-incomplete observation,
-    /// and treating the latter as absence refunds a transaction that may in
-    /// fact be on chain. A non-zero count without coordinates is also read as
-    /// inconclusive, so no constructor drift can ever make a partial
-    /// observation look affirmatively absent.
-    #[must_use]
-    pub fn presence(&self) -> TxPresence {
-        if self.block_height.is_some() && self.block_time.is_some() {
-            TxPresence::OnChain
-        } else if self.positively_seen || self.num_confirmations > 0 {
-            TxPresence::Inconclusive
-        } else {
-            TxPresence::Absent
-        }
-    }
-}
-
-/// The three-way presence verdict a confirmation lookup yields for one
-/// transaction, consumed by decisions that must not conflate "the provider is
-/// mid-hydration" with "the transaction does not exist" (the submit path's
-/// abandon-and-refund gate).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TxPresence {
-    /// On chain with complete coordinates (a block height AND a block time).
-    OnChain,
-    /// The provider affirmatively has no record of the transaction.
-    Absent,
-    /// A positive but incomplete signal: the provider indicated the transaction
-    /// exists without returning complete coordinates. Neither presence nor
-    /// absence is proven; a caller must re-observe later.
-    Inconclusive,
 }
 
 /// A block's coordinates as read by height.
@@ -206,178 +137,32 @@ pub struct ChainTip {
     pub epoch: Option<u64>,
 }
 
-/// One Label 309 record the forward scan discovered on chain, with the block
-/// coordinates and confirmation count the scan reconciles against.
+/// One transaction under label 309 that the forward scan discovered on chain.
 ///
 /// `metadata_cbor` is the bare canonical record bytes (the on-chain chunked-bstr
 /// wrapper already unwrapped), so the structural validator and column derivation
 /// receive exactly the input they expect, byte-identical across providers.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Label309Record {
+pub struct Label309Tx {
     /// 32-byte transaction id.
     pub tx_hash: [u8; 32],
-    /// 32-byte hash of the block the transaction landed in (the reorg anchor the
-    /// cursor carries when it stops below the tip).
-    pub block_hash: [u8; 32],
     /// The block height the transaction landed in.
     pub block_height: u64,
     /// The block time the transaction landed in.
     pub block_time: DateTime<Utc>,
-    /// Confirmations derived against the tip the call was given
-    /// (`max(0, tip - block_height + 1)`).
-    pub num_confirmations: u64,
-    /// The verbatim, unwrapped Label 309 metadata CBOR.
-    pub metadata_cbor: Vec<u8>,
+    /// The verbatim, unwrapped Label 309 metadata CBOR, or `None` when the provider shows
+    /// something else under the label than the bytes of a record.
+    pub metadata_cbor: Option<Vec<u8>>,
 }
 
-/// Where the cursor may safely advance to after one forward-scan fetch.
-///
-/// The cursor advances by block height and the next tick requests records
-/// STRICTLY above it, so it must never pass a height that is not PROVEN both
-/// fully indexed by the answering provider AND fully hydrated this fetch. A
-/// provider whose metadata index lags the externally-observed tip, or a listed
-/// transaction that did not hydrate, both lower this frontier below a naive
-/// "jump to the tip" — anchoring there turns a lagging provider or a hydration
-/// gap into a re-tried barrier instead of a permanent skip. The one place a
-/// height frontier cannot express progress — a single block carrying more
-/// label-309 transactions than one window holds — is the [`Self::IntraBlock`]
-/// variant: the block is consumed piecemeal across ticks against a durable
-/// per-transaction exclusion set, so the per-tick cap is a page size, never a
-/// liveness wall.
+/// One page of the forward scan: a stretch of the chain, read in whole blocks.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ScanFrontier {
-    /// Advance the cursor to exactly `height`, anchored at `block_hash`. This is
-    /// the highest block the fetch proved fully indexed AND fully hydrated; the
-    /// next tick resumes strictly above it. A capped window, a split boundary
-    /// block, or a hydration gap all land here so the un-covered remainder above
-    /// `height` is re-fetched next tick rather than skipped.
-    Anchor { height: u64, block_hash: [u8; 32] },
-    /// The boundary block at `height` holds more un-consumed label-309
-    /// transactions than one window: this fetch consumed PART of it (the
-    /// returned records, plus `consumed_no_record` — transactions observed to
-    /// carry no chunk-array record, a verdict on the transaction, consumed with
-    /// nothing to index). The caller anchors the cursor AT `height` with
-    /// `block_hash`, remembers every consumed transaction hash durably, and the
-    /// next fetch re-reads the block excluding exactly those hashes. Which
-    /// subset a tick consumes is deliberately irrelevant — the exclusion set
-    /// makes the intra-block paging order-free, so both providers (and a
-    /// mid-block failover between them) page it identically.
-    IntraBlock {
-        /// The partially-consumed boundary block.
-        height: u64,
-        /// That block's hash: the cursor anchors here, so the standing
-        /// frontier-hash reorg check re-verifies exactly the block being
-        /// consumed.
-        block_hash: [u8; 32],
-        /// Transactions consumed this fetch that produced no record (observed
-        /// non-carriage metadata). The caller adds them to the exclusion set
-        /// alongside the returned records' hashes; leaving them out would
-        /// re-fetch them forever and starve the window.
-        consumed_no_record: Vec<[u8; 32]>,
-    },
-    /// The answering provider proved it has indexed every label-309 record up to
-    /// its own metadata watermark `indexed_to`, with none above the highest
-    /// returned record up to it. The cursor jumps to `min(tip, indexed_to)`,
-    /// never past what THIS provider can actually see, so a provider lagging the
-    /// other provider's tip can never drive the cursor over the gap.
-    CaughtUpTo { indexed_to: u64 },
-    /// No height is safe to advance to this fetch: the lowest record the fetch
-    /// proved exists could not be hydrated (a hydration gap at or below the
-    /// frontier), so there is nothing the cursor can pass without skipping it.
-    /// The cursor is left unchanged and the next tick re-fetches the same window.
-    Hold,
-}
-
-/// The result of one forward-scan fetch: the records discovered above the cursor
-/// and the safe frontier the cursor may advance to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Label309RecordsResult {
-    /// The records discovered above the cursor, ascending by block height.
-    pub records: Vec<Label309Record>,
-    /// How far the cursor may safely advance after this fetch.
-    pub frontier: ScanFrontier,
-}
-
-impl Default for Label309RecordsResult {
-    /// An empty result that advances the cursor nowhere: no records and a held
-    /// frontier. A real provider always reports a concrete watermark or anchor; the
-    /// default is the safe no-op a non-scanning stub returns.
-    fn default() -> Self {
-        Self {
-            records: Vec::new(),
-            frontier: ScanFrontier::Hold,
-        }
-    }
-}
-
-/// How a forward-scan window is cut so the cursor never anchors in the MIDDLE of a
-/// block.
-enum WindowCut {
-    /// Keep every record at or below `cutoff_height`. `None` keeps the whole window
-    /// (the cap was not reached, so the provider had nothing more above it up to its
-    /// own tip — the caught-up case the caller turns into a `CaughtUpTo` frontier);
-    /// `Some` caps the window at a complete block boundary, so more records exist
-    /// above it (the caller anchors there).
-    Keep { cutoff_height: Option<u64> },
-    /// The boundary block carries more label-309 records than one window holds, so
-    /// the cursor cannot advance past it by height. The caller consumes part of the
-    /// block and reports an [`ScanFrontier::IntraBlock`] frontier so the scan pages
-    /// through it across ticks instead of stalling.
-    SingleBlockOverflow { block_height: u64 },
-}
-
-/// Decide a block-aligned height cutoff for an ascending-by-height forward-scan
-/// window so the cursor never anchors in the MIDDLE of a block.
-///
-/// The cursor advances by block height, and the next tick requests records STRICTLY
-/// above the anchored height. So if a window were to end in the middle of a block
-/// (more records share the highest kept height than were kept), anchoring at that
-/// height would skip the same-block remainder forever.
-///
-/// `heights` are the block heights of EVERY label-309 transaction the scan knows
-/// about above the cursor, sorted ascending, up to AT LEAST `max_records + 1` when
-/// more exist — the one height past the cap is what reveals whether the
-/// `max_records`-th block is complete or split. The heights come from the listed
-/// transactions (including any whose metadata later fails to hydrate), so the cut
-/// never lands inside a block that has an un-hydrated record either:
-/// - `heights.len() <= max_records` — the scan saw everything available: keep it all
-///   (`cutoff_height` None, the caught-up case).
-/// - otherwise the window is capped at `max_records`. If the height just past the
-///   cap is STRICTLY HIGHER, the boundary block ends exactly at the cap and the cut
-///   is that boundary height. If it equals the boundary height, that block is split,
-///   so the cut is the last height strictly below it. A cut below the first height
-///   means a single block exceeds the cap (`SingleBlockOverflow`).
-fn block_aligned_window(heights: &[u64], max_records: usize) -> WindowCut {
-    if heights.len() <= max_records {
-        return WindowCut::Keep {
-            cutoff_height: None,
-        };
-    }
-    // Capped: the scan has at least one height beyond `max_records`. The boundary
-    // block is the one the cap falls in.
-    let boundary_height = heights[max_records - 1];
-    if heights[max_records] > boundary_height {
-        // The next height is a higher block, so the boundary block ends exactly at the
-        // cap: anchor at the boundary height (the whole boundary block is included).
-        return WindowCut::Keep {
-            cutoff_height: Some(boundary_height),
-        };
-    }
-    // The boundary block continues past the cap (it is split): the cutoff is the last
-    // height strictly below it, so the cursor anchors at the last fully-included block.
-    match heights
-        .iter()
-        .copied()
-        .filter(|&h| h < boundary_height)
-        .max()
-    {
-        Some(cut) => WindowCut::Keep {
-            cutoff_height: Some(cut),
-        },
-        None => WindowCut::SingleBlockOverflow {
-            block_height: boundary_height,
-        },
-    }
+pub struct Label309Page {
+    /// Every transaction under the label in the blocks the page covers, by height and
+    /// transaction id.
+    pub txs: Vec<Label309Tx>,
+    /// The last block the page covers. The next page starts above it.
+    pub through: BlockInfo,
 }
 
 /// Which provider answered a call, for tracing and the failover reason.
@@ -404,6 +189,16 @@ impl ProviderKind {
 /// is a key, so a caller never has to handle a missing entry.
 pub type TxConfirmationMap = std::collections::HashMap<[u8; 32], TxConfirmation>;
 
+/// What a lookup's answer says of `tx_hash`. An answer that leaves a hash out says nothing
+/// of it.
+#[must_use]
+pub fn observed(answers: &TxConfirmationMap, tx_hash: &[u8; 32]) -> TxConfirmation {
+    answers
+        .get(tx_hash)
+        .copied()
+        .unwrap_or(TxConfirmation::Inconclusive)
+}
+
 /// The map type [`ChainGateway::fetch_tx_cbor_by_hashes`] returns: a hash maps to
 /// its full transaction CBOR, and a hash with no on-chain transaction is absent.
 pub type TxCborMap = std::collections::HashMap<[u8; 32], Vec<u8>>;
@@ -424,19 +219,22 @@ pub trait ChainGateway: Send + Sync {
         signed_tx: &[u8],
     ) -> impl std::future::Future<Output = Result<[u8; 32]>> + Send;
 
-    /// Batch confirmation lookup. Every hash in `tx_hashes` appears in the
-    /// returned map; a hash not on chain maps to [`TxConfirmation::not_on_chain`].
-    /// The implementation chunks the request to the provider's per-tier body limit.
+    /// Batch confirmation lookup. Every hash in `tx_hashes` appears in the returned map.
+    /// A failure that concerns single hashes leaves those [`TxConfirmation::Inconclusive`]
+    /// and does not take the answers for the others with it; the lookup as a whole fails
+    /// only when the provider answered for none, or stopped answering. The implementation
+    /// chunks the request to the provider's per-tier body limit.
     fn get_tx_confirmations(
         &self,
         tx_hashes: &[[u8; 32]],
     ) -> impl std::future::Future<Output = Result<TxConfirmationMap>> + Send;
 
-    /// Read a block's coordinates by height, or `None` when no such block exists.
+    /// Read a block's coordinates by height. Asked only for a block below the tip, so a
+    /// provider that has no such block is behind, and fails.
     fn get_block_info(
         &self,
         block_height: u64,
-    ) -> impl std::future::Future<Output = Result<Option<BlockInfo>>> + Send;
+    ) -> impl std::future::Future<Output = Result<BlockInfo>> + Send;
 
     /// The current chain tip: the tip block height and the epoch the chain is in,
     /// read in one call. The forward scan is the single owner of this read and
@@ -450,53 +248,25 @@ pub trait ChainGateway: Send + Sync {
         tx_hashes: &[[u8; 32]],
     ) -> impl std::future::Future<Output = Result<TxCborMap>> + Send;
 
-    /// Forward-scan fetch: the Label 309 records strictly above `after_block_height`
-    /// up to `tip_block_height`, capped at `max_records`, ascending by block height.
+    /// Read the next page of the forward scan: the Label 309 transactions of the blocks above
+    /// `after`, up to and including `up_to`, which is above `after`.
     ///
-    /// `exclude_tx_hashes` is the durable already-consumed set of a partially
-    /// scanned boundary block (see [`ScanFrontier::IntraBlock`]): the fetch
-    /// silently drops those transactions, and an implementation widens its list
-    /// query by the exclusion count so exclusions can never crowd a full window
-    /// out of the response. Empty on an ordinary (block-aligned) fetch.
+    /// A page holds whole blocks. It ends early, at [`Label309Page::through`], when the
+    /// blocks up to there list `max_records` transactions already; a single block is
+    /// returned however many it lists, and no block holds more than a few hundred.
     ///
-    /// The records' confirmation counts are derived against `tip_block_height`, so
-    /// the scan never makes a second tip read inside the fetch. The result's
-    /// [`ScanFrontier`] reports how far the cursor may safely advance: the
-    /// answering provider's own metadata watermark when caught up (clamped so a
-    /// provider lagging the given tip cannot drive the cursor past what it has
-    /// indexed), an anchor at the highest fully-hydrated complete block when
-    /// capped or stopped below a hydration gap, or an intra-block page of a
-    /// boundary block too full for one window. Per-block enumeration is forbidden:
-    /// a provider returns records by count, not by walking every block.
-    fn fetch_label309_records_since(
+    /// The scan never comes back to a block it has passed, so a page vouches for all of
+    /// them. A provider that has not seen `up_to` yet, or that lists a transaction in the
+    /// next block without being able to show it, fails and leaves the page to another one.
+    ///
+    /// Per-block enumeration is forbidden: a provider lists records by count, not by
+    /// walking every block.
+    fn fetch_label309_page(
         &self,
-        after_block_height: u64,
-        exclude_tx_hashes: &[[u8; 32]],
-        tip_block_height: u64,
-        max_records: u32,
-    ) -> impl std::future::Future<Output = Result<Label309RecordsResult>> + Send;
-
-    /// The same forward-scan fetch, but biased to the ALTERNATE provider first.
-    ///
-    /// The forward scan uses this to recover a STUCK GAP: a height the usual
-    /// (primary-first) fetch keeps failing to advance past because the primary
-    /// cannot hydrate the transaction sitting there. A provider-specific hydration
-    /// failure (a `/tx_metadata` replica lag on Koios, a mempool/partial `/txs`
-    /// row on Blockfrost) does not surface as an error — it returns a non-advancing
-    /// frontier — so the [`FailoverGateway`]'s error-driven failover never triggers
-    /// for it, and the gap would stall the whole feed. Running the SECONDARY first
-    /// (falling back to the primary) lets the other provider resolve the stuck
-    /// height when it can, so one provider's blind spot never halts global delivery.
-    ///
-    /// For a single (non-failover) gateway this is identical to
-    /// [`Self::fetch_label309_records_since`] — there is no alternate provider.
-    fn fetch_label309_records_since_alternate(
-        &self,
-        after_block_height: u64,
-        exclude_tx_hashes: &[[u8; 32]],
-        tip_block_height: u64,
-        max_records: u32,
-    ) -> impl std::future::Future<Output = Result<Label309RecordsResult>> + Send;
+        after: u64,
+        up_to: u64,
+        max_records: usize,
+    ) -> impl std::future::Future<Output = Result<Label309Page>> + Send;
 }
 
 /// The Cardano transaction-metadata label Proof-of-Existence records are
@@ -508,6 +278,10 @@ pub const POE_METADATA_LABEL: u64 = 309;
 /// the public (keyless) tier — so fourteen 64-character hex hashes plus the
 /// JSON envelope is the most a keyless request may carry.
 pub const KOIOS_KEYLESS_CHUNK: usize = 14;
+
+/// The most rows Koios answers one listing with. No block holds as many transactions, so
+/// a listing always covers at least one whole block.
+pub const KOIOS_LIST_LIMIT: usize = 1000;
 
 /// The keyed Koios chunk size for the same bulk POST bodies. The registered
 /// tiers raise the request-body cap to about 5 KiB (the Koios API description
@@ -565,8 +339,7 @@ pub enum ChainErrorClass {
     /// and the secondary's reject may be the transaction conflicting with its
     /// own in-flight or already-landed copy. Classified TRANSIENT so the
     /// immediate abandon-and-refund can never ride it — the recorded attempt
-    /// stays in flight and the resume path re-evaluates it under the
-    /// absence-corroboration gate. Produced ONLY by [`FailoverGateway`]'s
+    /// stays in flight. Produced ONLY by [`FailoverGateway`]'s
     /// submit failover; a single provider's reject is always the plain
     /// [`Self::NodeReject`].
     NodeRejectAfterAmbiguousBroadcast {
@@ -575,9 +348,8 @@ pub enum ChainErrorClass {
         status: u16,
     },
     /// A successful response whose body did not match the expected shape (a
-    /// malformed hash, a missing field, undecodable JSON). Deterministic: a
-    /// second provider would not be expected to fare differently for the same
-    /// request, so it is non-transient and propagates.
+    /// malformed hash, a missing field, undecodable JSON). It says nothing about the
+    /// request, which another provider may well answer, so it is transient.
     BadResponse,
     /// A successful, well-shaped response carrying a value that cannot exist on
     /// chain (a transaction-metadata byte string above the ledger's 64-byte
@@ -591,17 +363,11 @@ pub enum ChainErrorClass {
 impl ChainErrorClass {
     /// Whether this class warrants a failover to the secondary provider.
     ///
-    /// Transient classes: a transport timeout or connect failure, a corrupt
-    /// provider response (on-chain-impossible data only this provider's rendering
-    /// can explain), and ANY non-success HTTP status that is not a proven ledger
-    /// reject — including a 5xx, a 425/429, and a provider-side 4xx such as a
-    /// 401/403 auth/routing misconfig or a 404 routing error: a second provider
-    /// can still serve the request or accept the body, so the failover wrapper
-    /// tries it rather than failing a well-formed transaction on a provider's
-    /// configuration error. The only non-transient classes are a malformed
-    /// response body ([`ChainErrorClass::BadResponse`]) and a proven ledger reject
-    /// ([`ChainErrorClass::NodeReject`]), neither of which a second provider would
-    /// answer differently.
+    /// Every class does but a proven ledger reject ([`ChainErrorClass::NodeReject`]),
+    /// which a second provider would repeat. A transport failure, a non-success status
+    /// (a provider-side 4xx such as a 401/403 auth misconfig included), and a response
+    /// that is malformed or carries on-chain-impossible data are all failings of this one
+    /// provider.
     #[must_use]
     pub fn is_transient(self) -> bool {
         match self {
@@ -611,10 +377,11 @@ impl ChainErrorClass {
             // treating it as transient keeps the recorded attempt in flight for
             // the corroborated resume path instead of an immediate refund.
             ChainErrorClass::Transport
+            | ChainErrorClass::BadResponse
             | ChainErrorClass::CorruptProvider
             | ChainErrorClass::Http { .. }
             | ChainErrorClass::NodeRejectAfterAmbiguousBroadcast { .. } => true,
-            ChainErrorClass::NodeReject { .. } | ChainErrorClass::BadResponse => false,
+            ChainErrorClass::NodeReject { .. } => false,
         }
     }
 
@@ -655,15 +422,10 @@ pub fn classify_chain_error(error: &Error) -> Option<ChainErrorClass> {
 
 /// Whether a chain-provider error is transient and should trigger a failover.
 ///
-/// Transient classes: a transport timeout or connect failure, a corrupt provider
-/// response, and ANY non-success HTTP status that is not a proven ledger reject —
-/// a 5xx, a 425/429, and a provider-side 4xx (401/403 auth/routing misconfig, 404
-/// routing error). A provider's configuration error must fail over to the
-/// secondary, not fail a well-formed request. The only non-transient classes are a
-/// malformed response body and a proven [`ChainErrorClass::NodeReject`], which a
-/// second provider would answer identically. An error this module did not classify
-/// (a database error mid-call) is treated as non-transient so it surfaces rather
-/// than masquerading as a provider blip.
+/// Every classified failure is, except a proven [`ChainErrorClass::NodeReject`] (see
+/// [`ChainErrorClass::is_transient`]). An error this module did not classify (a database
+/// error mid-call) is treated as non-transient so it surfaces rather than masquerading as
+/// a provider blip.
 #[must_use]
 pub fn is_transient_chain_error(error: &Error) -> bool {
     classify_chain_error(error).is_some_and(ChainErrorClass::is_transient)
@@ -703,8 +465,7 @@ pub fn is_transient_chain_error(error: &Error) -> bool {
 ///   reject the body, but only after the failover's primary arm was attempted
 ///   and failed transiently: the bytes may already be on the wire via the
 ///   primary, so the reject may be the transaction conflicting with its own
-///   in-flight or landed copy. Never an immediate abandon; the resume path
-///   re-evaluates under the absence-corroboration gate.
+///   in-flight or landed copy. Never an immediate abandon.
 /// - Any error this module did not classify (a database error raised mid-call, a
 ///   raw [`Error::ChainProvider`], a rate-limit storm) — unknown, so transient.
 ///
@@ -789,15 +550,17 @@ fn submit_status_error(
 /// - **Blockfrost `/tx/submit`** returns a string beginning `transaction submit
 ///   error ShelleyTxValidationError ... (ApplyTxError [...])`.
 ///
-/// Both therefore carry one of a small set of node-only tokens (`ApplyTxError`,
-/// `ShelleyTxValidationError`, `TxValidationErrorInCardanoMode`,
-/// `TxCmdTxSubmitValidationError`, `TxSubmitFail`, `transaction submit error`).
+/// Both therefore name the ledger's own verdict: `ApplyTxError`, and
+/// `ShelleyTxValidationError` or `TxValidationErrorInCardanoMode` around it. The wrappers
+/// outside those (`TxSubmitFail`, `TxCmdTxSubmitValidationError`, `transaction submit
+/// error`) are no proof. They also carry a node that could not be reached, and one that is
+/// of another era than the ledger, as every node is for a while around a hard fork.
 /// A routing/auth/proxy 400 — `{"error":"Bad Request","message":"route not
 /// found"}`, a Blockfrost `{"status_code":403,"error":"Forbidden",...}`, an HTML
 /// error page, a bare `Bad Request` — carries NONE of these. Generic JSON keys
 /// like `error`/`message` are deliberately NOT accepted: a misconfigured provider
 /// returns them with a 400, and treating that as a ledger reject would permanently
-/// fail and auto-refund a valid, never-broadcast transaction (the GC-2 hazard).
+/// fail and auto-refund a valid, never-broadcast transaction.
 ///
 /// A 400/422 WITHOUT one of these markers is therefore left transient → failover.
 /// When unsure, default to transient: a wrongly-retried invalid tx is cheap; a
@@ -808,26 +571,21 @@ fn body_carries_ledger_reject(body: &str) -> bool {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    // Node-only ledger-validation tokens. Each is produced ONLY by the Cardano
-    // ledger's transaction-validation path (relayed verbatim by cardano-submit-api
-    // / Blockfrost). None appears in a provider routing/auth/proxy error body.
+    // Each is produced ONLY by the Cardano ledger's transaction-validation path
+    // (relayed verbatim by cardano-submit-api / Blockfrost).
     const LEDGER_REJECT_MARKERS: &[&str] = &[
         // The ledger's apply-transaction error wrapper (every era).
         "applytxerror",
-        // cardano-submit-api / cardano-cli validation-error tags.
+        // What the node's client wraps that in.
         "shelleytxvalidationerror",
         "txvalidationerrorincardanomode",
-        "txcmdtxsubmitvalidationerror",
-        "txsubmitfail",
-        // Blockfrost's verbatim node-reject string prefix.
-        "transaction submit error",
     ];
     LEDGER_REJECT_MARKERS
         .iter()
         .any(|marker| lower.contains(marker))
 }
 
-/// A malformed-but-successful response body: deterministic, non-transient.
+/// A malformed body in a successful response.
 fn bad_response(detail: impl std::fmt::Display) -> Error {
     chain_error(ChainErrorClass::BadResponse, detail)
 }
@@ -837,6 +595,25 @@ fn bad_response(detail: impl std::fmt::Display) -> Error {
 /// verdict on the transaction it was reported for.
 fn corrupt_provider(detail: impl std::fmt::Display) -> Error {
     chain_error(ChainErrorClass::CorruptProvider, detail)
+}
+
+/// How old the newest block a provider shows may be. The chain gains one every twenty seconds
+/// or so.
+const TIP_MAX_AGE: chrono::Duration = chrono::Duration::minutes(10);
+
+/// Refuse the tip of a provider that answers and has stopped following the chain. What it says
+/// is true and never changes, so nothing would look wrong, and the other provider would not be
+/// asked.
+fn refuse_frozen_tip(provider: &str, block_time: Option<&serde_json::Value>) -> Result<()> {
+    let block_time = block_time
+        .and_then(epoch_seconds_to_date)
+        .ok_or_else(|| bad_response(format!("{provider} does not say when its tip was made")))?;
+    if block_time < Utc::now() - TIP_MAX_AGE {
+        return Err(bad_response(format!(
+            "{provider} has not seen a new block since {block_time}"
+        )));
+    }
+    Ok(())
 }
 
 /// Validate a 64-character lowercase hex transaction id and decode it to bytes.
@@ -984,70 +761,50 @@ impl KoiosGateway {
         }
     }
 
-    /// POST a JSON body to a Koios path and return the decoded array, or `None`
-    /// when the whole batch is not on chain (a 404 for the chunk). Classifies
-    /// transport and status failures so the failover wrapper can act on them.
-    async fn post_json_rows(
+    /// POST a JSON body to a Koios path and return the rows it answers with.
+    async fn post_json_rows<Row: serde::de::DeserializeOwned>(
         &self,
         path: &str,
         body: serde_json::Value,
-        label: &str,
-    ) -> Result<Option<Vec<serde_json::Value>>> {
-        self.egress.admit().await?;
-        let url = self.url(path);
-        let resp = self
-            .authorize(self.client.post(&url).json(&body))
-            .send()
+    ) -> Result<Vec<Row>> {
+        self.rows(self.client.post(self.url(path)).json(&body), path)
             .await
-            .map_err(|e| transport_error(format!("POST {url}"), &e))?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        if !resp.status().is_success() {
-            return Err(http_status_error(
-                resp.status(),
-                format!("{label} POST {url}"),
-            ));
-        }
-        let rows: Vec<serde_json::Value> = read_capped_json(resp, JSON_BODY_CEILING)
-            .await
-            .map_err(|e| bad_response(format!("{label} returned malformed JSON: {e}")))?;
-        Ok(Some(rows))
     }
 
-    /// GET a Koios path and return the decoded array, or `None` when the whole
-    /// query is not on chain (a 404). Classifies transport and status failures so
-    /// the failover wrapper can act on them. The companion of [`Self::post_json_rows`]
-    /// for the GET-shaped forward-scan list query.
-    async fn post_or_get_rows(
+    /// GET a Koios path and return the rows it answers with.
+    async fn get_rows(&self, path: &str) -> Result<Vec<serde_json::Value>> {
+        let request = self
+            .client
+            .get(self.url(path))
+            .header(reqwest::header::ACCEPT, "application/json");
+        self.rows(request, path).await
+    }
+
+    /// Send a request and return the rows of its answer, with transport and status
+    /// failures classified for the failover wrapper. Koios answers a query that matches
+    /// nothing with an empty array, so any other status, a 404 included, says nothing of
+    /// the chain.
+    async fn rows<Row: serde::de::DeserializeOwned>(
         &self,
+        request: reqwest::RequestBuilder,
         path: &str,
-        label: &str,
-    ) -> Result<Option<Vec<serde_json::Value>>> {
+    ) -> Result<Vec<Row>> {
         self.egress.admit().await?;
-        let url = self.url(path);
+        let endpoint = path.split('?').next().unwrap_or(path);
         let resp = self
-            .authorize(
-                self.client
-                    .get(&url)
-                    .header(reqwest::header::ACCEPT, "application/json"),
-            )
+            .authorize(request)
             .send()
             .await
-            .map_err(|e| transport_error(format!("GET {url}"), &e))?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
+            .map_err(|e| transport_error(format!("Koios {endpoint}"), &e))?;
         if !resp.status().is_success() {
             return Err(http_status_error(
                 resp.status(),
-                format!("{label} GET {url}"),
+                format!("Koios {endpoint}"),
             ));
         }
-        let rows: Vec<serde_json::Value> = read_capped_json(resp, JSON_BODY_CEILING)
+        read_capped_json(resp, JSON_BODY_CEILING)
             .await
-            .map_err(|e| bad_response(format!("{label} returned malformed JSON: {e}")))?;
-        Ok(Some(rows))
+            .map_err(|e| bad_response(format!("Koios {endpoint} returned malformed JSON: {e}")))
     }
 }
 
@@ -1089,33 +846,33 @@ impl ChainGateway for KoiosGateway {
             return Ok(HashMap::new());
         }
 
-        // First pass: /tx_status carries num_confirmations directly. Collect the
-        // on-chain subset (>= 1 confirmation); a mempool-only row is dropped here
-        // and answered by the not-on-chain sentinel the merge seeds.
-        let mut conf_by_hash: HashMap<[u8; 32], u64> = HashMap::new();
+        // First pass: /tx_status says which transactions are in a block, and how deep.
+        let mut statuses: HashMap<[u8; 32], Option<u64>> = HashMap::new();
+        let mut failures = PartialFailures::default();
         for chunk in tx_hashes.chunks(self.tx_hash_chunk()) {
             let body = serde_json::json!({ "_tx_hashes": hashes_to_hex(chunk) });
-            let Some(rows) = self
-                .post_json_rows("/tx_status", body, "Koios /tx_status")
-                .await?
-            else {
-                continue; // Whole chunk not on chain; the sentinel already stands.
-            };
-            for (hash, num) in parse_koios_tx_status(&rows)? {
-                conf_by_hash.insert(hash, num);
+            match self
+                .post_json_rows::<serde_json::Value>("/tx_status", body)
+                .await
+            {
+                Ok(rows) => {
+                    failures.answered += 1;
+                    statuses.extend(parse_koios_tx_status(&rows));
+                }
+                Err(e) => failures.excuse(e)?,
             }
         }
-
-        if conf_by_hash.is_empty() {
-            return Ok(tx_hashes
-                .iter()
-                .map(|h| (*h, TxConfirmation::not_on_chain()))
-                .collect());
-        }
+        failures.finish()?;
 
         // Second pass: /tx_info for the on-chain subset, pinning every optional
-        // flag to false so a future default flip never pulls fields we discard.
-        let needing_info: Vec<[u8; 32]> = conf_by_hash.keys().copied().collect();
+        // flag to false so a future default flip never pulls fields we discard. What it
+        // fails to answer stays inconclusive, all of it if need be: the first pass has
+        // already told which transactions are not on chain.
+        let needing_info: Vec<[u8; 32]> = statuses
+            .iter()
+            .filter_map(|(hash, confirmations)| confirmations.map(|_| *hash))
+            .collect();
+        let mut failures = PartialFailures::default();
         let mut info_rows: Vec<serde_json::Value> = Vec::new();
         for chunk in needing_info.chunks(self.tx_hash_chunk()) {
             let body = serde_json::json!({
@@ -1128,51 +885,29 @@ impl ChainGateway for KoiosGateway {
                 "_withdrawals": false,
                 "_bytecode": false,
             });
-            if let Some(rows) = self
-                .post_json_rows("/tx_info", body, "Koios /tx_info")
-                .await?
+            match self
+                .post_json_rows::<serde_json::Value>("/tx_info", body)
+                .await
             {
-                info_rows.extend(rows);
+                Ok(rows) => {
+                    failures.answered += 1;
+                    info_rows.extend(rows);
+                }
+                Err(e) => failures.excuse(e)?,
             }
         }
 
-        Ok(merge_koios_confirmations(
-            tx_hashes,
-            &conf_by_hash,
-            &info_rows,
-        ))
+        Ok(merge_koios_confirmations(tx_hashes, &statuses, &info_rows))
     }
 
-    async fn get_block_info(&self, block_height: u64) -> Result<Option<BlockInfo>> {
-        self.egress.admit().await?;
+    async fn get_block_info(&self, block_height: u64) -> Result<BlockInfo> {
         let path =
             format!("/blocks?block_height=eq.{block_height}&select=hash,block_time,block_height");
-        let url = self.url(&path);
-        let resp = self
-            .authorize(
-                self.client
-                    .get(&url)
-                    .header(reqwest::header::ACCEPT, "application/json"),
-            )
-            .send()
-            .await
-            .map_err(|e| transport_error(format!("GET {url}"), &e))?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        if !resp.status().is_success() {
-            return Err(http_status_error(
-                resp.status(),
-                format!("blocks GET {url}"),
-            ));
-        }
-        let rows: Vec<serde_json::Value> = read_capped_json(resp, JSON_BODY_CEILING)
-            .await
-            .map_err(|e| bad_response(format!("Koios /blocks returned malformed JSON: {e}")))?;
-        let Some(row) = rows.into_iter().next() else {
-            return Ok(None);
-        };
-        let hash = row
+        let rows = self.get_rows(&path).await?;
+        let row = rows
+            .first()
+            .ok_or_else(|| bad_response(format!("Koios has no block {block_height} yet")))?;
+        let block_hash = row
             .get("hash")
             .and_then(serde_json::Value::as_str)
             .and_then(hash_from_hex)
@@ -1181,35 +916,16 @@ impl ChainGateway for KoiosGateway {
             .get("block_time")
             .and_then(epoch_seconds_to_date)
             .ok_or_else(|| bad_response("Koios /blocks returned a malformed block_time"))?;
-        let height = row
-            .get("block_height")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(block_height);
-        Ok(Some(BlockInfo {
-            block_height: height,
-            block_hash: hash,
+        Ok(BlockInfo {
+            block_height,
+            block_hash,
             block_time,
-        }))
+        })
     }
 
     async fn get_tip(&self) -> Result<ChainTip> {
-        self.egress.admit().await?;
-        let url = self.url("/tip");
-        let resp = self
-            .authorize(
-                self.client
-                    .get(&url)
-                    .header(reqwest::header::ACCEPT, "application/json"),
-            )
-            .send()
-            .await
-            .map_err(|e| transport_error(format!("GET {url}"), &e))?;
-        if !resp.status().is_success() {
-            return Err(http_status_error(resp.status(), format!("tip GET {url}")));
-        }
-        let rows: Vec<serde_json::Value> = read_capped_json(resp, JSON_BODY_CEILING)
-            .await
-            .map_err(|e| bad_response(format!("Koios /tip returned malformed JSON: {e}")))?;
+        let rows = self.get_rows("/tip").await?;
+        refuse_frozen_tip("Koios", rows.first().and_then(|row| row.get("block_time")))?;
         parse_koios_chain_tip(&rows)
     }
 
@@ -1220,12 +936,7 @@ impl ChainGateway for KoiosGateway {
         }
         for chunk in tx_hashes.chunks(self.tx_hash_chunk()) {
             let body = serde_json::json!({ "_tx_hashes": hashes_to_hex(chunk) });
-            let Some(rows) = self
-                .post_json_rows("/tx_cbor", body, "Koios /tx_cbor")
-                .await?
-            else {
-                continue; // Whole chunk not on chain; absent from the map.
-            };
+            let rows: Vec<serde_json::Value> = self.post_json_rows("/tx_cbor", body).await?;
             for row in &rows {
                 let Some(hash) = row.get("tx_hash").and_then(serde_json::Value::as_str) else {
                     continue;
@@ -1244,282 +955,52 @@ impl ChainGateway for KoiosGateway {
         Ok(out)
     }
 
-    async fn fetch_label309_records_since(
+    async fn fetch_label309_page(
         &self,
-        after_block_height: u64,
-        exclude_tx_hashes: &[[u8; 32]],
-        tip_block_height: u64,
-        max_records: u32,
-    ) -> Result<Label309RecordsResult> {
-        // Bulk-select every label-309 transaction above the cursor in one call,
-        // ordered ascending by block height. This is the O(records) path: the provider
-        // returns records by count, never by walking every block. Fetch ONE more than
-        // the per-tick cap (`max_records + 1`) so the cursor cut can tell whether the
-        // `max_records`-th block is complete or split (the extra row reveals whether
-        // the boundary block continues), and never anchor the cursor mid-block. The
-        // limit is additionally widened by the exclusion count: the already-consumed
-        // part of a partially-scanned boundary block sorts at the front of the
-        // response (its block is the lowest above the cursor), so without the widening
-        // it could crowd every new row out and starve the window.
-        let max_records = max_records as usize;
-        let fetch_limit = max_records
-            .saturating_add(exclude_tx_hashes.len())
-            .saturating_add(1);
+        after: u64,
+        up_to: u64,
+        max_records: usize,
+    ) -> Result<Label309Page> {
+        // An instance that lags does not say so: its listing just ends early.
+        let end = self.get_block_info(up_to).await?;
         let path = format!(
-            "/tx_by_metalabel?_label={POE_METADATA_LABEL}&_after_block_height={after_block_height}\
-             &order=block_height.asc&limit={fetch_limit}"
+            "/tx_by_metalabel?_label={POE_METADATA_LABEL}&_after_block_height={after}\
+             &block_height=lte.{up_to}&order=block_height.asc&limit={KOIOS_LIST_LIMIT}"
         );
-        let rows = match self
-            .post_or_get_rows(&path, "Koios /tx_by_metalabel")
-            .await?
-        {
-            Some(rows) if !rows.is_empty() => rows,
-            // No transactions above the cursor: caught up to the chain head. Koios
-            // serves its list and its tip from the same dbsync, so its metadata
-            // watermark is the tip it was given; the caller clamps to the tip.
-            _ => {
-                return Ok(Label309RecordsResult {
-                    records: Vec::new(),
-                    frontier: ScanFrontier::CaughtUpTo {
-                        indexed_to: tip_block_height,
-                    },
-                })
-            }
-        };
-
-        let page = parse_koios_metalabel_rows(&rows);
-        // A row the parser could not decode is malformed provider data, not a
-        // safely-ignorable foreign row: every `/tx_by_metalabel` row IS a label-309
-        // transaction. Dropping it and advancing the cursor would permanently skip a
-        // real on-chain record, so fail the tick as a retryable bad response. The
-        // cursor does not move; failover/retry re-fetches the page, and the next pass
-        // re-attempts from the same frontier.
-        if page.dropped > 0 {
-            return Err(bad_response(format!(
-                "Koios /tx_by_metalabel returned {} unparseable row(s) of {}",
-                page.dropped,
-                rows.len()
-            )));
+        let rows = self.get_rows(&path).await?;
+        let mut listed = parse_koios_metalabel_rows(&rows)?;
+        listed.retain(|tx| tx.block_height > after && tx.block_height <= up_to);
+        listed.sort_by_key(|tx| (tx.block_height, tx.tx_hash));
+        let mut end = end;
+        if rows.len() >= KOIOS_LIST_LIMIT {
+            // The listing stops somewhere in its last block.
+            let cut_block = listed.last().map(|tx| tx.block_height);
+            listed.retain(|tx| Some(tx.block_height) < cut_block);
+            end = last_block(&listed).ok_or_else(|| {
+                bad_response("Koios /tx_by_metalabel lists more in one block than fits in one")
+            })?;
         }
-        // Drop the already-consumed transactions of a partially-scanned boundary
-        // block. If EVERY listed row was excluded, the response was necessarily
-        // shorter than the widened fetch limit (the exclusion set is strictly
-        // smaller than it), so the provider proved it has nothing new above the
-        // cursor: caught up.
-        let listed: Vec<ListedTx> = if exclude_tx_hashes.is_empty() {
-            page.listed
-        } else {
-            let exclude: std::collections::HashSet<[u8; 32]> =
-                exclude_tx_hashes.iter().copied().collect();
-            page.listed
-                .into_iter()
-                .filter(|t| !exclude.contains(&t.tx_hash))
-                .collect()
-        };
-        if listed.is_empty() {
-            // No well-formed un-consumed rows at all: caught up to the chain head,
-            // clamped to the tip by the caller.
-            return Ok(Label309RecordsResult {
-                records: Vec::new(),
-                frontier: ScanFrontier::CaughtUpTo {
-                    indexed_to: tip_block_height,
-                },
-            });
-        }
-
-        // Decide the block-aligned cutoff from the LISTED heights (which include any
-        // row whose metadata later fails to hydrate), against the per-tick cap. Using
-        // the listed heights — not the post-hydration records — keeps the cut from
-        // landing inside a block that has an un-hydrated record (re-discovered next
-        // tick). The `max_records + 1`th listed height reveals whether the boundary
-        // block is complete or split.
-        let listed_heights: Vec<u64> = listed.iter().map(|t| t.block_height).collect();
-        let cutoff_height = match block_aligned_window(&listed_heights, max_records) {
-            WindowCut::Keep { cutoff_height, .. } => cutoff_height,
-            WindowCut::SingleBlockOverflow { block_height } => {
-                // The boundary block alone carries more un-consumed label-309
-                // transactions than one window: consume a page of it and report an
-                // intra-block frontier so the scan progresses THROUGH the block
-                // across ticks instead of stalling on it.
-                return self
-                    .fetch_intra_block_page(listed, block_height, max_records, tip_block_height)
-                    .await;
-            }
-        };
-
-        // Only the listed transactions inside the kept window are hydrated, so a
-        // trimmed (split or surplus) trailing block is not fetched this tick.
-        let kept: Vec<ListedTx> = match cutoff_height {
-            Some(cut) => listed
-                .into_iter()
-                .filter(|t| t.block_height <= cut)
-                .collect(),
-            None => listed,
-        };
-
-        let (metadata_by_hash, observed_hashes) = self.hydrate_label309_metadata(&kept).await?;
-
-        // Resolve the records AND the safe frontier from the kept listed
-        // transactions and what actually came back. A listed tx whose `/tx_metadata`
-        // row was NOT returned (cross-endpoint replica lag) is a HYDRATION GAP: the
-        // resolver caps the frontier strictly below the earliest such gap so the
-        // next tick re-fetches it. A listed tx whose row WAS returned but is a
-        // non-carriage is a clean skip, never a gap. The window was kept whole (the
-        // provider had no more records above the kept set up to its own tip) only
-        // when the cap was not reached.
-        let window_caught_up = cutoff_height.is_none();
-        Ok(resolve_scan_frontier(
-            &kept,
-            &metadata_by_hash,
-            &observed_hashes,
-            tip_block_height,
-            window_caught_up,
-        ))
-    }
-
-    async fn fetch_label309_records_since_alternate(
-        &self,
-        after_block_height: u64,
-        exclude_tx_hashes: &[[u8; 32]],
-        tip_block_height: u64,
-        max_records: u32,
-    ) -> Result<Label309RecordsResult> {
-        // A single Koios gateway has no alternate provider, so the alternate fetch
-        // is the same fetch.
-        self.fetch_label309_records_since(
-            after_block_height,
-            exclude_tx_hashes,
-            tip_block_height,
-            max_records,
-        )
-        .await
+        let end = keep_first_blocks(&mut listed, max_records).unwrap_or(end);
+        let contents = self.label309_contents(&listed).await?;
+        label309_page(&listed, &contents, end)
     }
 }
 
 impl KoiosGateway {
-    /// Fetch the chunked metadata for the kept listed transactions in tier-sized
-    /// chunks, then unwrap each label-309 entry's bstr-chunk array into the bare
-    /// canonical record bytes the validator expects. Returns BOTH the carriage
-    /// records (`metadata_by_hash`) AND every hash `/tx_metadata` returned a row
-    /// for at all (`observed_hashes`) — the two differ for a listed tx whose row
-    /// was returned but is genuinely not a chunk-array carriage (a verdict on the
-    /// TRANSACTION, a clean skip), versus a listed tx whose row was NOT returned
-    /// (a true hydration gap the cursor must not pass).
-    async fn hydrate_label309_metadata(
-        &self,
-        kept: &[ListedTx],
-    ) -> Result<(
-        HashMap<[u8; 32], Vec<u8>>,
-        std::collections::HashSet<[u8; 32]>,
-    )> {
-        let mut metadata_by_hash: HashMap<[u8; 32], Vec<u8>> = HashMap::new();
-        let mut observed_hashes: std::collections::HashSet<[u8; 32]> =
-            std::collections::HashSet::new();
-        let hashes: Vec<[u8; 32]> = kept.iter().map(|t| t.tx_hash).collect();
-        for chunk in hashes.chunks(self.tx_hash_chunk()) {
-            let body = serde_json::json!({ "_tx_hashes": hashes_to_hex(chunk) });
-            let Some(meta_rows) = self
-                .post_json_rows("/tx_metadata", body, "Koios /tx_metadata")
-                .await?
-            else {
-                continue;
-            };
-            for row in &meta_rows {
-                // Record every row's tx hash as observed (the metadata WAS returned),
-                // independent of whether it is a label-309 carriage.
-                if let Some(hash) = row
-                    .get("tx_hash")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(hash_from_hex)
-                {
-                    observed_hashes.insert(hash);
-                }
-                // A provider-impossible chunk propagates (`?`) and fails the
-                // whole fetch, so the scan tick aborts with the cursor where it
-                // was and the failover/retry path re-reads the page — the
-                // cursor must never advance past a transaction the provider
-                // mis-rendered. A row that is genuinely not a label-309
-                // carriage resolves to `None`: a verdict on the transaction,
-                // skipped (but its row WAS observed, so it is not a gap).
-                if let Some((hash, cbor)) = parse_koios_metadata_row(row)? {
-                    metadata_by_hash.insert(hash, cbor);
+    /// What the listed transactions carry under label 309, read in tier-sized chunks.
+    async fn label309_contents(&self, listed: &[ListedTx]) -> Result<ListedContents> {
+        let mut contents = ListedContents::new();
+        for chunk in listed.chunks(self.tx_hash_chunk()) {
+            let hashes: Vec<[u8; 32]> = chunk.iter().map(|tx| tx.tx_hash).collect();
+            let body = serde_json::json!({ "_tx_hashes": hashes_to_hex(&hashes) });
+            let rows: Vec<KoiosMetadataRow> = self.post_json_rows("/tx_metadata", body).await?;
+            for row in &rows {
+                if let Some((tx_hash, content)) = parse_koios_metadata_row(row)? {
+                    contents.insert(tx_hash, content);
                 }
             }
         }
-        Ok((metadata_by_hash, observed_hashes))
-    }
-
-    /// Consume one page of a boundary block whose un-consumed label-309
-    /// transaction count exceeds the per-tick cap.
-    ///
-    /// Takes up to `max_records` of the block's listed (exclusion-filtered)
-    /// transactions — WHICH subset is irrelevant, because the caller's durable
-    /// exclusion set makes the paging order-free — hydrates their metadata, and
-    /// reports an [`ScanFrontier::IntraBlock`] frontier carrying the block's own
-    /// hash plus the observed-non-carriage hashes so every consumed transaction
-    /// joins the exclusion set. A transaction whose metadata row did not come
-    /// back is left un-consumed (not excluded), so the next tick retries it; if
-    /// NOTHING in the page hydrated there is no progress to record and the
-    /// frontier holds (the scan's stuck-gap machinery takes over).
-    async fn fetch_intra_block_page(
-        &self,
-        listed: Vec<ListedTx>,
-        block_height: u64,
-        max_records: usize,
-        tip_block_height: u64,
-    ) -> Result<Label309RecordsResult> {
-        let kept: Vec<ListedTx> = listed
-            .into_iter()
-            .filter(|t| t.block_height == block_height)
-            .take(max_records)
-            .collect();
-        let Some(block_hash) = kept.first().map(|t| t.block_hash) else {
-            // Unreachable: an overflow verdict proves the block has listed rows.
-            return Ok(Label309RecordsResult {
-                records: Vec::new(),
-                frontier: ScanFrontier::Hold,
-            });
-        };
-
-        let (metadata_by_hash, observed_hashes) = self.hydrate_label309_metadata(&kept).await?;
-
-        let mut records = Vec::new();
-        let mut consumed_no_record = Vec::new();
-        for t in &kept {
-            if let Some(metadata_cbor) = metadata_by_hash.get(&t.tx_hash) {
-                records.push(Label309Record {
-                    tx_hash: t.tx_hash,
-                    block_hash: t.block_hash,
-                    block_height: t.block_height,
-                    block_time: t.block_time,
-                    num_confirmations: tip_block_height.saturating_sub(t.block_height) + 1,
-                    metadata_cbor: metadata_cbor.clone(),
-                });
-            } else if observed_hashes.contains(&t.tx_hash) {
-                // Observed but not a chunk-array carriage: a verdict on the
-                // transaction, consumed with nothing to index.
-                consumed_no_record.push(t.tx_hash);
-            }
-            // Not observed at all: a hydration gap; leave it un-consumed so the
-            // next tick (which will not exclude it) retries it.
-        }
-
-        if records.is_empty() && consumed_no_record.is_empty() {
-            // Nothing in the page hydrated: no consumed transaction to record, so
-            // there is no safe progress marker this tick.
-            return Ok(Label309RecordsResult {
-                records: Vec::new(),
-                frontier: ScanFrontier::Hold,
-            });
-        }
-        Ok(Label309RecordsResult {
-            records,
-            frontier: ScanFrontier::IntraBlock {
-                height: block_height,
-                block_hash,
-                consumed_no_record,
-            },
-        })
+        Ok(contents)
     }
 }
 
@@ -1568,57 +1049,41 @@ fn parse_optional_u64(value: Option<&serde_json::Value>) -> Option<u64> {
     }
 }
 
-/// Parse a Koios `/tx_status` response body into the `(hash, num_confirmations)`
-/// pairs the confirmation lookup builds on, ignoring mempool-only rows.
+/// Parse a Koios `/tx_status` response body: the confirmations of each transaction that is
+/// in a block, `None` for one Koios says is not.
 ///
-/// Split out from the transport so the on-chain/in-mempool classification is
-/// testable against a committed fixture with no network.
-pub fn parse_koios_tx_status(rows: &[serde_json::Value]) -> Result<Vec<([u8; 32], u64)>> {
-    let mut out = Vec::new();
-    for row in rows {
-        let Some(hash) = row
-            .get("tx_hash")
-            .and_then(serde_json::Value::as_str)
-            .and_then(hash_from_hex)
-        else {
-            continue;
-        };
-        let num = match row.get("num_confirmations") {
-            None | Some(serde_json::Value::Null) => continue,
-            Some(serde_json::Value::Number(n)) => n.as_u64(),
-            Some(serde_json::Value::String(s)) => s.parse::<u64>().ok(),
-            Some(_) => {
-                return Err(bad_response(
-                    "Koios /tx_status num_confirmations is not numeric",
-                ))
+/// Koios counts the blocks on top of the transaction's own, so it answers zero for one in
+/// the newest block; the count is raised by one to match [`TxConfirmation::OnChain`].
+///
+/// A row that cannot be read is left out, like one Koios did not send: it says nothing.
+///
+/// Split out from the transport so the classification is testable against a committed
+/// fixture with no network.
+#[must_use]
+pub fn parse_koios_tx_status(rows: &[serde_json::Value]) -> HashMap<[u8; 32], Option<u64>> {
+    rows.iter()
+        .filter_map(|row| {
+            let hash = hash_from_hex(row.get("tx_hash")?.as_str()?)?;
+            let confirmations = row.get("num_confirmations")?;
+            let parsed = parse_optional_u64(Some(confirmations));
+            if parsed.is_none() && !confirmations.is_null() {
+                tracing::warn!(tx_hash = %hex::encode(hash), "unreadable Koios /tx_status row");
+                return None;
             }
-        };
-        let num =
-            num.ok_or_else(|| bad_response("Koios /tx_status num_confirmations is not numeric"))?;
-        if num >= 1 {
-            out.push((hash, num));
-        }
-    }
-    Ok(out)
+            Some((hash, parsed.map(|on_top| on_top.saturating_add(1))))
+        })
+        .collect()
 }
 
-/// Merge the two Koios confirmation passes into the answer map.
+/// Merge the two Koios confirmation passes into the answer map, which has every requested
+/// hash.
 ///
-/// Seeds every requested hash with the not-on-chain sentinel and hydrates the
-/// on-chain subset's coordinates from the `/tx_info` rows. The result answers
-/// every requested hash, never omits one.
-///
-/// A confirmation is reported ONLY when `/tx_info` supplied a real block height:
-/// a positive `num_confirmations` is meaningless without coordinates and must
-/// never co-exist with a `None` height. A hash that `/tx_status` counted as
-/// confirmed but `/tx_info` could not hydrate with complete coordinates
-/// (cross-endpoint replica lag, a truncated response, or a rollback race
-/// mid-poll) therefore keeps the not-on-chain NUMERIC shape — the confirm
-/// authority waits for a complete lookup rather than settling a record at a
-/// fabricated height 0 — but is marked [`TxConfirmation::inconclusive`], not
-/// absent: `/tx_status` positively saw it, so a money decision (the submit
-/// path's abandon-and-refund gate) must not read the lag window as proof the
-/// transaction does not exist.
+/// A transaction is reported on chain ONLY when `/tx_info` supplied BOTH a real block
+/// height and a real block time: a count is meaningless without coordinates, and settling
+/// a record on a partial row would fabricate one. A hash that `/tx_status` counted but
+/// `/tx_info` could not hydrate (cross-endpoint replica lag, a truncated response, or a
+/// rollback race mid-poll) is [`TxConfirmation::Inconclusive`], and so is one `/tx_status`
+/// did not answer for.
 ///
 /// Split out from the transport so the full two-step behaviour, including the
 /// incomplete-`/tx_info` case, is testable against committed fixtures with no
@@ -1626,12 +1091,15 @@ pub fn parse_koios_tx_status(rows: &[serde_json::Value]) -> Result<Vec<([u8; 32]
 #[must_use]
 pub fn merge_koios_confirmations(
     requested: &[[u8; 32]],
-    conf_by_hash: &HashMap<[u8; 32], u64>,
+    statuses: &HashMap<[u8; 32], Option<u64>>,
     info_rows: &[serde_json::Value],
 ) -> TxConfirmationMap {
     let mut out: TxConfirmationMap = requested
         .iter()
-        .map(|h| (*h, TxConfirmation::not_on_chain()))
+        .map(|hash| match statuses.get(hash) {
+            Some(None) => (*hash, TxConfirmation::NotOnChain),
+            Some(Some(_)) | None => (*hash, TxConfirmation::Inconclusive),
+        })
         .collect();
 
     for row in info_rows {
@@ -1642,17 +1110,12 @@ pub fn merge_koios_confirmations(
         else {
             continue;
         };
-        let Some(&num) = conf_by_hash.get(&hash) else {
+        let Some(Some(num)) = statuses.get(&hash) else {
             continue;
         };
-        // A confirmation must carry BOTH real coordinates: a row missing either the
-        // block height or the block time is an incomplete observation, not an on-chain
-        // one, and stays the not-on-chain sentinel (the seed) so a partially-hydrated
-        // response can never manufacture a fabricated coordinate downstream. The
-        // height is read leniently (a number OR a quoted-string integer) because some
-        // Koios deployments quote even numeric fields; reading it strictly would skip a
-        // legitimately confirmed tx on such a deployment. The time goes through the
-        // same lenient epoch parse.
+        // Both are read leniently (a number OR a quoted-string integer) because some
+        // Koios deployments quote even numeric fields; reading them strictly would skip a
+        // legitimately confirmed tx on such a deployment.
         let Some(block_height) = parse_optional_u64(row.get("block_height")) else {
             continue;
         };
@@ -1661,30 +1124,58 @@ pub fn merge_koios_confirmations(
         };
         out.insert(
             hash,
-            TxConfirmation::on_chain(num, block_height, block_time),
+            TxConfirmation::on_chain(*num, block_height, block_time),
         );
-    }
-
-    // Every hash `/tx_status` counted that the loop above could not hydrate with
-    // complete coordinates (no `/tx_info` row, or a row missing the height or
-    // the time) is a positive-but-incomplete observation, NOT affirmative
-    // absence. Mark it inconclusive: the numeric shape stays the not-on-chain
-    // sentinel (the confirm authority's behaviour is unchanged), but the
-    // presence verdict stops a refund from riding a provider-lag window.
-    for hash in conf_by_hash.keys() {
-        if let Some(entry) = out.get_mut(hash) {
-            if entry.block_height.is_none() {
-                *entry = TxConfirmation::inconclusive();
-            }
-        }
     }
 
     out
 }
 
-/// One transaction the forward-scan list query returned, before its metadata is
-/// hydrated: the coordinates, kept separate so the metadata fetch and the final
-/// assembly stay testable against committed fixtures with no HTTP.
+/// Keeps a batched lookup going past the requests its provider fails on, so that one
+/// transaction a provider cannot answer for does not keep the rest from being seen.
+#[derive(Default)]
+struct PartialFailures {
+    /// Requests answered so far.
+    answered: usize,
+    /// Requests failed so far.
+    failed: usize,
+    /// The last failure, for when nothing was answered.
+    last: Option<Error>,
+}
+
+impl PartialFailures {
+    /// How many more requests may fail than are answered before the provider counts as
+    /// down and the rest are not tried.
+    const MARGIN: usize = 3;
+
+    /// Pass over a failed request, or return the error when it concerns the provider and
+    /// not the request: it is limiting us, unreachable, refuses our credentials, or fails
+    /// on nearly everything.
+    fn excuse(&mut self, error: Error) -> Result<()> {
+        let concerns_the_request = match classify_chain_error(&error) {
+            Some(ChainErrorClass::BadResponse) => true,
+            Some(ChainErrorClass::Http { status }) => status == 400 || status >= 500,
+            _ => false,
+        };
+        self.failed += 1;
+        if !concerns_the_request || self.failed > self.answered + Self::MARGIN {
+            return Err(error);
+        }
+        tracing::warn!(error = %error, "a chain provider failed on part of a confirmation lookup");
+        self.last = Some(error);
+        Ok(())
+    }
+
+    /// The outcome of the whole lookup: an error if every request failed.
+    fn finish(self) -> Result<()> {
+        match self.last {
+            Some(error) if self.answered == 0 => Err(error),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// One transaction a provider lists under label 309.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListedTx {
     /// 32-byte transaction id.
@@ -1697,139 +1188,181 @@ pub struct ListedTx {
     pub block_time: DateTime<Utc>,
 }
 
-/// The outcome of parsing a Koios `/tx_by_metalabel` page: the well-formed
-/// transactions plus a count of rows that could not be parsed.
-///
-/// Every row a metalabel query returns IS a label-309 transaction by
-/// construction (the query filters on the label), so a row whose coordinates do
-/// not parse is malformed provider data, not a safely-ignorable foreign row. The
-/// scan must not silently drop it and advance the cursor past a real on-chain
-/// record, so the count is surfaced to the caller.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct MetalabelPage {
-    /// The well-formed transactions, in the order the provider returned them.
-    pub listed: Vec<ListedTx>,
-    /// How many rows could not be parsed (a malformed hash, block hash, height,
-    /// or timestamp). A non-zero count fails the scan tick rather than skipping.
-    pub dropped: usize,
+/// What listed transactions carry under label 309: the bytes of a record, or `None` for
+/// something that is no record. A transaction the provider could not show is left out.
+pub type ListedContents = HashMap<[u8; 32], ListedContent>;
+
+/// What one listed transaction carries under label 309, as in [`ListedContents`].
+pub type ListedContent = Option<Vec<u8>>;
+
+/// The last block of a listing in ascending order, or `None` when it is empty.
+fn last_block(listed: &[ListedTx]) -> Option<BlockInfo> {
+    listed.last().map(|tx| BlockInfo {
+        block_height: tx.block_height,
+        block_hash: tx.block_hash,
+        block_time: tx.block_time,
+    })
 }
 
-/// Parse a Koios `/tx_by_metalabel` response body into the listed transactions
-/// the forward scan hydrates, counting any row whose hash, block hash, height,
-/// or timestamp does not parse.
+/// Cut a listing in ascending order down to its first blocks, as many as hold
+/// `max_records` transactions together but one at the least. Returns the last block kept,
+/// or `None` when nothing had to go.
+pub fn keep_first_blocks(listed: &mut Vec<ListedTx>, max_records: usize) -> Option<BlockInfo> {
+    let first_out = listed.get(max_records)?.block_height;
+    let lowest = listed.first()?.block_height;
+    let before = listed.len();
+    listed.retain(|tx| tx.block_height < first_out || tx.block_height == lowest);
+    (listed.len() < before)
+        .then(|| last_block(listed))
+        .flatten()
+}
+
+/// Make the page that ends at `end` out of a listing in ascending order and what its
+/// transactions carry. A transaction whose content is missing ends the page below its
+/// block, to be read by a later page; with nothing below it there is no page.
+pub fn label309_page(
+    listed: &[ListedTx],
+    contents: &ListedContents,
+    end: BlockInfo,
+) -> Result<Label309Page> {
+    let unread = listed
+        .iter()
+        .find(|tx| !contents.contains_key(&tx.tx_hash))
+        .map(|tx| tx.block_height);
+    let (listed, through) = match unread {
+        None => (listed, end),
+        Some(height) => {
+            let below = listed.partition_point(|tx| tx.block_height < height);
+            let listed = &listed[..below];
+            let through = last_block(listed).ok_or_else(|| {
+                bad_response(format!(
+                    "a label-309 transaction of block {height} is listed but not shown"
+                ))
+            })?;
+            (listed, through)
+        }
+    };
+    let txs = listed.iter().map(|tx| Label309Tx {
+        tx_hash: tx.tx_hash,
+        block_height: tx.block_height,
+        block_time: tx.block_time,
+        metadata_cbor: contents.get(&tx.tx_hash).cloned().flatten(),
+    });
+    Ok(Label309Page {
+        txs: txs.collect(),
+        through,
+    })
+}
+
+/// Parse a Koios `/tx_by_metalabel` response body into the transactions it lists.
+///
+/// Every row is a label-309 transaction, so one that does not parse is malformed provider
+/// data and fails the whole listing: leaving it out would lose a record for good.
 ///
 /// `block_height` is read leniently as a number OR a quoted-string integer,
-/// because some Koios deployments render even numeric fields as quoted strings;
-/// reading it strictly would drop every row on such a deployment.
-///
-/// Split out from the transport so the list parse is testable against a committed
-/// fixture with no network.
-#[must_use]
-pub fn parse_koios_metalabel_rows(rows: &[serde_json::Value]) -> MetalabelPage {
-    let mut listed = Vec::new();
-    let mut dropped = 0usize;
-    for row in rows {
-        let Some(tx_hash) = row
-            .get("tx_hash")
+/// because some Koios deployments render even numeric fields as quoted strings.
+pub fn parse_koios_metalabel_rows(rows: &[serde_json::Value]) -> Result<Vec<ListedTx>> {
+    let hash = |row: &serde_json::Value, field: &str| {
+        row.get(field)
             .and_then(serde_json::Value::as_str)
             .and_then(hash_from_hex)
-        else {
-            dropped += 1;
-            continue;
-        };
-        let Some(block_hash) = row
-            .get("block_hash")
-            .and_then(serde_json::Value::as_str)
-            .and_then(hash_from_hex)
-        else {
-            dropped += 1;
-            continue;
-        };
-        let Some(block_height) = parse_optional_u64(row.get("block_height")) else {
-            dropped += 1;
-            continue;
-        };
-        let Some(block_time) = row.get("tx_timestamp").and_then(epoch_seconds_to_date) else {
-            dropped += 1;
-            continue;
-        };
-        listed.push(ListedTx {
-            tx_hash,
-            block_hash,
-            block_height,
-            block_time,
-        });
-    }
-    MetalabelPage { listed, dropped }
+    };
+    rows.iter()
+        .map(|row| {
+            Some(ListedTx {
+                tx_hash: hash(row, "tx_hash")?,
+                block_hash: hash(row, "block_hash")?,
+                block_height: parse_optional_u64(row.get("block_height"))?,
+                block_time: row.get("tx_timestamp").and_then(epoch_seconds_to_date)?,
+            })
+        })
+        .collect::<Option<Vec<ListedTx>>>()
+        .ok_or_else(|| bad_response("Koios /tx_by_metalabel returned an unreadable row"))
 }
 
-/// Parse one Koios `/tx_metadata` row into a `(tx_hash, unwrapped_record_bytes)`
-/// pair.
+/// One row of a Koios `/tx_metadata` answer.
+///
+/// The metadata is whatever a stranger put on chain, so it stays unparsed text
+/// here: a value nested deeper than the JSON parser allows would otherwise fail
+/// the whole batch, and with it hold the scan in front of one transaction.
+#[derive(Debug, serde::Deserialize)]
+pub struct KoiosMetadataRow {
+    #[serde(default)]
+    tx_hash: Option<String>,
+    #[serde(default)]
+    metadata: Option<Box<RawValue>>,
+}
+
+/// Parse one Koios `/tx_metadata` row into a transaction and what it carries under label
+/// 309.
 ///
 /// The on-chain label-309 metadatum is a CBOR array of byte-string chunks (each
 /// <= 64 bytes); Koios renders it as a JSON array of `"0x<hex>"` strings.
 /// Concatenating the decoded chunks recovers the bare canonical record bytes the
 /// validator expects.
 ///
-/// `Ok(None)` is a verdict on the TRANSACTION: the row carries no label-309
-/// entry, or the entry is genuinely not the chunk-array carriage (shapes that
-/// can exist on chain), so the caller skips it. An error is a verdict on the
-/// PROVIDER: a chunk no chain could carry (see `label309_chunks_from_json`),
-/// which must fail the fetch — never skip the transaction — so the scan
-/// cursor cannot advance past a mis-rendered record.
-pub fn parse_koios_metadata_row(row: &serde_json::Value) -> Result<Option<([u8; 32], Vec<u8>)>> {
-    let Some(tx_hash) = row
-        .get("tx_hash")
-        .and_then(serde_json::Value::as_str)
-        .and_then(hash_from_hex)
+/// `Ok(None)` is a row that shows no label 309, which a listed transaction has.
+/// `Ok(Some((_, None)))` is a verdict on the TRANSACTION: what it carries there is not the
+/// chunk-array carriage (shapes that can exist on chain). An error is a verdict on the
+/// PROVIDER: a chunk no chain could carry (see `label309_chunks_from_json`).
+pub fn parse_koios_metadata_row(
+    row: &KoiosMetadataRow,
+) -> Result<Option<([u8; 32], ListedContent)>> {
+    let Some(tx_hash) = row.tx_hash.as_deref().and_then(hash_from_hex) else {
+        return Ok(None);
+    };
+    let labels = row
+        .metadata
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<HashMap<String, &RawValue>>(raw.get()).ok());
+    let Some(label_entry) =
+        labels.and_then(|labels| labels.get(&POE_METADATA_LABEL.to_string()).copied())
     else {
         return Ok(None);
     };
-    let Some(label_entry) = row
-        .get("metadata")
-        .and_then(serde_json::Value::as_object)
-        .and_then(|metadata| metadata.get(&POE_METADATA_LABEL.to_string()))
-    else {
-        return Ok(None);
-    };
-    Ok(label309_chunks_from_json(label_entry)?.map(|cbor| (tx_hash, cbor)))
+    Ok(Some((tx_hash, label309_chunks_from_json(label_entry)?)))
 }
 
 /// Concatenate a Koios-rendered label-309 chunk array (`["0x<hex>", ...]`) into
 /// the bare record bytes.
 ///
-/// `Ok(None)` when the value is not an array of hex-string chunks. Such a value
+/// `Ok(None)` when the value is not an array of byte strings. Such a value
 /// (a map, a number, a text chunk) can genuinely exist on chain under label
-/// 309, so it is a verdict on the transaction and the caller skips it. An error
-/// when a chunk decodes past the ledger's 64-byte metadata-string cap: no
-/// rendering of legitimate chain data can exceed it (on-chain text values cap
-/// at 64 characters and byte values at 64 bytes), so an oversized chunk means
-/// the provider response is corrupt — a provider-level failure, never a verdict
-/// on the transaction.
-fn label309_chunks_from_json(value: &serde_json::Value) -> Result<Option<Vec<u8>>> {
-    let Some(chunks) = value.as_array() else {
+/// 309, so it is a verdict on the transaction and the caller skips it. Text without the
+/// `0x` that marks bytes is text, hex or not: the other provider shows it as such. An error
+/// when a chunk, wherever in the array, decodes past the ledger's 64-byte
+/// metadata-string cap: no rendering of legitimate chain data can exceed it
+/// (on-chain text values cap at 64 characters and byte values at 64 bytes), so an
+/// oversized chunk means the provider response is corrupt — a provider-level
+/// failure, never a verdict on the transaction.
+fn label309_chunks_from_json(value: &RawValue) -> Result<Option<Vec<u8>>> {
+    let Ok(elements) = serde_json::from_str::<Vec<&RawValue>>(value.get()) else {
         return Ok(None);
     };
-    let mut out = Vec::new();
-    for chunk in chunks {
-        let Some(hex_str) = chunk.as_str() else {
-            return Ok(None);
+    let mut body = Some(Vec::new());
+    for element in elements {
+        let chunk = serde_json::from_str::<String>(element.get())
+            .ok()
+            .and_then(|text| hex::decode(text.strip_prefix("0x")?).ok());
+        let Some(chunk) = chunk else {
+            // Not a carriage, but a later element may still show that the response
+            // is not chain data.
+            body = None;
+            continue;
         };
-        let hex_str = hex_str.strip_prefix("0x").unwrap_or(hex_str);
-        let Ok(bytes) = hex::decode(hex_str) else {
-            return Ok(None);
-        };
-        if bytes.len() > METADATA_CHUNK_CAP {
+        if chunk.len() > METADATA_CHUNK_CAP {
             return Err(corrupt_provider(format!(
                 "Koios rendered a {}-byte label-309 metadata chunk; the ledger caps \
                  metadata strings at {METADATA_CHUNK_CAP} bytes, so this response is \
                  not chain data",
-                bytes.len()
+                chunk.len()
             )));
         }
-        out.extend_from_slice(&bytes);
+        if let Some(body) = &mut body {
+            body.extend_from_slice(&chunk);
+        }
     }
-    Ok(Some(out))
+    Ok(body)
 }
 
 /// Unwrap the on-chain label-309 metadatum CBOR into the bare canonical record
@@ -1848,161 +1381,75 @@ fn label309_chunks_from_json(value: &serde_json::Value) -> Result<Option<Vec<u8>
 /// apart. `Ok(None)` is a verdict on the TRANSACTION: the value is not a
 /// chunk-array carriage (not an array, a non-byte-string element) — shapes that
 /// can genuinely exist on chain under label 309 — so the caller skips it. An
-/// error is a verdict on the PROVIDER: a byte-string chunk above the ledger's
-/// 64-byte metadata-string cap cannot exist on chain, so a response carrying
-/// one is corrupt and must fail the fetch rather than skip the transaction.
-/// Zero-length chunks are tolerated (chunk boundaries are semantics-free).
-/// Definiteness of the provider's re-serialised length encodings is not
-/// distinguished by the permissive decode; the reassembled body is then
-/// strictly validated before anything is indexed, so a non-canonical body never
-/// enters the index.
+/// error is a verdict on the PROVIDER: bytes that are no CBOR at all, or a byte-string
+/// chunk above the ledger's 64-byte metadata-string cap, wherever in the array, cannot
+/// exist on chain, so a response carrying them is corrupt and must fail the fetch rather
+/// than skip the transaction. Nothing that anyone can publish may be an error, because an error
+/// holds the scan where it is. Zero-length chunks are tolerated (chunk boundaries
+/// are semantics-free). Definiteness of the provider's re-serialised length
+/// encodings is not distinguished by the permissive decode; the reassembled body is
+/// then strictly validated before anything is indexed, so a non-canonical body
+/// never enters the index.
 pub fn unwrap_label309_chunked_metadatum(metadatum_cbor: &[u8]) -> Result<Option<Vec<u8>>> {
     use cardanowall::cbor::PermissiveValue;
-    let Ok(value) = cardanowall::cbor::decode_cbor_permissive(metadatum_cbor) else {
+    if !is_well_formed_cbor(metadatum_cbor) {
+        return Err(corrupt_provider(
+            "the label-309 metadatum is not CBOR, so this response is not chain data",
+        ));
+    }
+    // Peel a `{309: <chunks>}` metadata-map wrapper when present, otherwise take
+    // the value as the chunk array directly. The map is sliced, not decoded: a
+    // value under any other label is none of the record's business, however deep
+    // it is. A map with other keys than labels is itself the value under 309, and
+    // no chunk array.
+    let is_map = metadatum_cbor.first().is_some_and(|head| head >> 5 == 5);
+    let label_309 = if is_map {
+        cardanowall::verifier::unwrap_auxiliary_data(metadatum_cbor)
+            .ok()
+            .and_then(|unwrapped| unwrapped.label_309_value)
+    } else {
+        Some(metadatum_cbor.to_vec())
+    };
+    let Some(label_309) = label_309 else {
         return Ok(None);
     };
-    // Peel a `{309: <chunks>}` metadata-map wrapper when present, otherwise take
-    // the value as the chunk array directly.
-    let chunks = match value {
-        PermissiveValue::Map(pairs) => {
-            let Some(label) = pairs.into_iter().find_map(|(key, val)| match key {
-                PermissiveValue::Unsigned(label) if label == POE_METADATA_LABEL => Some(val),
-                _ => None,
-            }) else {
-                return Ok(None);
-            };
-            match label {
-                PermissiveValue::Array(chunks) => chunks,
-                _ => return Ok(None),
-            }
-        }
-        PermissiveValue::Array(chunks) => chunks,
-        _ => return Ok(None),
+    let Ok(PermissiveValue::Array(elements)) =
+        cardanowall::cbor::decode_cbor_permissive(&label_309)
+    else {
+        return Ok(None);
     };
-    let mut out = Vec::new();
-    for chunk in chunks {
-        let PermissiveValue::Bytes(bytes) = chunk else {
-            return Ok(None);
+    let mut body = Some(Vec::new());
+    for element in elements {
+        let PermissiveValue::Bytes(chunk) = element else {
+            // Not a carriage, but a later element may still show that the response
+            // is not chain data.
+            body = None;
+            continue;
         };
-        if bytes.len() > METADATA_CHUNK_CAP {
+        if chunk.len() > METADATA_CHUNK_CAP {
             return Err(corrupt_provider(format!(
                 "label-309 metadatum carries a {}-byte chunk; the ledger caps \
                  metadata strings at {METADATA_CHUNK_CAP} bytes, so this response \
                  is not chain data",
-                bytes.len()
+                chunk.len()
             )));
         }
-        out.extend_from_slice(&bytes);
+        if let Some(body) = &mut body {
+            body.extend_from_slice(&chunk);
+        }
     }
-    Ok(Some(out))
+    Ok(body)
+}
+
+/// Whether the bytes are exactly one CBOR item, of whatever kind and however deep.
+fn is_well_formed_cbor(bytes: &[u8]) -> bool {
+    let mut decoder = pallas_codec::minicbor::Decoder::new(bytes);
+    decoder.skip().is_ok() && decoder.position() == bytes.len()
 }
 
 /// The ledger's cap on a single transaction-metadata byte string. A label-309
 /// transport chunk above it cannot appear on chain, so the unwrap rejects it.
 const METADATA_CHUNK_CAP: usize = 64;
-
-/// Resolve the forward-scan records AND the safe frontier the cursor may advance
-/// to, given the kept listed transactions (block-aligned, ascending by height),
-/// the carriage records that hydrated (`metadata_by_hash`), every hash the
-/// metadata fetch returned a row for AT ALL (`observed_hashes`), the tip the call
-/// was given, and whether the window was kept whole (the provider had no more
-/// records above it up to its own tip).
-///
-/// A listed transaction whose metadata row was NOT returned is a HYDRATION GAP:
-/// the list query proved a label-309 record exists at that height, but its bytes
-/// are not yet readable (cross-endpoint replica lag, a truncated metadata
-/// response). The cursor must never advance past such a gap, because the next tick
-/// fetches strictly above the cursor and would never re-discover it. So the
-/// frontier is capped strictly below the EARLIEST gap: the cursor anchors at the
-/// highest fully-resolved block below the gap, or HOLDS when the gap is at or below
-/// the lowest kept block. Records at or above the earliest gap are NOT emitted this
-/// fetch — they are re-discovered (and emitted) once they hydrate.
-///
-/// A listed transaction whose row WAS returned but is genuinely not a chunk-array
-/// carriage (a non-carriage metadatum, valid on chain) is NOT a gap: it is a clean
-/// skip (a verdict on the transaction). It produces no record but its block is
-/// fully resolved, so the frontier may safely advance past it.
-///
-/// With no gap the frontier is:
-/// - `Anchor` at the highest resolved block when the window was capped (more
-///   records exist above it), so the next tick resumes strictly above it; or
-/// - `CaughtUpTo` the provider's own tip when the window was kept whole, so the
-///   caller jumps the cursor to `min(tip, indexed_to)` and a provider lagging the
-///   other provider's tip can never drive the cursor past its own watermark.
-///
-/// Split out from the transport so the gap/cap/caught-up frontier decision is
-/// testable against committed fixtures with no HTTP.
-#[must_use]
-pub fn resolve_scan_frontier(
-    listed: &[ListedTx],
-    metadata_by_hash: &HashMap<[u8; 32], Vec<u8>>,
-    observed_hashes: &std::collections::HashSet<[u8; 32]>,
-    tip_block_height: u64,
-    window_caught_up: bool,
-) -> Label309RecordsResult {
-    // The earliest listed block height whose metadata row was NOT returned. A row
-    // that WAS returned but is a non-carriage is observed (not a gap). The list is
-    // ascending by block height, so the first un-observed tx is the earliest gap.
-    let earliest_gap = listed
-        .iter()
-        .find(|t| !observed_hashes.contains(&t.tx_hash))
-        .map(|t| t.block_height);
-
-    // Emit the carriage records strictly below the earliest gap (or all, with no
-    // gap), each with a tip-derived confirmation count. Track the highest
-    // fully-resolved block — carriage OR non-carriage — so a capped or gap-clamped
-    // window can anchor on a real hash even when the boundary block carried only a
-    // non-carriage transaction.
-    let mut records = Vec::new();
-    let mut highest_complete: Option<(u64, [u8; 32])> = None;
-    for t in listed {
-        if earliest_gap.is_some_and(|gap| t.block_height >= gap) {
-            // At or above the earliest gap: not safe to cross, so neither emitted
-            // nor allowed to anchor the frontier. The list is ascending, so every
-            // later transaction is also at or above the gap.
-            break;
-        }
-        // This transaction's block is fully resolved (its row was observed), so the
-        // frontier may anchor at it whether or not it is a carriage record.
-        highest_complete = Some((t.block_height, t.block_hash));
-        let Some(metadata_cbor) = metadata_by_hash.get(&t.tx_hash) else {
-            // Observed but a non-carriage: a clean skip, no record, but safe to pass.
-            continue;
-        };
-        records.push(Label309Record {
-            tx_hash: t.tx_hash,
-            block_hash: t.block_hash,
-            block_height: t.block_height,
-            block_time: t.block_time,
-            num_confirmations: tip_block_height.saturating_sub(t.block_height) + 1,
-            metadata_cbor: metadata_cbor.clone(),
-        });
-    }
-
-    let frontier = match earliest_gap {
-        // A hydration gap (whether the window was capped or whole): anchor strictly
-        // below it so the gap is re-fetched next tick. With nothing below the gap
-        // hydrated there is no safe height, so the cursor HOLDS where it was.
-        Some(_) => match highest_complete {
-            Some((height, block_hash)) => ScanFrontier::Anchor { height, block_hash },
-            None => ScanFrontier::Hold,
-        },
-        None => match highest_complete {
-            // No gap, window capped: anchor at the highest kept block (more records
-            // exist above it), so the next tick resumes strictly above it.
-            Some((height, block_hash)) if !window_caught_up => {
-                ScanFrontier::Anchor { height, block_hash }
-            }
-            // No gap, window kept whole (or a degenerate empty capped window): the
-            // provider is caught up to its own tip; the caller clamps to the tip.
-            _ => ScanFrontier::CaughtUpTo {
-                indexed_to: tip_block_height,
-            },
-        },
-    };
-
-    Label309RecordsResult { records, frontier }
-}
 
 // ---------------------------------------------------------------------------
 // Blockfrost gateway
@@ -2015,14 +1462,6 @@ pub const BLOCKFROST_SCAN_PAGE_SIZE: usize = 100;
 /// The ceiling on pages a single forward-scan fetch walks on Blockfrost, so one
 /// tick cannot page through unbounded history; the caller re-enqueues to resume.
 pub const BLOCKFROST_MAX_SCAN_PAGES: usize = 50;
-
-/// A transaction's block coordinates hydrated from a Blockfrost `/txs/{hash}` row.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct BlockfrostTxCoords {
-    block_height: u64,
-    block_hash: [u8; 32],
-    block_time: DateTime<Utc>,
-}
 
 /// Parse one Blockfrost `/metadata/txs/labels/{label}/cbor` row into a
 /// `(tx_hash, metadatum_cbor)` pair, or `None` when the row carries no usable
@@ -2211,38 +1650,34 @@ impl ChainGateway for BlockfrostGateway {
     }
 
     async fn get_tx_confirmations(&self, tx_hashes: &[[u8; 32]]) -> Result<TxConfirmationMap> {
-        let mut out: TxConfirmationMap = tx_hashes
-            .iter()
-            .map(|h| (*h, TxConfirmation::not_on_chain()))
-            .collect();
-        if tx_hashes.is_empty() {
-            return Ok(out);
-        }
+        let mut out = TxConfirmationMap::new();
+        let mut failures = PartialFailures::default();
         // Every confirmation count is (tip observed now) - block_height + 1, so
         // the tip is fetched at most once per batch, lazily, only when at least
         // one hash is on chain.
         let mut tip: Option<u64> = None;
         for hash in tx_hashes {
-            let hex = hex::encode(hash);
-            let Some(body) = self
-                .get_json(&format!("/txs/{hex}"), "Blockfrost /txs")
-                .await?
-            else {
-                // A 404 is Blockfrost's AFFIRMATIVE "no such transaction": the
-                // absent sentinel stands.
+            let body = match self.fetch_tx(hash).await {
+                Ok(body) => body,
+                Err(e) => {
+                    failures.excuse(e)?;
+                    out.insert(*hash, TxConfirmation::Inconclusive);
+                    continue;
+                }
+            };
+            failures.answered += 1;
+            let Some(body) = body else {
+                // A 404 is Blockfrost's AFFIRMATIVE "no such transaction".
+                out.insert(*hash, TxConfirmation::NotOnChain);
                 continue;
             };
-            // A confirmation requires BOTH a real height AND a real block time: a
-            // found row missing either is an incomplete observation (the tx is not
-            // yet in a block, or the row is partially hydrated). It must not
-            // confirm — confirming on a height with no time would synthesize a
-            // now() block time downstream and write a fabricated on-chain
-            // coordinate — but the transaction row EXISTS, so it is marked
-            // inconclusive, never affirmatively absent.
+            // A row without both a height and a time is of a transaction not yet in a
+            // block, or partially hydrated. The transaction exists, so this is no
+            // absence; but settling on it would fabricate a coordinate.
             let block_height = body.get("block_height").and_then(serde_json::Value::as_u64);
             let block_time = body.get("block_time").and_then(epoch_seconds_to_date);
             let (Some(block_height), Some(block_time)) = (block_height, block_time) else {
-                out.insert(*hash, TxConfirmation::inconclusive());
+                out.insert(*hash, TxConfirmation::Inconclusive);
                 continue;
             };
             let tip_height = match tip {
@@ -2259,16 +1694,15 @@ impl ChainGateway for BlockfrostGateway {
                 TxConfirmation::on_chain(num, block_height, block_time),
             );
         }
+        failures.finish()?;
         Ok(out)
     }
 
-    async fn get_block_info(&self, block_height: u64) -> Result<Option<BlockInfo>> {
-        let Some(body) = self
+    async fn get_block_info(&self, block_height: u64) -> Result<BlockInfo> {
+        let body = self
             .get_json(&format!("/blocks/{block_height}"), "Blockfrost /blocks")
             .await?
-        else {
-            return Ok(None);
-        };
+            .ok_or_else(|| bad_response(format!("Blockfrost has no block {block_height} yet")))?;
         let hash = body
             .get("hash")
             .and_then(serde_json::Value::as_str)
@@ -2278,19 +1712,17 @@ impl ChainGateway for BlockfrostGateway {
             .get("time")
             .and_then(epoch_seconds_to_date)
             .ok_or_else(|| bad_response("Blockfrost /blocks is missing time"))?;
-        let height = body
-            .get("height")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(block_height);
-        Ok(Some(BlockInfo {
-            block_height: height,
+        Ok(BlockInfo {
+            block_height,
             block_hash: hash,
             block_time,
-        }))
+        })
     }
 
     async fn get_tip(&self) -> Result<ChainTip> {
-        self.fetch_chain_tip().await
+        let block = self.latest_block().await?;
+        refuse_frozen_tip("Blockfrost", block.get("time"))?;
+        parse_blockfrost_chain_tip(&block)
     }
 
     async fn fetch_tx_cbor_by_hashes(&self, tx_hashes: &[[u8; 32]]) -> Result<TxCborMap> {
@@ -2312,389 +1744,164 @@ impl ChainGateway for BlockfrostGateway {
         Ok(out)
     }
 
-    async fn fetch_label309_records_since(
+    async fn fetch_label309_page(
         &self,
-        after_block_height: u64,
-        exclude_tx_hashes: &[[u8; 32]],
-        tip_block_height: u64,
-        max_records: u32,
-    ) -> Result<Label309RecordsResult> {
-        // Blockfrost paginates label metadata newest-first and has no
-        // block-height filter. The cursor advances by ascending block height, so a
-        // capped tick must leave the cursor at the BOTTOM of the consumed window
-        // (the oldest record above the cursor), never the top. Page descending all
-        // the way down to the cursor boundary, accumulate every record above it,
-        // then sort ascending and keep only the oldest `max_records` so the cursor
-        // anchors at that window's top and the next tick resumes immediately above
-        // it. This mirrors the Koios ascending-window semantics and guarantees no
-        // record between the cursor and the window bottom is ever skipped.
-        //
-        // Two hazards a naive "jump to the given tip when paged out" path gets
-        // wrong, both fixed here:
-        //
-        // - Blockfrost's metadata index can LAG the tip the caller observed from
-        //   the other provider. The given `tip_block_height` is NOT Blockfrost's
-        //   own watermark, so the caught-up frontier clamps to the highest block
-        //   Blockfrost actually rendered a hydrated record for — never the given
-        //   tip — or the cursor leaps over the lag gap and never re-reads it.
-        // - A listed row whose coordinates do not hydrate (`Ok(None)`: still in
-        //   mempool, or a partial row) or whose label row does not parse is a
-        //   hydration gap at an unknown height, bounded below by the NEXT
-        //   fully-hydrated row in the descending stream (which may share the
-        //   gap's block, so that row itself is not safe either). The frontier
-        //   stays strictly below every such bound — and no caught-up form ever
-        //   fires while a gap exists — so the next tick re-reads the gap instead
-        //   of the cursor skipping past it.
-        let exclude: std::collections::HashSet<[u8; 32]> =
-            exclude_tx_hashes.iter().copied().collect();
-        let mut records: Vec<Label309Record> = Vec::new();
-        // Transactions that hydrated fully but carry no chunk-array record (a
-        // verdict on the transaction, nothing to index), as `(block_height,
-        // tx_hash, block_hash)`. They are RESOLVED points the frontier may pass —
-        // an intra-block page reports the boundary block's share of them as
-        // consumed, and a window whose only label-309 transactions are
-        // non-carriage still advances past them (never holds forever) exactly as
-        // the Koios path does.
-        let mut non_carriage: Vec<(u64, [u8; 32], [u8; 32])> = Vec::new();
-        // Whether the walk saw any already-consumed (excluded) row: proof the
-        // provider's index covers the partially-scanned boundary block, which lets
-        // an otherwise-empty, GAP-FREE walk report caught-up-to-that-block instead
-        // of a hold.
-        let mut saw_excluded = false;
-        // Whether ANY hydration gap was observed this fetch (a label row that did
-        // not parse, or whose coordinates did not hydrate). Authoritative for the
-        // frontier decision: no caught-up form — neither the watermark jump nor
-        // the boundary-block completion — may ever fire while a gap exists,
-        // because completing past an un-hydrated transaction skips it forever.
-        // Deliberately a standalone flag, NEVER derived from the height bound
-        // below: a gap seen while nothing has hydrated yet leaves the bound
-        // untouched, and deriving "has a gap" from it would silently drop
-        // exactly that case.
-        let mut saw_gap = false;
-        // A gap whose lower bound is not yet known. A gap's height is unknown but
-        // is AT LEAST the next fully-hydrated row's height (the descending walk
-        // means every later row is at or below it), so the NEXT hydrated row —
-        // not the previous one, which can share the gap's block — closes the gap
-        // by capping the safe frontier below itself.
-        let mut gap_open = false;
-        // The height at or above which nothing is safe to index or anchor on this
-        // fetch (the tightest bound over every observed gap). `u64::MAX` = no
-        // bound yet.
-        let mut lowest_gap_bound = u64::MAX;
-        let mut reached_cursor_or_head = false;
-        let mut page = 0u32;
-        let max_records = max_records as usize;
-
-        while (page as usize) < BLOCKFROST_MAX_SCAN_PAGES {
+        after: u64,
+        up_to: u64,
+        max_records: usize,
+    ) -> Result<Label309Page> {
+        let end = self.get_block_info(up_to).await?;
+        // Blockfrost lists the label newest-first with no height filter, and leaves the
+        // heights out, so the listing is walked down to the first transaction at `after`
+        // or below, looking each of them up.
+        let mut listed: Vec<ListedTx> = Vec::new();
+        let mut contents = ListedContents::new();
+        // A transaction that cannot be read has a height nobody knows. It is no lower than
+        // that of the next one down the listing, so the page ends below that one's block.
+        let mut unread_above = false;
+        let mut unread_from: Option<u64> = None;
+        let mut newest: Option<ListedTx> = None;
+        let mut page = 0;
+        'walk: loop {
             page += 1;
+            if page > BLOCKFROST_MAX_SCAN_PAGES {
+                // What lies right above `after` has not been reached, and it comes first.
+                return Err(bad_response(format!(
+                    "Blockfrost lists more than {BLOCKFROST_MAX_SCAN_PAGES} pages of label-309 \
+                     transactions above block {after}"
+                )));
+            }
             let path = format!(
                 "/metadata/txs/labels/{POE_METADATA_LABEL}/cbor?order=desc&count={BLOCKFROST_SCAN_PAGE_SIZE}&page={page}"
             );
-            let Some(rows) = self
-                .get_json(&path, "Blockfrost /metadata/txs/labels")
-                .await?
-            else {
-                // 404: no more pages, the chain head is reached.
-                reached_cursor_or_head = true;
-                break;
-            };
-            let Some(rows) = rows.as_array() else {
-                return Err(bad_response(
-                    "Blockfrost /metadata/txs/labels did not return an array",
-                ));
-            };
-            if rows.is_empty() {
-                reached_cursor_or_head = true;
-                break;
-            }
-
-            let mut dipped_below_cursor = false;
+            let label = "Blockfrost /metadata/txs/labels";
+            let body = self.get_json(&path, label).await?;
+            // Past its end the listing is an empty array; a 404 is no listing at all.
+            let rows = body
+                .as_ref()
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| bad_response(format!("{label} did not return an array")))?;
             for row in rows {
-                // The label-metadata endpoint lists ONLY label-309 transactions, so
-                // a row that does not parse is a listed-but-unhydrated record at an
-                // unknown height: a hydration gap, not a foreign row. Its height is
-                // bounded below by the NEXT hydrated row (which closes it), so the
-                // gap is recorded as open here and bounded when that row arrives.
-                let Some((tx_hash, metadatum_cbor)) = parse_blockfrost_label_row(row) else {
-                    saw_gap = true;
-                    gap_open = true;
+                let read = match parse_blockfrost_label_row(row) {
+                    Some((tx_hash, metadatum)) => {
+                        (self.fetch_listed_tx(&tx_hash).await?).map(|tx| (tx, metadatum))
+                    }
+                    None => None,
+                };
+                if page == 1 && newest.is_none() {
+                    newest = read.as_ref().map(|(tx, _)| tx.clone());
+                }
+                let Some((tx, metadatum)) = read else {
+                    unread_above = true;
                     continue;
                 };
-                if exclude.contains(&tx_hash) {
-                    // Already consumed by an earlier pass over the partially-scanned
-                    // boundary block: skip it before the coordinate hydration so the
-                    // re-walk costs no per-transaction call. An excluded row's height
-                    // is unknown (never hydrated), so it neither opens nor closes a
-                    // gap.
-                    saw_excluded = true;
-                    continue;
+                if std::mem::take(&mut unread_above) {
+                    unread_from = Some(tx.block_height);
                 }
-                let Some(coords) = self.fetch_blockfrost_tx_coords(&tx_hash).await? else {
-                    // Coordinates did not hydrate (mempool, or a partial row): a
-                    // hydration gap at the same unknown position in the descending
-                    // stream, bounded by the next hydrated row like a parse gap.
-                    saw_gap = true;
-                    gap_open = true;
-                    continue;
-                };
-                if gap_open {
-                    // The first fully-hydrated row after a gap: the gap sits at or
-                    // ABOVE this row's height (it could share this very block), so
-                    // nothing at or above this height is safe this fetch. Bounding
-                    // on the next row — never the previous one — is what keeps a
-                    // same-block record from anchoring the cursor over the gap.
-                    lowest_gap_bound = lowest_gap_bound.min(coords.block_height);
-                    gap_open = false;
+                if tx.block_height <= after {
+                    break 'walk;
                 }
-                if coords.block_height <= after_block_height {
-                    // The descending stream just dipped to or below the cursor;
-                    // every later row is also at or below it, so the whole range
-                    // above the cursor has now been paged.
-                    dipped_below_cursor = true;
-                    break;
+                if tx.block_height <= up_to {
+                    contents.insert(tx.tx_hash, unwrap_label309_chunked_metadatum(&metadatum)?);
+                    listed.push(tx);
                 }
-                // A provider-impossible chunk propagates (`?`) and fails the
-                // whole fetch so the cursor never advances past this
-                // transaction; a genuinely non-chunk-array metadatum is a
-                // verdict on the transaction and skips it (tracked as a
-                // RESOLVED no-record point the frontier may pass).
-                let Some(metadata_cbor) = unwrap_label309_chunked_metadatum(&metadatum_cbor)?
-                else {
-                    non_carriage.push((coords.block_height, tx_hash, coords.block_hash));
-                    continue;
-                };
-                records.push(Label309Record {
-                    tx_hash,
-                    block_hash: coords.block_hash,
-                    block_height: coords.block_height,
-                    block_time: coords.block_time,
-                    num_confirmations: tip_block_height.saturating_sub(coords.block_height) + 1,
-                    metadata_cbor,
-                });
             }
-
-            if dipped_below_cursor || rows.len() < BLOCKFROST_SCAN_PAGE_SIZE {
-                // Reached the cursor boundary, or a short page is the last page
-                // Blockfrost has to offer: the entire range above the cursor is read.
-                reached_cursor_or_head = true;
+            if rows.len() < BLOCKFROST_SCAN_PAGE_SIZE {
                 break;
             }
         }
-
-        if gap_open {
-            // A gap with NO hydrated row after it: nothing below the gap was
-            // proven this fetch, so no height above the cursor is safe to index
-            // or anchor on.
-            lowest_gap_bound = 0;
+        if unread_above {
+            unread_from = Some(0);
+        }
+        // A rollback takes transactions off the top of the listing and the rest move up,
+        // some of them past a page that was not read yet. There was none if the newest one
+        // is still in its block.
+        if page > 1 {
+            let still_there = match &newest {
+                Some(tx) => self.fetch_listed_tx(&tx.tx_hash).await? == newest,
+                None => false,
+            };
+            if !still_there {
+                return Err(bad_response(
+                    "Blockfrost's listing of label-309 transactions changed while it was read",
+                ));
+            }
         }
 
-        // Re-sort ascending so cursor advancement and the oldest-window selection
-        // both see monotone block heights, matching the Koios ascending semantics.
-        records.sort_by_key(|r| r.block_height);
-
-        if !reached_cursor_or_head {
-            // The page ceiling was hit before the descending walk reached the cursor
-            // boundary: the records below the oldest one fetched are still unread, so
-            // there is NO height at which the cursor can advance without skipping
-            // them. Fail the tick rather than advance past unindexed records (the
-            // cursor does not move and the next pass retries). A backlog this deep on
-            // Blockfrost needs a higher page ceiling, never a silent skip.
-            return Err(bad_response(format!(
-                "Blockfrost label scan exhausted {BLOCKFROST_MAX_SCAN_PAGES} pages without reaching \
-                 the cursor at block {after_block_height}; backlog too deep for one tick"
-            )));
+        listed.sort_by_key(|tx| (tx.block_height, tx.tx_hash));
+        let mut end = end;
+        if let Some(height) = unread_from.filter(|height| *height <= up_to) {
+            listed.retain(|tx| tx.block_height < height);
+            end = last_block(&listed).ok_or_else(|| {
+                bad_response("Blockfrost lists a label-309 transaction it does not show")
+            })?;
         }
-
-        // Drop every record AND resolved no-record point at or above the lowest
-        // hydration-gap bound: only heights strictly below every gap are safe to
-        // index and anchor on this tick. The dropped ones are re-discovered (and
-        // emitted) once the gap hydrates.
-        records.retain(|r| r.block_height < lowest_gap_bound);
-        non_carriage.retain(|(height, _, _)| *height < lowest_gap_bound);
-
-        // The scan has read every record above the cursor up to its watermark, so
-        // the safe ascending set is known. Cut a block-aligned window of at most
-        // `max_records`: when more than the cap exist, keep the OLDEST records up to
-        // the last FULLY-included block so the cursor anchors at that block's top
-        // and the next tick walks the gap upward, never anchoring mid-block. A block
-        // that alone exceeds the cap cannot be paged by a height cursor, so it is
-        // consumed piecemeal behind the caller's exclusion set instead.
-        let heights: Vec<u64> = records.iter().map(|r| r.block_height).collect();
-        let cutoff_height = match block_aligned_window(&heights, max_records) {
-            WindowCut::Keep { cutoff_height, .. } => cutoff_height,
-            WindowCut::SingleBlockOverflow { block_height } => {
-                // The boundary block alone carries more un-consumed records than one
-                // window: consume a page of it (which subset is irrelevant — the
-                // caller's durable exclusion set makes the paging order-free) and
-                // report an intra-block frontier so the scan pages through the block
-                // across ticks instead of stalling. The gap-retain above guarantees
-                // everything at this height hydrated fully.
-                records.retain(|r| r.block_height == block_height);
-                records.truncate(max_records);
-                let Some(block_hash) = records.first().map(|r| r.block_hash) else {
-                    // Unreachable: an overflow verdict proves the block has records.
-                    return Ok(Label309RecordsResult {
-                        records: Vec::new(),
-                        frontier: ScanFrontier::Hold,
-                    });
-                };
-                let consumed_no_record: Vec<[u8; 32]> = non_carriage
-                    .iter()
-                    .filter(|(height, _, _)| *height == block_height)
-                    .map(|(_, tx_hash, _)| *tx_hash)
-                    .collect();
-                return Ok(Label309RecordsResult {
-                    records,
-                    frontier: ScanFrontier::IntraBlock {
-                        height: block_height,
-                        block_hash,
-                        consumed_no_record,
-                    },
-                });
-            }
-        };
-
-        let frontier = match cutoff_height {
-            // Capped window: anchor at the highest fully-included block; more
-            // records exist above it, so the next tick resumes there.
-            Some(cut) => {
-                records.retain(|r| r.block_height <= cut);
-                match records.last() {
-                    Some(last) => ScanFrontier::Anchor {
-                        height: last.block_height,
-                        block_hash: last.block_hash,
-                    },
-                    None => ScanFrontier::Hold,
-                }
-            }
-            // Whole window kept. The frontier is decided from the highest RESOLVED
-            // point — a hydrated record OR a hydrated no-record (non-carriage)
-            // transaction — so a window whose only label-309 transactions carry
-            // nothing to index still advances (the Koios highest-complete
-            // semantics), never holds forever.
-            //
-            // `saw_gap` is the sole authority on whether a caught-up form may
-            // fire. With a gap, the frontier ANCHORS at the highest resolved
-            // point strictly below it (all retained points are, by the gap
-            // trim above) or HOLDS when nothing safe resolved: a `CaughtUpTo`
-            // would let the cursor jump the gap and permanently skip the
-            // un-hydrated transaction. With no gap, Blockfrost is caught up to
-            // its OWN watermark — the highest resolved block, never the given
-            // tip — and the caller clamps the cursor to `min(tip, indexed_to)`.
-            // An empty gap-free window leaves the cursor unchanged rather than
-            // jumping the given tip — an empty page does not prove Blockfrost's
-            // watermark reached that tip — UNLESS the walk saw the
-            // already-consumed rows of a partially-scanned boundary block: with
-            // NO gap outstanding, those prove the index covers that block and
-            // nothing new exists beyond the exclusions, so the provider is
-            // caught up to exactly that block and the caller may close it out.
-            // (With a gap, that completion must not fire: the gap may be the
-            // block's own remainder.)
-            None => {
-                let record_anchor = records
-                    .last()
-                    .map(|last| (last.block_height, last.block_hash));
-                let no_record_anchor = non_carriage
-                    .iter()
-                    .max_by_key(|(height, _, _)| *height)
-                    .map(|(height, _, block_hash)| (*height, *block_hash));
-                let highest_resolved = match (record_anchor, no_record_anchor) {
-                    (Some(rec), Some(skip)) => Some(if skip.0 > rec.0 { skip } else { rec }),
-                    (rec, skip) => rec.or(skip),
-                };
-                match (highest_resolved, saw_gap) {
-                    (Some((height, block_hash)), true) => {
-                        ScanFrontier::Anchor { height, block_hash }
-                    }
-                    (Some((height, _)), false) => ScanFrontier::CaughtUpTo { indexed_to: height },
-                    (None, false) if saw_excluded => ScanFrontier::CaughtUpTo {
-                        indexed_to: after_block_height.saturating_add(1),
-                    },
-                    (None, _) => ScanFrontier::Hold,
-                }
-            }
-        };
-        Ok(Label309RecordsResult { records, frontier })
-    }
-
-    async fn fetch_label309_records_since_alternate(
-        &self,
-        after_block_height: u64,
-        exclude_tx_hashes: &[[u8; 32]],
-        tip_block_height: u64,
-        max_records: u32,
-    ) -> Result<Label309RecordsResult> {
-        // A single Blockfrost gateway has no alternate provider, so the alternate
-        // fetch is the same fetch.
-        self.fetch_label309_records_since(
-            after_block_height,
-            exclude_tx_hashes,
-            tip_block_height,
-            max_records,
-        )
-        .await
+        let end = keep_first_blocks(&mut listed, max_records).unwrap_or(end);
+        label309_page(&listed, &contents, end)
     }
 }
 
 impl BlockfrostGateway {
-    /// Hydrate a transaction's block coordinates from `GET /txs/{hash}`, or
-    /// `None` when the transaction is absent or not yet in a block.
-    async fn fetch_blockfrost_tx_coords(
-        &self,
-        tx_hash: &[u8; 32],
-    ) -> Result<Option<BlockfrostTxCoords>> {
+    /// Read a transaction from `GET /txs/{hash}`, or `None` when there is no such one. An
+    /// answer about another transaction is an error: its block would pass for this one's.
+    async fn fetch_tx(&self, tx_hash: &[u8; 32]) -> Result<Option<serde_json::Value>> {
         let hex = hex::encode(tx_hash);
-        let Some(body) = self
-            .get_json(&format!("/txs/{hex}"), "Blockfrost /txs")
-            .await?
-        else {
-            return Ok(None);
-        };
-        let block_height = body.get("block_height").and_then(serde_json::Value::as_u64);
-        let block_hash = body
-            .get("block")
-            .and_then(serde_json::Value::as_str)
-            .and_then(hash_from_hex);
-        let block_time = body.get("block_time").and_then(epoch_seconds_to_date);
-        match (block_height, block_hash, block_time) {
-            (Some(block_height), Some(block_hash), Some(block_time)) => {
-                Ok(Some(BlockfrostTxCoords {
-                    block_height,
-                    block_hash,
-                    block_time,
-                }))
-            }
-            // Missing any coordinate (still in mempool, or a partial row): skip it
-            // this tick; the next scan re-discovers it once it lands.
-            _ => Ok(None),
-        }
-    }
-
-    /// Read the current tip height from `/blocks/latest` (the confirmation path's
-    /// lazy per-batch tip read, which needs only the height).
-    async fn fetch_tip(&self) -> Result<u64> {
-        Ok(self.fetch_chain_tip().await?.block_height)
-    }
-
-    /// Read the current tip height and epoch from `/blocks/latest` (the scan's tip
-    /// read, which materialises both). The `/blocks/latest` row carries `epoch`
-    /// next to `height`; the epoch is optional so a row that omits it still yields
-    /// a usable tip.
-    async fn fetch_chain_tip(&self) -> Result<ChainTip> {
         let body = self
-            .get_json("/blocks/latest", "Blockfrost /blocks/latest")
-            .await?
-            .ok_or_else(|| bad_response("Blockfrost /blocks/latest returned no body"))?;
-        let block_height = body
-            .get("height")
-            .and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| bad_response("Blockfrost /blocks/latest is missing height"))?;
-        let epoch = parse_optional_u64(body.get("epoch"));
-        Ok(ChainTip {
-            block_height,
-            epoch,
-        })
+            .get_json(&format!("/txs/{hex}"), "Blockfrost /txs")
+            .await?;
+        let named = |body: &serde_json::Value| {
+            body.get("hash").and_then(serde_json::Value::as_str) == Some(&hex)
+        };
+        if body.as_ref().is_some_and(|body| !named(body)) {
+            return Err(bad_response(format!(
+                "Blockfrost /txs/{hex} answered about another transaction"
+            )));
+        }
+        Ok(body)
     }
+
+    /// Read where a listed transaction landed from `GET /txs/{hash}`, or `None` when the
+    /// answer does not say.
+    async fn fetch_listed_tx(&self, tx_hash: &[u8; 32]) -> Result<Option<ListedTx>> {
+        let body = self.fetch_tx(tx_hash).await?;
+        Ok(body.and_then(|body| {
+            Some(ListedTx {
+                tx_hash: *tx_hash,
+                block_hash: body
+                    .get("block")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(hash_from_hex)?,
+                block_height: body
+                    .get("block_height")
+                    .and_then(serde_json::Value::as_u64)?,
+                block_time: body.get("block_time").and_then(epoch_seconds_to_date)?,
+            })
+        }))
+    }
+
+    /// Read the current tip height (the confirmation path's lazy per-batch tip read).
+    async fn fetch_tip(&self) -> Result<u64> {
+        Ok(parse_blockfrost_chain_tip(&self.latest_block().await?)?.block_height)
+    }
+
+    /// Read the newest block, which carries the epoch next to its height.
+    async fn latest_block(&self) -> Result<serde_json::Value> {
+        self.get_json("/blocks/latest", "Blockfrost /blocks/latest")
+            .await?
+            .ok_or_else(|| bad_response("Blockfrost /blocks/latest returned no body"))
+    }
+}
+
+/// Parse the Blockfrost `/blocks/latest` body. The epoch is optional, as Koios's is.
+fn parse_blockfrost_chain_tip(block: &serde_json::Value) -> Result<ChainTip> {
+    let block_height = block
+        .get("height")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| bad_response("Blockfrost /blocks/latest is missing height"))?;
+    Ok(ChainTip {
+        block_height,
+        epoch: parse_optional_u64(block.get("epoch")),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2703,9 +1910,8 @@ impl BlockfrostGateway {
 
 /// A primary/secondary failover wrapper over two [`ChainGateway`]s.
 ///
-/// A transient failure on the primary (timeout/connect, 5xx, 425, 429) fails over
-/// to the secondary and records which provider answered; a non-transient error
-/// (a 4xx other than 425/429, or a malformed body) propagates straight to the
+/// A transient failure on the primary ([`ChainErrorClass::is_transient`]) fails over
+/// to the secondary; a proven ledger reject propagates straight to the
 /// caller without a failover attempt. The cooldown store is consulted before the
 /// primary call and written through on a 429: a primary already in cooldown is
 /// skipped straight to the secondary, and a fresh 429 from the primary engages
@@ -2772,210 +1978,112 @@ impl<P: ChainGateway, S: ChainGateway> FailoverGateway<P, S> {
 
     /// Run one call through the failover policy.
     ///
-    /// If the primary is in cooldown (a recent 429), the secondary answers
-    /// directly; the primary is already known to be rate-limiting us, so a
-    /// secondary 429 then means BOTH providers are rate-limited and the call
-    /// raises a [`Error::ChainRateLimitStorm`]. Otherwise the primary runs first;
-    /// a transient failure fails over to the secondary (engaging the primary's
-    /// cooldown first when the failure was a 429), and a non-transient failure
-    /// propagates without a failover attempt.
+    /// The primary runs first. A transient failure of it fails over to the secondary, and
+    /// any other propagates without a failover attempt. A provider that answers 429 is
+    /// parked for [`DEFAULT_COOLDOWN`], and a parked one is not asked at all: the other
+    /// answers alone. When both are rate-limiting us the call raises
+    /// [`Error::ChainRateLimitStorm`] with the instant the first of them is free again,
+    /// which the submit/confirm/scan loops defer on.
     async fn run<T, PF, SF>(&self, primary_call: PF, secondary_call: SF) -> Result<T>
     where
         PF: std::future::Future<Output = Result<T>>,
         SF: std::future::Future<Output = Result<T>>,
     {
-        // Skip a primary already known to be rate-limiting us. Because the primary
-        // is parked behind a 429, a secondary 429 is the second arm of an
-        // all-provider storm.
-        if self
-            .cooldown
-            .active_until(self.primary_kind, self.network)
-            .await?
-            .is_some()
-        {
-            // A parked primary is SKIPPED: this call never put the payload on
-            // the wire through it, so a secondary verdict stands on its own.
-            return self.run_secondary(secondary_call, true, false).await;
-        }
-
-        match primary_call.await {
-            Ok(value) => Ok(value),
-            Err(err) => {
-                let Some(class) = classify_chain_error(&err) else {
-                    return Err(err); // unclassified (e.g. a database error): surface it
-                };
-                if !class.is_transient() {
-                    return Err(err); // deterministic: a second provider repeats it
-                }
-                let primary_rate_limited = class.is_rate_limited();
-                if primary_rate_limited {
-                    let until = Utc::now() + DEFAULT_COOLDOWN;
-                    self.cooldown
-                        .engage(self.primary_kind, self.network, until)
-                        .await?;
-                }
-                // A secondary 429 after the primary was itself rate-limited is the
-                // all-provider storm; after any other primary failure it is just a
-                // failed failover that propagates. The primary WAS attempted and
-                // failed transiently, so any payload this call carried may already
-                // be on the wire through it — the secondary's verdict must not be
-                // read as the payload's first contact.
-                self.run_secondary(secondary_call, primary_rate_limited, true)
-                    .await
-            }
-        }
+        let primary_failure = match self.parked_until(self.primary_kind).await? {
+            Some(until) => PrimaryFailure::RateLimited { until },
+            None => match primary_call.await {
+                Ok(value) => return Ok(value),
+                Err(err) => match classify_chain_error(&err) {
+                    Some(class) if class.is_rate_limited() => PrimaryFailure::RateLimited {
+                        until: self.park(self.primary_kind).await?,
+                    },
+                    Some(class) if class.is_transient() => PrimaryFailure::Transient(err),
+                    // Unclassified (e.g. a database error), or deterministic, and then a
+                    // second provider repeats it.
+                    _ => return Err(err),
+                },
+            },
+        };
+        self.run_secondary(secondary_call, primary_failure).await
     }
 
-    /// Run the secondary, turning a secondary 429 into the typed all-provider
-    /// storm when the primary was already rate-limiting us.
-    ///
-    /// `primary_rate_limited` is true when the primary is parked behind a cooldown
-    /// or just returned a 429. In that case a secondary 429 means every provider
-    /// is rate-limited: the secondary's cooldown is engaged too and the call
-    /// raises [`Error::ChainRateLimitStorm`] carrying the soonest cooldown instant,
-    /// which the submit/confirm/scan loops defer on. A secondary 429 when the
-    /// primary failed for some other reason is a plain failed failover that
-    /// propagates with the secondary's classified error.
-    ///
-    /// `primary_contact_ambiguous` is true when the primary arm was ATTEMPTED in
-    /// this call and failed transiently — for a submit, an ambiguous wire contact
-    /// with the very bytes being broadcast (a timeout after send, a 5xx after
-    /// processing). A parked-and-skipped primary passes false: it never touched
-    /// this call's payload.
+    /// The instant a provider is parked until, if it is.
+    async fn parked_until(&self, provider: ProviderKind) -> Result<Option<DateTime<Utc>>> {
+        self.cooldown.active_until(provider, self.network).await
+    }
+
+    /// Park a provider that answered 429, returning until when.
+    async fn park(&self, provider: ProviderKind) -> Result<DateTime<Utc>> {
+        let until = Utc::now() + DEFAULT_COOLDOWN;
+        self.cooldown.engage(provider, self.network, until).await?;
+        Ok(until)
+    }
+
+    /// Run the secondary in the place of a primary that gave no answer.
     async fn run_secondary<T, SF>(
         &self,
         secondary_call: SF,
-        primary_rate_limited: bool,
-        primary_contact_ambiguous: bool,
+        primary_failure: PrimaryFailure,
     ) -> Result<T>
     where
         SF: std::future::Future<Output = Result<T>>,
     {
-        match secondary_call.await {
-            Ok(value) => Ok(value),
-            Err(err) => {
-                let secondary_rate_limited =
-                    classify_chain_error(&err).is_some_and(ChainErrorClass::is_rate_limited);
-                if primary_rate_limited && secondary_rate_limited {
-                    let until = Utc::now() + DEFAULT_COOLDOWN;
-                    self.cooldown
-                        .engage(self.secondary_kind, self.network, until)
-                        .await?;
-                    return Err(Error::ChainRateLimitStorm {
-                        cooldown_until: until,
-                    });
-                }
-                // A deterministic NodeReject from the secondary cannot stand as
-                // the CALL's verdict when a failed transient primary attempt
-                // preceded it. Only the submit arms ever produce a NodeReject, so
-                // this fires exactly for a broadcast whose bytes MAY already be
-                // on the wire via the primary — and the secondary's reject may be
-                // the transaction conflicting with its own in-flight or landed
-                // copy. Letting the clean reject surface would license the submit
-                // path's immediate abandon-and-refund against bytes that can
-                // still land (the self-landed refund). Downgrade it to the
-                // transient ambiguous-broadcast class: the recorded attempt stays
-                // in flight and the resume path re-evaluates it under the
-                // absence-corroboration gate.
-                if primary_contact_ambiguous {
-                    if let Some(ChainErrorClass::NodeReject { status }) = classify_chain_error(&err)
-                    {
-                        return Err(chain_error(
-                            ChainErrorClass::NodeRejectAfterAmbiguousBroadcast { status },
-                            format!(
-                                "the secondary rejected the body after the primary failed \
-                                 transiently; the bytes may already be on the wire via the \
-                                 primary: {err}"
-                            ),
-                        ));
-                    }
-                }
-                Err(err)
+        let storm = |secondary_until: DateTime<Utc>, primary_until: DateTime<Utc>| {
+            Error::ChainRateLimitStorm {
+                cooldown_until: secondary_until.min(primary_until),
             }
+        };
+        if let Some(parked_until) = self.parked_until(self.secondary_kind).await? {
+            return Err(match primary_failure {
+                PrimaryFailure::RateLimited { until } => storm(parked_until, until),
+                PrimaryFailure::Transient(err) => err,
+            });
         }
-    }
-
-    /// Run the failover pair with the SECONDARY as the leading provider and the
-    /// primary as its fallback — the mirror of [`Self::run`] with the two arms (and
-    /// their cooldown identities) swapped.
-    ///
-    /// The forward scan uses this to recover a stuck gap: one provider keeps
-    /// failing to advance past a height (returning a non-advancing frontier, never
-    /// an error, so ordinary error-driven failover never fires), so the scan asks
-    /// the OTHER provider first. Cooldown is engaged against the correct provider
-    /// kind for whichever arm is rate-limited, so a secondary-first attempt never
-    /// mis-attributes a 429.
-    async fn run_alternate<T, LF, FF>(&self, leading_call: LF, fallback_call: FF) -> Result<T>
-    where
-        LF: std::future::Future<Output = Result<T>>,
-        FF: std::future::Future<Output = Result<T>>,
-    {
-        // Skip a secondary already known to be rate-limiting us, straight to the
-        // primary fallback.
-        if self
-            .cooldown
-            .active_until(self.secondary_kind, self.network)
-            .await?
-            .is_some()
-        {
-            return self.run_alternate_fallback(fallback_call, true).await;
-        }
-
-        match leading_call.await {
-            Ok(value) => Ok(value),
-            Err(err) => {
-                let Some(class) = classify_chain_error(&err) else {
-                    return Err(err);
-                };
-                if !class.is_transient() {
-                    return Err(err);
-                }
-                let leading_rate_limited = class.is_rate_limited();
-                if leading_rate_limited {
-                    let until = Utc::now() + DEFAULT_COOLDOWN;
-                    self.cooldown
-                        .engage(self.secondary_kind, self.network, until)
-                        .await?;
-                }
-                self.run_alternate_fallback(fallback_call, leading_rate_limited)
-                    .await
+        let err = match secondary_call.await {
+            Ok(value) => return Ok(value),
+            Err(err) => err,
+        };
+        match (classify_chain_error(&err), primary_failure) {
+            (Some(class), primary_failure) if class.is_rate_limited() => {
+                let parked_until = self.park(self.secondary_kind).await?;
+                Err(match primary_failure {
+                    PrimaryFailure::RateLimited { until } => storm(parked_until, until),
+                    PrimaryFailure::Transient(_) => err,
+                })
             }
-        }
-    }
-
-    /// Run the primary as the alternate path's fallback, turning a primary 429 into
-    /// the typed all-provider storm when the secondary was already rate-limiting us.
-    async fn run_alternate_fallback<T, FF>(
-        &self,
-        fallback_call: FF,
-        leading_rate_limited: bool,
-    ) -> Result<T>
-    where
-        FF: std::future::Future<Output = Result<T>>,
-    {
-        match fallback_call.await {
-            Ok(value) => Ok(value),
-            Err(err) => {
-                let fallback_rate_limited =
-                    classify_chain_error(&err).is_some_and(ChainErrorClass::is_rate_limited);
-                if leading_rate_limited && fallback_rate_limited {
-                    let until = Utc::now() + DEFAULT_COOLDOWN;
-                    self.cooldown
-                        .engage(self.primary_kind, self.network, until)
-                        .await?;
-                    return Err(Error::ChainRateLimitStorm {
-                        cooldown_until: until,
-                    });
-                }
-                Err(err)
+            // Only the submit arms ever produce a NodeReject, so this fires exactly for a
+            // broadcast whose bytes MAY already be on the wire via the primary, and the
+            // reject may be the transaction conflicting with its own in-flight or landed
+            // copy. Letting the clean reject surface would license the submit path's
+            // immediate abandon-and-refund against bytes that can still land. Downgrade it
+            // to the transient ambiguous-broadcast class: the recorded attempt stays in
+            // flight.
+            (Some(ChainErrorClass::NodeReject { status }), PrimaryFailure::Transient(_)) => {
+                Err(chain_error(
+                    ChainErrorClass::NodeRejectAfterAmbiguousBroadcast { status },
+                    format!(
+                        "the secondary rejected the body after the primary failed \
+                         transiently; the bytes may already be on the wire via the \
+                         primary: {err}"
+                    ),
+                ))
             }
+            _ => Err(err),
         }
     }
 }
 
-/// How long a 429 from a provider parks it. An all-provider storm raises
-/// [`Error::ChainRateLimitStorm`] carrying an instant this far out, so the loops
-/// defer for the same span the cooldown holds every provider out.
+/// Why the primary gave no answer to a call.
+enum PrimaryFailure {
+    /// It is rate-limiting us until then. It never looked at what the call carries, so the
+    /// verdict of the secondary on that stands on its own.
+    RateLimited { until: DateTime<Utc> },
+    /// It was asked and failed. For a submit this is an ambiguous contact with the very
+    /// bytes being broadcast: a timeout after the send, a 5xx after processing.
+    Transient(Error),
+}
+
+/// How long a 429 from a provider parks it.
 pub const DEFAULT_COOLDOWN: chrono::Duration = chrono::Duration::seconds(300);
 
 impl<P: ChainGateway, S: ChainGateway> ChainGateway for FailoverGateway<P, S> {
@@ -2988,14 +2096,65 @@ impl<P: ChainGateway, S: ChainGateway> ChainGateway for FailoverGateway<P, S> {
     }
 
     async fn get_tx_confirmations(&self, tx_hashes: &[[u8; 32]]) -> Result<TxConfirmationMap> {
-        self.run(
-            self.primary.get_tx_confirmations(tx_hashes),
-            self.secondary.get_tx_confirmations(tx_hashes),
-        )
-        .await
+        let (answered_by, mut answers) = self
+            .run(
+                async {
+                    let answers = self.primary.get_tx_confirmations(tx_hashes).await?;
+                    Ok((self.primary_kind, answers))
+                },
+                async {
+                    let answers = self.secondary.get_tx_confirmations(tx_hashes).await?;
+                    Ok((self.secondary_kind, answers))
+                },
+            )
+            .await?;
+        // What one provider cannot tell the other may know, even if it has just failed on
+        // the whole batch. Only a sighting is taken: that the other has not seen a
+        // transaction does not settle what the first left open.
+        let unclear: Vec<[u8; 32]> = tx_hashes
+            .iter()
+            .filter(|hash| observed(&answers, hash) == TxConfirmation::Inconclusive)
+            .copied()
+            .collect();
+        if unclear.is_empty() {
+            return Ok(answers);
+        }
+        let other = if answered_by == self.primary_kind {
+            self.secondary_kind
+        } else {
+            self.primary_kind
+        };
+        if self
+            .cooldown
+            .active_until(other, self.network)
+            .await?
+            .is_some()
+        {
+            return Ok(answers);
+        }
+        let second = if other == self.primary_kind {
+            self.primary.get_tx_confirmations(&unclear).await
+        } else {
+            self.secondary.get_tx_confirmations(&unclear).await
+        };
+        match second {
+            Ok(second) => answers.extend(
+                second
+                    .into_iter()
+                    .filter(|(_, answer)| matches!(answer, TxConfirmation::OnChain { .. })),
+            ),
+            Err(e) if classify_chain_error(&e).is_some_and(ChainErrorClass::is_rate_limited) => {
+                let until = Utc::now() + DEFAULT_COOLDOWN;
+                self.cooldown.engage(other, self.network, until).await?;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "no second opinion on a confirmation lookup");
+            }
+        }
+        Ok(answers)
     }
 
-    async fn get_block_info(&self, block_height: u64) -> Result<Option<BlockInfo>> {
+    async fn get_block_info(&self, block_height: u64) -> Result<BlockInfo> {
         self.run(
             self.primary.get_block_info(block_height),
             self.secondary.get_block_info(block_height),
@@ -3016,53 +2175,16 @@ impl<P: ChainGateway, S: ChainGateway> ChainGateway for FailoverGateway<P, S> {
         .await
     }
 
-    async fn fetch_label309_records_since(
+    async fn fetch_label309_page(
         &self,
-        after_block_height: u64,
-        exclude_tx_hashes: &[[u8; 32]],
-        tip_block_height: u64,
-        max_records: u32,
-    ) -> Result<Label309RecordsResult> {
+        after: u64,
+        up_to: u64,
+        max_records: usize,
+    ) -> Result<Label309Page> {
         self.run(
-            self.primary.fetch_label309_records_since(
-                after_block_height,
-                exclude_tx_hashes,
-                tip_block_height,
-                max_records,
-            ),
-            self.secondary.fetch_label309_records_since(
-                after_block_height,
-                exclude_tx_hashes,
-                tip_block_height,
-                max_records,
-            ),
-        )
-        .await
-    }
-
-    async fn fetch_label309_records_since_alternate(
-        &self,
-        after_block_height: u64,
-        exclude_tx_hashes: &[[u8; 32]],
-        tip_block_height: u64,
-        max_records: u32,
-    ) -> Result<Label309RecordsResult> {
-        // Secondary first, primary as the fallback: the mirror of the usual fetch.
-        // The scan calls this to recover a stuck gap the primary keeps failing to
-        // advance past.
-        self.run_alternate(
-            self.secondary.fetch_label309_records_since(
-                after_block_height,
-                exclude_tx_hashes,
-                tip_block_height,
-                max_records,
-            ),
-            self.primary.fetch_label309_records_since(
-                after_block_height,
-                exclude_tx_hashes,
-                tip_block_height,
-                max_records,
-            ),
+            self.primary.fetch_label309_page(after, up_to, max_records),
+            self.secondary
+                .fetch_label309_page(after, up_to, max_records),
         )
         .await
     }
@@ -3148,7 +2270,7 @@ impl ChainGateway for EitherGateway {
         }
     }
 
-    async fn get_block_info(&self, block_height: u64) -> Result<Option<BlockInfo>> {
+    async fn get_block_info(&self, block_height: u64) -> Result<BlockInfo> {
         match self {
             EitherGateway::Blockfrost(g) => g.get_block_info(block_height).await,
             EitherGateway::Koios(g) => g.get_block_info(block_height).await,
@@ -3169,64 +2291,15 @@ impl ChainGateway for EitherGateway {
         }
     }
 
-    async fn fetch_label309_records_since(
+    async fn fetch_label309_page(
         &self,
-        after_block_height: u64,
-        exclude_tx_hashes: &[[u8; 32]],
-        tip_block_height: u64,
-        max_records: u32,
-    ) -> Result<Label309RecordsResult> {
+        after: u64,
+        up_to: u64,
+        max_records: usize,
+    ) -> Result<Label309Page> {
         match self {
-            EitherGateway::Blockfrost(g) => {
-                g.fetch_label309_records_since(
-                    after_block_height,
-                    exclude_tx_hashes,
-                    tip_block_height,
-                    max_records,
-                )
-                .await
-            }
-            EitherGateway::Koios(g) => {
-                g.fetch_label309_records_since(
-                    after_block_height,
-                    exclude_tx_hashes,
-                    tip_block_height,
-                    max_records,
-                )
-                .await
-            }
-        }
-    }
-
-    async fn fetch_label309_records_since_alternate(
-        &self,
-        after_block_height: u64,
-        exclude_tx_hashes: &[[u8; 32]],
-        tip_block_height: u64,
-        max_records: u32,
-    ) -> Result<Label309RecordsResult> {
-        // The concrete secondary is itself a single provider, so its alternate
-        // fetch is the same fetch (the failover wrapper owns the cross-provider
-        // alternation; this arm has no second provider of its own).
-        match self {
-            EitherGateway::Blockfrost(g) => {
-                g.fetch_label309_records_since_alternate(
-                    after_block_height,
-                    exclude_tx_hashes,
-                    tip_block_height,
-                    max_records,
-                )
-                .await
-            }
-            EitherGateway::Koios(g) => {
-                g.fetch_label309_records_since_alternate(
-                    after_block_height,
-                    exclude_tx_hashes,
-                    tip_block_height,
-                    max_records,
-                )
-                .await
-            }
+            EitherGateway::Blockfrost(g) => g.fetch_label309_page(after, up_to, max_records).await,
+            EitherGateway::Koios(g) => g.fetch_label309_page(after, up_to, max_records).await,
         }
     }
 }
@@ -3325,14 +2398,6 @@ struct StubState {
     next_submit_hash: Option<[u8; 32]>,
     /// Hashes submitted so far (for assertions).
     submitted: Vec<[u8; 32]>,
-    /// Scripted forward-scan responses, consumed in order so a test can drive a
-    /// multi-tick scan (tick 1 returns this, tick 2 returns the next, ...). When
-    /// the script is empty the stub answers an empty caught-up result.
-    label309_script: std::collections::VecDeque<Label309RecordsResult>,
-    /// The `(after_block_height, exclude_tx_hashes, tip_block_height,
-    /// max_records)` arguments each forward-scan call was made with, in order
-    /// (for assertions).
-    label309_calls: Vec<(u64, Vec<[u8; 32]>, u64, u32)>,
 }
 
 /// An offline [`ChainGateway`] for tests, refusing construction on production.
@@ -3406,21 +2471,6 @@ impl StubChainGateway {
         self.lock().cbor.insert(hash, cbor);
     }
 
-    /// Push one scripted forward-scan response. Calls consume the script in order,
-    /// so seeding several lets a test drive a multi-tick scan; once the script is
-    /// drained the stub answers an empty, caught-up result.
-    pub fn seed_label309_response(&self, response: Label309RecordsResult) {
-        self.lock().label309_script.push_back(response);
-    }
-
-    /// The `(after_block_height, exclude_tx_hashes, tip_block_height,
-    /// max_records)` arguments each forward-scan call was made with, in order
-    /// (for assertions).
-    #[must_use]
-    pub fn label309_calls(&self) -> Vec<(u64, Vec<[u8; 32]>, u64, u32)> {
-        self.lock().label309_calls.clone()
-    }
-
     /// The hashes submitted through this stub so far (for assertions).
     #[must_use]
     pub fn submitted(&self) -> Vec<[u8; 32]> {
@@ -3457,14 +2507,18 @@ impl ChainGateway for StubChainGateway {
                         .confirmations
                         .get(h)
                         .copied()
-                        .unwrap_or_else(TxConfirmation::not_on_chain),
+                        .unwrap_or(TxConfirmation::NotOnChain),
                 )
             })
             .collect())
     }
 
-    async fn get_block_info(&self, block_height: u64) -> Result<Option<BlockInfo>> {
-        Ok(self.lock().blocks.get(&block_height).cloned())
+    async fn get_block_info(&self, block_height: u64) -> Result<BlockInfo> {
+        self.lock()
+            .blocks
+            .get(&block_height)
+            .cloned()
+            .ok_or_else(|| bad_response(format!("no block {block_height} was seeded")))
     }
 
     async fn get_tip(&self) -> Result<ChainTip> {
@@ -3483,48 +2537,16 @@ impl ChainGateway for StubChainGateway {
             .collect())
     }
 
-    async fn fetch_label309_records_since(
+    async fn fetch_label309_page(
         &self,
-        after_block_height: u64,
-        exclude_tx_hashes: &[[u8; 32]],
-        tip_block_height: u64,
-        max_records: u32,
-    ) -> Result<Label309RecordsResult> {
-        let mut state = self.lock();
-        state.label309_calls.push((
-            after_block_height,
-            exclude_tx_hashes.to_vec(),
-            tip_block_height,
-            max_records,
-        ));
-        // Consume the next scripted response, defaulting to an empty caught-up
-        // result (to the given tip) so an unscripted tick is a clean no-op.
-        Ok(state
-            .label309_script
-            .pop_front()
-            .unwrap_or(Label309RecordsResult {
-                records: Vec::new(),
-                frontier: ScanFrontier::CaughtUpTo {
-                    indexed_to: tip_block_height,
-                },
-            }))
-    }
-
-    async fn fetch_label309_records_since_alternate(
-        &self,
-        after_block_height: u64,
-        exclude_tx_hashes: &[[u8; 32]],
-        tip_block_height: u64,
-        max_records: u32,
-    ) -> Result<Label309RecordsResult> {
-        // The single-provider stub has no alternate; delegate to the normal fetch.
-        self.fetch_label309_records_since(
-            after_block_height,
-            exclude_tx_hashes,
-            tip_block_height,
-            max_records,
-        )
-        .await
+        _after: u64,
+        up_to: u64,
+        _max_records: usize,
+    ) -> Result<Label309Page> {
+        Ok(Label309Page {
+            txs: Vec::new(),
+            through: self.get_block_info(up_to).await?,
+        })
     }
 }
 
@@ -3546,54 +2568,6 @@ mod tests {
     fn stub_constructs_on_a_test_network() {
         let stub = StubChainGateway::new(Network::Preprod).expect("preprod stub constructs");
         assert_eq!(stub.network(), Network::Preprod);
-    }
-
-    #[test]
-    fn not_on_chain_sentinel_has_zero_confirmations_and_no_coordinates() {
-        let c = TxConfirmation::not_on_chain();
-        assert_eq!(c.num_confirmations, 0);
-        assert!(c.block_height.is_none());
-        assert!(c.block_time.is_none());
-    }
-
-    #[test]
-    fn presence_distinguishes_absent_inconclusive_and_on_chain() {
-        assert_eq!(
-            TxConfirmation::not_on_chain().presence(),
-            TxPresence::Absent,
-            "affirmative absence"
-        );
-        // The inconclusive sentinel shares the absent NUMERIC shape (the confirm
-        // authority treats both as not-yet-observed) but a money decision must
-        // be able to tell them apart.
-        let inconclusive = TxConfirmation::inconclusive();
-        assert_eq!(inconclusive.num_confirmations, 0);
-        assert!(inconclusive.block_height.is_none());
-        assert!(inconclusive.block_time.is_none());
-        assert_eq!(inconclusive.presence(), TxPresence::Inconclusive);
-        assert_eq!(
-            TxConfirmation::on_chain(3, 100, Utc.timestamp_opt(1_700_000_000, 0).unwrap())
-                .presence(),
-            TxPresence::OnChain
-        );
-        // Defensive: a count without coordinates can never read as affirmative
-        // absence, no matter how the value was constructed.
-        let partial = TxConfirmation {
-            num_confirmations: 5,
-            block_height: None,
-            block_time: None,
-            positively_seen: false,
-        };
-        assert_eq!(partial.presence(), TxPresence::Inconclusive);
-        // Complete coordinates without a positively_seen flag still read on
-        // chain: the coordinates ARE the positive observation.
-        let coords_only = TxConfirmation {
-            num_confirmations: 1,
-            block_height: Some(7),
-            block_time: Some(Utc.timestamp_opt(1_700_000_000, 0).unwrap()),
-            positively_seen: false,
-        };
-        assert_eq!(coords_only.presence(), TxPresence::OnChain);
     }
 
     #[test]
@@ -3621,8 +2595,9 @@ mod tests {
         // transient BY DESIGN: the call's verdict is unresolved, never an
         // immediate abandon.
         assert!(ChainErrorClass::NodeRejectAfterAmbiguousBroadcast { status: 400 }.is_transient());
-        // Non-transient: a malformed body and a proven ledger reject.
-        assert!(!ChainErrorClass::BadResponse.is_transient());
+        // A malformed body is one provider's failing.
+        assert!(ChainErrorClass::BadResponse.is_transient());
+        // Non-transient: a proven ledger reject.
         assert!(!ChainErrorClass::NodeReject { status: 400 }.is_transient());
         assert!(!ChainErrorClass::NodeReject { status: 422 }.is_transient());
         // Only a 429 arms the cooldown.
@@ -3675,8 +2650,8 @@ mod tests {
 
     #[test]
     fn is_transient_helper_agrees_with_the_class() {
-        // A rate limit and a provider-side 404 both fail over; a malformed body and
-        // a proven ledger reject do not.
+        // A rate limit, a provider-side 404 and a malformed body fail over; a proven
+        // ledger reject does not.
         assert!(is_transient_chain_error(&chain_error(
             ChainErrorClass::Http { status: 429 },
             "rate limited"
@@ -3689,7 +2664,7 @@ mod tests {
             ChainErrorClass::NodeReject { status: 400 },
             "ledger rejected the body"
         )));
-        assert!(!is_transient_chain_error(&chain_error(
+        assert!(is_transient_chain_error(&chain_error(
             ChainErrorClass::BadResponse,
             "undecodable body"
         )));
@@ -3776,7 +2751,21 @@ mod tests {
             assert!(is_deterministic_node_reject(&err));
         }
 
-        // GC-2 GUARD: a GENERIC JSON error envelope (the shape a misconfigured
+        // A node that could not be reached, and one that is still of the era before a hard
+        // fork, are reported in the same wrappers. Neither has looked at the transaction.
+        for body in [
+            r#"{"tag":"TxSubmitFail","contents":{"tag":"TxCmdSocketEnvError","contents":"..."}}"#,
+            r#"{"tag":"TxSubmitFail","contents":{"tag":"TxCmdTxSubmitValidationError","contents":
+                {"tag":"TxValidationEraMismatch","contents":{"ledgerEraName":"Conway",
+                "otherEraName":"Dijkstra"}}}}"#,
+            "transaction submit error TxValidationEraMismatch (EraMismatch {ledgerEraName = \
+             \"Conway\", otherEraName = \"Dijkstra\"})",
+        ] {
+            let err = submit_status_error(StatusCode::BAD_REQUEST, body, "submit");
+            assert!(is_transient_chain_error(&err), "{body}");
+        }
+
+        // A GENERIC JSON error envelope (the shape a misconfigured
         // provider/proxy returns on a routing/auth 400) must NOT be a NodeReject —
         // generic `error`/`message` keys are no proof of a ledger reject. Treating
         // it as one would permanently fail and auto-refund a valid, never-broadcast
@@ -3878,8 +2867,6 @@ mod tests {
 
     #[test]
     fn rejects_a_tip_with_no_rows_or_no_height() {
-        // A malformed response body is a deterministic, non-transient BadResponse
-        // (it must not fail over or arm a cooldown).
         let empty: Vec<serde_json::Value> = vec![];
         assert_eq!(
             classify_chain_error(&parse_koios_chain_tip(&empty).unwrap_err()),
@@ -3894,34 +2881,16 @@ mod tests {
     }
 
     #[test]
-    fn parse_tx_status_keeps_on_chain_and_drops_mempool_rows() {
-        let body = serde_json::json!([
-            { "tx_hash": "11".repeat(32), "num_confirmations": 5 },
-            { "tx_hash": "22".repeat(32), "num_confirmations": null },
-            { "tx_hash": "33".repeat(32), "num_confirmations": "12" },
-        ]);
-        let rows: Vec<serde_json::Value> = serde_json::from_value(body).unwrap();
-        let parsed = parse_koios_tx_status(&rows).unwrap();
-        let by_hash: HashMap<[u8; 32], u64> = parsed.into_iter().collect();
-        assert_eq!(by_hash.get(&[0x11; 32]).copied(), Some(5));
-        assert_eq!(by_hash.get(&[0x33; 32]).copied(), Some(12));
-        assert!(
-            !by_hash.contains_key(&[0x22; 32]),
-            "a mempool-only (null) row is not on chain"
-        );
-    }
-
-    #[test]
-    fn parse_tx_status_rejects_a_non_numeric_confirmation() {
+    fn an_unreadable_status_row_says_nothing_of_its_transaction() {
         let body = serde_json::json!([
             { "tx_hash": "11".repeat(32), "num_confirmations": true },
+            { "tx_hash": "22".repeat(32) },
+            { "tx_hash": "33".repeat(32), "num_confirmations": 4 },
         ]);
         let rows: Vec<serde_json::Value> = serde_json::from_value(body).unwrap();
-        // A non-numeric confirmation is a malformed body: a deterministic
-        // BadResponse, not a transient failure.
         assert_eq!(
-            classify_chain_error(&parse_koios_tx_status(&rows).unwrap_err()),
-            Some(ChainErrorClass::BadResponse)
+            parse_koios_tx_status(&rows),
+            HashMap::from([([0x33; 32], Some(5))])
         );
     }
 
@@ -3955,23 +2924,17 @@ mod tests {
         let stub = StubChainGateway::new(Network::Preprod).unwrap();
         let on_chain = [0x01_u8; 32];
         let off_chain = [0x02_u8; 32];
-        stub.seed_confirmation(
-            on_chain,
-            TxConfirmation {
-                num_confirmations: 7,
-                block_height: Some(100),
-                block_time: None,
-                positively_seen: true,
-            },
-        );
+        let sighting =
+            TxConfirmation::on_chain(7, 100, Utc.timestamp_opt(1_700_000_000, 0).unwrap());
+        stub.seed_confirmation(on_chain, sighting);
         let map = stub
             .get_tx_confirmations(&[on_chain, off_chain])
             .await
             .unwrap();
-        assert_eq!(map.get(&on_chain).unwrap().num_confirmations, 7);
+        assert_eq!(map.get(&on_chain).copied(), Some(sighting));
         assert_eq!(
             map.get(&off_chain).copied(),
-            Some(TxConfirmation::not_on_chain()),
+            Some(TxConfirmation::NotOnChain),
             "an unseeded hash answers not-on-chain, never absent"
         );
     }
@@ -3985,7 +2948,7 @@ mod tests {
             block_time: Utc.timestamp_opt(1_700_000_000, 0).single().unwrap(),
         };
         stub.seed_block(block.clone());
-        assert_eq!(stub.get_block_info(500).await.unwrap(), Some(block));
+        assert_eq!(stub.get_block_info(500).await.unwrap(), block);
         assert_eq!(
             stub.get_tip().await.unwrap().block_height,
             500,
@@ -3995,7 +2958,7 @@ mod tests {
         assert_eq!(stub.get_tip().await.unwrap().epoch, None);
         stub.seed_tip_epoch(213);
         assert_eq!(stub.get_tip().await.unwrap().epoch, Some(213));
-        assert!(stub.get_block_info(999).await.unwrap().is_none());
+        assert!(stub.get_block_info(999).await.is_err());
 
         let hash = [0x07; 32];
         stub.seed_cbor(hash, vec![0xde, 0xad]);

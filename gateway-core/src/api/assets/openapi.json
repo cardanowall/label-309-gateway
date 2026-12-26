@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Label 309 Gateway API",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "description": "The Label 309 Proof-of-Existence gateway HTTP API: quote, publish (single and batch), upload content for storage, list and retrieve on-chain records (everything a standalone verifier needs), read the account balance, and stream record/balance events.\n\nMost mutating endpoints require a Bearer API key carrying the relevant scope; the record collection and single-record reads are callable anonymously. The bearer key prefix, the error documentation base URL (the problem `type` member), and the server URLs are operator-configured per deployment.",
     "license": {
       "name": "Apache-2.0",
@@ -21,7 +21,7 @@
         "operationId": "poe.uploads",
         "tags": ["PoE"],
         "summary": "Upload up to 32 binary files to a storage backend. Returns one URI per file, charged per byte at upload.",
-        "description": "Multipart-only endpoint. Accepts an optional `target` (absent or `arweave`; any other value is rejected `400 unsupported-storage-target`) plus `file_0`..`file_31` binary fields. Each file is streamed to a staging file and deduped by content hash per account (re-uploading identical bytes returns the prior receipt with no new charge). Content within the free-storage window posts at zero charge; content beyond it is BILLED at upload, success-gated: the storage charge is reserved before the provider is paid and applied only when the upload lands (a failed upload is never charged). The response is always 200 (no all-or-nothing): each entry in `uploads[]` is `{ok: true, idx, uri, sha256, bytes, charged_usd_micros?}` (success — `charged_usd_micros` is the storage USD applied, present on a billed or free upload), `{accepted: true, idx, attempt_id}` (the bytes are already in flight under a concurrent upload of the same content — poll GET /api/v1/poe/uploads/attempts/{attempt_id} for the terminal outcome), or `{ok: false, idx, error: {code, detail}}` (failure — retry only this index). Supplying an `Idempotency-Key` header makes the whole batch response replayable after it commits; the key is keyed on (method, path) only (the multipart body is not hashed), so it is the caller's promise that a retried batch is the same one. Scope required: poe:create.",
+        "description": "Multipart-only endpoint. Accepts an optional `target` (absent or `arweave`; any other value is rejected `400 unsupported-storage-target`) plus `file_0`..`file_31` binary fields. The whole body is received before any of it is stored, so a request that is refused with a 4xx has stored and charged nothing. Files are deduped by content hash per account (re-uploading identical bytes returns the prior receipt with no new charge). Content within the free-storage window posts at zero charge; content beyond it is BILLED at upload by its size, the account's margin included, success-gated: the charge is reserved before the provider is paid and applied only when the upload lands (a failed upload is never charged). Once the body is accepted the response is 200 (no all-or-nothing): each entry in `uploads[]` is `{ok: true, idx, uri, sha256, bytes, charged_usd_micros?}` (success — `charged_usd_micros` is the storage USD applied, present on a billed or free upload), `{accepted: true, idx, attempt_id}` (the upload is under way and will be finished without another request: the same content is already being sent, or the storage provider gave no clear answer — poll GET /api/v1/poe/uploads/attempts/{attempt_id} for the terminal outcome), or `{ok: false, idx, error: {code, detail}}` (failure — retry only this index, except on `storage-rejected`: the provider refused the content itself, and the same bytes end the same way). Supplying an `Idempotency-Key` header makes the batch response replayable once nothing in it can change any more: every file is stored, or refused as `storage-rejected`. Until then the same batch under the same key runs again, and the files already stored come back as they are, with no new charge. The key is bound to the files of the batch, by content, type and order: other files under the same key are a 409 `idempotency-key-conflict`. Scope required: poe:create.",
         "security": [
           {
             "bearerAuth": []
@@ -35,7 +35,7 @@
             "schema": {
               "type": "string"
             },
-            "description": "Opt-in whole-batch request replay. The first request under a key stores its committed batch response; a later request with the same key replays it verbatim (with an `Idempotent-Replayed: true` header). The hash is over (method, path) only, because the multipart body is multi-gigabyte-streamed and cannot be buffered."
+            "description": "Opt-in whole-batch request replay. The first request under a key stores its committed batch response; a later request with the same key replays it verbatim (with an `Idempotent-Replayed: true` header). The key is bound to the files of the batch, by content, type and order; other files under it are a 409."
           }
         ],
         "requestBody": {
@@ -79,15 +79,22 @@
           "403": {
             "$ref": "#/components/responses/ForbiddenResponse"
           },
+          "409": {
+            "$ref": "#/components/responses/IdempotencyKeyConflictResponse"
+          },
           "413": {
             "$ref": "#/components/responses/EnvelopeTooLargeResponse"
           },
           "429": {
-            "$ref": "#/components/responses/RateLimitedResponse"
+            "$ref": "#/components/responses/UploadsTooManyResponse"
           },
           "500": {
             "$ref": "#/components/responses/InternalErrorResponse"
-          }
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailableResponse"
+          },
+          "default": { "$ref": "#/components/responses/ProblemResponse" }
         }
       }
     },
@@ -96,7 +103,7 @@
         "operationId": "poe.uploads.attempt",
         "tags": ["PoE"],
         "summary": "Poll the terminal outcome of an upload attempt.",
-        "description": "The authoritative read of an upload attempt's outcome, for a client that received an `accepted` per-file result (its bytes were in flight under a concurrent upload) or whose original upload connection dropped. Returns `reserved` (still in flight — re-poll), `committed` (success, with the `uri` and `charged_usd_micros`), or `released` (failure, with a `reason`). The row is read after the terminal compare-and-set, so the result is never a dangling pointer. An attempt the caller does not own returns 404 indistinguishably from a non-existent one. This poll is AUTHORITATIVE for the outcome; the account event stream (GET /api/v1/account/balance/events) is a latency optimisation that merely prompts an earlier re-poll. Scope required: poe:create.",
+        "description": "The authoritative read of an upload attempt's outcome, for a client that received an `accepted` per-file result (its upload was still under way) or whose original upload connection dropped. Returns `reserved` (still in flight — re-poll), `committed` (success, with the `uri` and `charged_usd_micros`), or `released` (failure, with a `reason`). The row is read after the terminal compare-and-set, so the result is never a dangling pointer. An attempt the caller does not own returns 404 indistinguishably from a non-existent one. This poll is AUTHORITATIVE for the outcome; the account event stream (GET /api/v1/account/balance/events) is a latency optimisation that merely prompts an earlier re-poll. Scope required: poe:create.",
         "security": [
           {
             "bearerAuth": []
@@ -134,6 +141,7 @@
           "404": {
             "$ref": "#/components/responses/NotFoundResponse"
           },
+          "408": { "$ref": "#/components/responses/RequestTimeoutResponse" },
           "429": {
             "$ref": "#/components/responses/RateLimitedResponse"
           },
@@ -142,7 +150,8 @@
           },
           "503": {
             "$ref": "#/components/responses/ServiceUnavailableResponse"
-          }
+          },
+          "default": { "$ref": "#/components/responses/ProblemResponse" }
         }
       }
     },
@@ -151,7 +160,7 @@
         "operationId": "poe.quote",
         "tags": ["PoE"],
         "summary": "Lock the price for an upcoming /publish call. Returns a quote_id valid for 15 minutes.",
-        "description": "Computes the cost of an upcoming publish from current FX (ADA/USD, AR/USD/byte, Cardano protocol params) plus the account margin, persists a publish_quote row, and returns the `quote_id` plus a breakdown of network + storage + service margin (USD-micros each, decimal strings to preserve bigint precision over JSON). The quote is valid for 15 minutes; POST /api/v1/poe/publish carries the `quote_id` and the server consumes it atomically with the balance debit. The response includes `fx_age_seconds`, the age of the underlying FX snapshot at quote time — the server does NOT gate on this; callers may implement their own age tolerance if needed. Quoting fails with 503 service-unavailable only when no FX rate snapshot exists at all (a cold-start pathology). Scope required: poe:create.",
+        "description": "Computes the cost of an upcoming publish from current FX (ADA/USD, AR/USD/byte, Cardano protocol params) plus the account margin, persists a publish_quote row, and returns the `quote_id` plus a breakdown (USD-micros each, decimal strings to preserve bigint precision over JSON). The breakdown says what each step charges: the uploads charge `storage_usd_micros`, and the publish charges `network_usd_micros` plus `service_usd_micros`. The storage is a forecast: an upload is charged by the bytes it stored, at the prices of that moment. The quote is valid for 15 minutes; POST /api/v1/poe/publish carries the `quote_id` and the server consumes it atomically with the balance debit. The response includes `fx_age_seconds`, the age of the underlying FX snapshot at quote time — the server does NOT gate on this; callers may implement their own age tolerance if needed. Quoting fails with 503 service-unavailable only when no FX rate snapshot exists at all (a cold-start pathology). Scope required: poe:create.",
         "security": [
           {
             "bearerAuth": []
@@ -201,6 +210,10 @@
           "403": {
             "$ref": "#/components/responses/ForbiddenResponse"
           },
+          "408": { "$ref": "#/components/responses/RequestTimeoutResponse" },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailedResponse"
+          },
           "429": {
             "$ref": "#/components/responses/RateLimitedResponse"
           },
@@ -209,7 +222,8 @@
           },
           "503": {
             "$ref": "#/components/responses/FxStaleResponse"
-          }
+          },
+          "default": { "$ref": "#/components/responses/ProblemResponse" }
         }
       }
     },
@@ -248,7 +262,7 @@
         },
         "responses": {
           "200": {
-            "description": "200 — dedup hit; existing resource returned. No balance change.",
+            "description": "200 — dedup hit; existing resource returned. No balance change. A record that failed for good was refunded and is no such hit: the same bytes are then published, and charged, again.",
             "headers": {
               "RateLimit-Limit": {
                 "$ref": "#/components/headers/RateLimit-Limit"
@@ -304,6 +318,7 @@
           "404": {
             "$ref": "#/components/responses/QuoteNotFoundResponse"
           },
+          "408": { "$ref": "#/components/responses/RequestTimeoutResponse" },
           "409": {
             "$ref": "#/components/responses/QuoteAlreadyConsumedResponse"
           },
@@ -318,7 +333,11 @@
           },
           "500": {
             "$ref": "#/components/responses/InternalErrorResponse"
-          }
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailableResponse"
+          },
+          "default": { "$ref": "#/components/responses/ProblemResponse" }
         }
       }
     },
@@ -327,7 +346,7 @@
         "operationId": "poe.publishBatch",
         "tags": ["PoE"],
         "summary": "Publish 1..50 finalised records as independent Cardano transactions. Partial-success per record.",
-        "description": "Batch variant of POST /api/v1/poe/publish. Each entry in `records[]` carries its own `quote_id` and is validated and submitted independently — per-record failures (including 402 insufficient-funds, 410 quote-expired, 409 quote-already-consumed, 404 quote-not-found) land in `results[]` without aborting siblings. The response carries an aggregate `balance_after_usd_micros` reflecting all per-record debits that landed. Scope required: poe:create.",
+        "description": "Batch variant of POST /api/v1/poe/publish. Each entry in `records[]` carries its own `quote_id` and is validated and submitted independently — per-record failures (including 402 insufficient-funds, 410 quote-expired, 409 quote-already-consumed, 404 quote-not-found) land in `results[]` without aborting siblings. The response carries an aggregate `balance_after_usd_micros` reflecting all per-record debits that landed. Under an `Idempotency-Key`, a batch with a record that could not be paid for (402) leaves no response to replay: after a top-up, send the same batch under the same key, and the records already published come back as they are, with no new charge. Until its quotes have expired, a different batch under that key is a 409 `idempotency-key-conflict`. Scope required: poe:create.",
         "security": [
           {
             "bearerAuth": []
@@ -386,6 +405,7 @@
           "403": {
             "$ref": "#/components/responses/ForbiddenResponse"
           },
+          "408": { "$ref": "#/components/responses/RequestTimeoutResponse" },
           "409": {
             "$ref": "#/components/responses/IdempotencyKeyConflictResponse"
           },
@@ -397,7 +417,11 @@
           },
           "500": {
             "$ref": "#/components/responses/InternalErrorResponse"
-          }
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailableResponse"
+          },
+          "default": { "$ref": "#/components/responses/ProblemResponse" }
         }
       }
     },
@@ -406,13 +430,16 @@
         "operationId": "records.list",
         "tags": ["Records"],
         "summary": "List label-309 records the indexer has persisted. Filterable, paginated, anonymous-friendly.",
-        "description": "The open-standard indexer query API. Returns a paginated, filterable view of every label-309 PoE the indexer has captured, projected to the same RecordResource shape served by the single-record routes. Anonymous by default; Bearer auth is optional and affects two things: owner-only fields (currently just `account_id`) are surfaced for rows the caller owns, AND owner viewers additionally see their own un-anchored submitter-mirror rows (`block_height === null`, `status` `submitting` / `failed`) as a small page-1 subsection prepended to the chain-anchored portion (these rows do NOT participate in cursor pagination; the cursor walks the chain-anchored set exclusively). Anonymous and cross-account callers see only chain-anchored rows so the result set cannot be used as a side-channel oracle for unconfirmed submit activity. Pagination uses an opaque base64url cursor — callers must NOT crack it open. The `recipient` filter is currently rejected with 501 not-implemented because the indexer enforces a zero-knowledge invariant (no per-recipient correlator persisted); clients must trial-decrypt sealed records locally to find their own.",
+        "description": "The open-standard indexer query API. Returns a paginated, filterable view of every label-309 PoE the indexer has captured, projected to the same RecordResource shape served by the single-record routes. Anonymous by default; Bearer auth is optional and affects two things: owner-only fields (currently just `account_id`) are surfaced for rows the caller owns, AND owner viewers see, ahead of the index, their own records that the index does not have yet (`status` `submitting` / `confirming`, or `confirmed` for a moment). A record that reaches the index while the first of these pages are read can appear once more, as an indexed one. The index takes a record once its block has reached the confirmation threshold, so every indexed row is `confirmed`. Anonymous and cross-account callers see only chain-anchored rows so the result set cannot be used as a side-channel oracle for unconfirmed submit activity. Pagination uses an opaque base64url cursor — callers must NOT crack it open. A parameter that is not listed here is rejected with 422 validation-failed. The `recipient` filter is currently rejected with 501 not-implemented because the indexer enforces a zero-knowledge invariant (no per-recipient correlator persisted); clients must trial-decrypt sealed records locally to find their own.",
+        "security": [{}, { "bearerAuth": [] }],
         "parameters": [
           {
             "schema": {
-              "type": "string"
+              "type": "integer",
+              "const": 309
             },
             "required": false,
+            "description": "The metadata label. The index is of this one alone.",
             "name": "label",
             "in": "query"
           },
@@ -497,9 +524,13 @@
           },
           {
             "schema": {
-              "type": "string"
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
             },
             "required": false,
+            "description": "The page size, clamped to [1, 100].",
             "name": "limit",
             "in": "query"
           }
@@ -508,12 +539,6 @@
           "200": {
             "description": "200 — records page returned.",
             "headers": {
-              "Link": {
-                "description": "RFC 5988 — when `has_more` is true, carries `<...>; rel=\"next\"` pointing at the next page URL.",
-                "schema": {
-                  "type": "string"
-                }
-              },
               "RateLimit-Limit": {
                 "$ref": "#/components/headers/RateLimit-Limit"
               },
@@ -535,6 +560,9 @@
           "400": {
             "$ref": "#/components/responses/InvalidCursorResponse"
           },
+          "401": { "$ref": "#/components/responses/UnauthorizedResponse" },
+          "403": { "$ref": "#/components/responses/ForbiddenResponse" },
+          "408": { "$ref": "#/components/responses/RequestTimeoutResponse" },
           "422": {
             "$ref": "#/components/responses/InvalidQueryResponse"
           },
@@ -546,7 +574,11 @@
           },
           "501": {
             "$ref": "#/components/responses/NotImplementedResponse"
-          }
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailableResponse"
+          },
+          "default": { "$ref": "#/components/responses/ProblemResponse" }
         }
       }
     },
@@ -556,6 +588,7 @@
         "tags": ["Records"],
         "summary": "Exact count of label-309 records by a given signer (any verified signer of a record). Same filter grammar as the list route.",
         "description": "The counting counterpart to the list route: the cursor-paginated /api/v1/records feed deliberately carries no total, so a consumer that needs an exact \"how many records match this filter\" (a public profile's proof count, an explorer facet) uses this endpoint. Accepts the same narrowing filters as the list route (`signer`, `scheme`, `sealed`, `from_block`/`to_block`, `from_time`/`to_time`); the count is \"the total matching the same filter as a list page\". Like the list route's `signer`, the count matches ANY verified signer of a record — a co-signed record, or one whose signatures were ordered with a different key first, is counted by any of its verified signers, not only the first. The count is over the public chain-anchored set only — there is no owner-only projection and no per-recipient filter — so the result is identical for every caller. Auth: Bearer (poe:read) OR anonymous (chain data is public); a Bearer is accepted but changes nothing.\n\nSafety: a count's cost is the cardinality of the matching set, not just the index it rides. A COUNT(*) over the whole chain (or over a wide block/time window, which can be most of the chain) is an arbitrarily large scan even when index-backed. The endpoint therefore REQUIRES a `signer`: a count is always scoped to one signer's records, the primary use case, whose cardinality is bounded by that key's lifetime output and which the verified-signer-set index serves directly. `scheme`, `sealed`, and the block/time windows are valid ADDITIONAL narrowing on top of the signer but none bounds the cardinality on its own, so a count without a signer is rejected with 422 validation-failed. The count also runs under a short statement timeout as defense in depth.",
+        "security": [{}, { "bearerAuth": [] }],
         "parameters": [
           {
             "schema": {
@@ -650,6 +683,7 @@
           "403": {
             "$ref": "#/components/responses/ForbiddenResponse"
           },
+          "408": { "$ref": "#/components/responses/RequestTimeoutResponse" },
           "422": {
             "$ref": "#/components/responses/CountUnboundedResponse"
           },
@@ -659,9 +693,11 @@
           "500": {
             "$ref": "#/components/responses/InternalErrorResponse"
           },
+          "501": { "$ref": "#/components/responses/NotImplementedResponse" },
           "503": {
             "$ref": "#/components/responses/ServiceUnavailableResponse"
-          }
+          },
+          "default": { "$ref": "#/components/responses/ProblemResponse" }
         }
       }
     },
@@ -670,12 +706,8 @@
         "operationId": "records.get",
         "tags": ["Records"],
         "summary": "Fetch a record by its Cardano transaction hash. Content-negotiated between JSON and CBOR.",
-        "description": "Canonical single-record read endpoint, addressed by tx_hash. Content negotiation via RFC 9110 §12.5.1 Accept header:\n- `application/json` (default) → RecordResource: tx_hash, status, block_height, block_time, num_confirmations, scheme (0 open / 1 sealed / 2 passphrase), item_count, signer_ed25519, metadata_cbor_base64. `status` is chain-derived for everyone on anchored rows (`confirming` once `block_height` is set and `num_confirmations < confirmation_depth_threshold`; `confirmed` once at/above the threshold). Un-anchored rows (`block_height === null`) only surface to their owner — they carry `status: \"submitting\"` or `status: \"failed\"`; non-owner callers asking for the same `tx_hash` get 404 not-found, indistinguishable from \"we never indexed this hash\" (oracle-safe). The owner-only `account_id` field is included only when the authenticated caller owns the row.\n- `application/cbor` → the canonical post-chunked-bstr Label 309 metadata bytes. Append-only by tx_hash; never change once indexed. Strong sha256 ETag + Cache-Control: public, max-age=3600, immutable. Public anon-OK; the CBOR branch skips viewer resolution entirely because the bytes carry no owner-only projection. Browser `<a>` clicks can't set Accept, so the route also honours a `?format=cbor` query parameter that dispatches to the same CBOR handler.\n\nAuth: Bearer API key (poe:read scope) OR anonymous (chain data is public).",
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
+        "description": "Canonical single-record read endpoint, addressed by tx_hash. Content negotiation via RFC 9110 §12.5.1 Accept header:\n- `application/json` (default) → RecordResource: tx_hash, status, block_height, block_time, num_confirmations, scheme (0 open / 1 sealed / 2 passphrase), item_count, signer_ed25519, metadata_cbor_base64. The index takes a record once its block has reached the confirmation threshold, so an indexed row is `confirmed` for everyone. Before that a record only surfaces to its owner, with `status: \"submitting\"` or `status: \"confirming\"` (`block_height` is set once its block has been seen); non-owner callers asking for the same `tx_hash` get 404 not-found, indistinguishable from \"we never indexed this hash\" (oracle-safe). The owner-only `account_id` field is included only when the authenticated caller owns the row.\n- `application/cbor` → the canonical post-chunked-bstr Label 309 metadata bytes. Append-only by tx_hash; never change once indexed. Strong sha256 ETag + Cache-Control: public, max-age=3600, immutable. The bytes are the same for everyone, and are served once the record is in the index. CBOR is served to a request that names it with at least the weight of JSON. Browser `<a>` clicks can't set Accept, so the route also honours a `?format=cbor` query parameter that dispatches to the same CBOR handler.\n\nAuth: Bearer API key (poe:read scope) OR anonymous (chain data is public). A credential that does not hold is refused, whichever form is asked for.",
+        "security": [{}, { "bearerAuth": [] }],
         "parameters": [
           {
             "schema": {
@@ -741,6 +773,7 @@
           "404": {
             "$ref": "#/components/responses/NotFoundResponse"
           },
+          "408": { "$ref": "#/components/responses/RequestTimeoutResponse" },
           "429": {
             "$ref": "#/components/responses/RateLimitedResponse"
           },
@@ -748,15 +781,9 @@
             "$ref": "#/components/responses/InternalErrorResponse"
           },
           "503": {
-            "description": "503 — Record not yet indexed (CBOR branch only); retry shortly (Retry-After).",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProblemDetails"
-                }
-              }
-            }
-          }
+            "$ref": "#/components/responses/ServiceUnavailableResponse"
+          },
+          "default": { "$ref": "#/components/responses/ProblemResponse" }
         }
       }
     },
@@ -765,7 +792,7 @@
         "operationId": "poe.subscribeEvents",
         "tags": ["PoE"],
         "summary": "Subscribe to live status updates for a PoE record via Server-Sent Events.",
-        "description": "Authenticates the requester, verifies record ownership, then opens a `text/event-stream`. The path parameter `poe_id` is the Stripe-style prefixed wire id (`poe_<26-char-crockford-base32>`) returned by POST /api/v1/poe/publish; it identifies the record across the publish→confirm lifecycle, including the pre-tx-hash window. Emits an initial `event: state` carrying the row snapshot, then `event: status` frames as `poe_status_changed` NOTIFY events fire (status progression: submitted → confirming → confirmed). An `event: failed` frame is emitted on `cardano_submission_failed`. Keep-alive: `event: ping` every 30s. Scope required: poe:read.",
+        "description": "Authenticates the requester, verifies record ownership, then opens a `text/event-stream`. The path parameter `poe_id` is the wire id (`poe_<26-char-crockford-base32>`) returned by POST /api/v1/poe/publish; it identifies the record across the publish→confirm lifecycle, including the time before it has a transaction.\n\nThe first event is `state`, with the record as it is now. After it, `poe_status_changed` comes with every change of the status (submitting → confirming → confirmed), and `cardano_submission_failed` when the transaction could not be brought to the chain. A record whose block was rolled back too often fails with a `poe_status_changed`. Each carries the record as it is when the event is sent, which for a missed one can be a later state than the one it was written for: `id`, `status`, `tx_hash`, `block_height`, `block_time`, `num_confirmations`, `request_id`. `ping` comes every 30 seconds.\n\nEvery event but `ping` has an `id`. A client that comes back with it in `Last-Event-ID` gets what it has missed. The stream ends when the credential no longer holds or the gateway stops. Scope required: poe:read.",
         "security": [
           {
             "bearerAuth": []
@@ -784,7 +811,7 @@
         ],
         "responses": {
           "200": {
-            "description": "200 — SSE stream opened; emits event types `state`, `status`, `failed`, `ping`.",
+            "description": "200 — SSE stream opened; the events are `state`, `poe_status_changed`, `cardano_submission_failed` and `ping`.",
             "headers": {
               "RateLimit-Limit": {
                 "$ref": "#/components/headers/RateLimit-Limit"
@@ -801,7 +828,7 @@
                 "schema": {
                   "type": "string"
                 },
-                "example": "event: state\ndata: {\"id\":\"poe_06bqrjg0csvqfanaqexvqexvqc\",\"status\":\"submitted\",\"tx_hash\":null,\"block_height\":null,\"block_time\":null,\"request_id\":\"01977c8a-7c5e-7000-8000-000000000000\"}\n\nevent: status\ndata: {\"id\":\"poe_06bqrjg0csvqfanaqexvqexvqc\",\"status\":\"confirming\",\"tx_hash\":\"a1b2...\"}\n\nevent: ping\ndata: {\"ts\":\"2026-05-22T12:00:00Z\"}\n\n"
+                "example": "id: 1\nevent: state\ndata: {\"id\":\"poe_06bqrjg0csvqfanaqexvqexvqc\",\"status\":\"submitting\",\"tx_hash\":null,\"block_height\":null,\"block_time\":null,\"num_confirmations\":0,\"request_id\":\"01977c8a-7c5e-7000-8000-000000000000\"}\n\nid: 2\nevent: poe_status_changed\ndata: {\"id\":\"poe_06bqrjg0csvqfanaqexvqexvqc\",\"status\":\"confirming\",\"tx_hash\":\"a1b2...\",\"block_height\":null,\"block_time\":null,\"num_confirmations\":0,\"request_id\":\"01977c8a-7c5e-7000-8000-000000000000\"}\n\nevent: ping\ndata: {}\n\n"
               }
             }
           },
@@ -822,7 +849,9 @@
           },
           "500": {
             "$ref": "#/components/responses/InternalErrorResponse"
-          }
+          },
+          "503": { "$ref": "#/components/responses/ServiceUnavailableResponse" },
+          "default": { "$ref": "#/components/responses/ProblemResponse" }
         }
       }
     },
@@ -831,7 +860,7 @@
         "operationId": "account.subscribeBalanceEvents",
         "tags": ["Account"],
         "summary": "Subscribe to live USD-balance updates for the caller's account via Server-Sent Events.",
-        "description": "Opens a `text/event-stream`. Emits an initial `event: state` with the current USD balance (decimal string of micro-cents), then `event: balance` frames as `account_balance_changed` NOTIFY events fire (filtered server-side by account_id). Each balance frame carries `{balance_usd_micros, kind, amount_usd_micros, request_id}` where `kind` is the `payment.balance_ledger_kind` enum value (`topup_stripe`, `topup_crypto`, `poe_publish`, `refund_rollback`, `refund_user`, `welcome_grant`, `manual_adjustment`). Keep-alive: `event: ping` every 30s. Scope required: account:read.",
+        "description": "Opens a `text/event-stream`. The first event is `state`, with the balance as it is now.\n\nAfter it come `balance_changed`, with the balance and `change_usd_micros`, the signed amount that changed it; `storage_upload_failed`, with the `attempt_id`, `sha256`, `bytes`, `backend` and `reason` of an upload that was given up on; and `webhook_endpoint_disabled`, with the `endpoint_id` and `reason` of a webhook endpoint that is no longer delivered to. Amounts are decimal strings of micro-USD. `ping` comes every 30 seconds.\n\nEvery event but `ping` has an `id`. A client that comes back with it in `Last-Event-ID` gets what it has missed. The stream ends when the credential no longer holds or the gateway stops. Scope required: account:read.",
         "security": [
           {
             "bearerAuth": []
@@ -839,7 +868,7 @@
         ],
         "responses": {
           "200": {
-            "description": "200 — SSE stream opened; emits event types `state`, `balance`, `ping`.",
+            "description": "200 — SSE stream opened; the events are `state`, `balance_changed`, `storage_upload_failed`, `webhook_endpoint_disabled` and `ping`.",
             "headers": {
               "RateLimit-Limit": {
                 "$ref": "#/components/headers/RateLimit-Limit"
@@ -856,7 +885,7 @@
                 "schema": {
                   "type": "string"
                 },
-                "example": "event: state\ndata: {\"balance_usd_micros\":\"500000\"}\n\nevent: balance\ndata: {\"balance_usd_micros\":\"1000000\",\"kind\":\"topup_stripe\",\"amount_usd_micros\":\"500000\",\"request_id\":\"01977c8a-7c5e-7000-8000-000000000000\"}\n\nevent: ping\ndata: {\"ts\":\"2026-05-22T12:00:00Z\"}\n\n"
+                "example": "id: 7\nevent: state\ndata: {\"balance_usd_micros\":\"500000\"}\n\nid: 8\nevent: balance_changed\ndata: {\"balance_usd_micros\":\"1000000\",\"change_usd_micros\":\"500000\"}\n\nevent: ping\ndata: {}\n\n"
               }
             }
           },
@@ -871,7 +900,9 @@
           },
           "500": {
             "$ref": "#/components/responses/InternalErrorResponse"
-          }
+          },
+          "503": { "$ref": "#/components/responses/ServiceUnavailableResponse" },
+          "default": { "$ref": "#/components/responses/ProblemResponse" }
         }
       }
     },
@@ -880,7 +911,7 @@
         "operationId": "account.getBalance",
         "tags": ["Account"],
         "summary": "Read the caller's current USD balance as a one-shot JSON snapshot.",
-        "description": "Returns the current prepaid USD balance for the caller's account as `{ \"balance_usd_micros\": \"<decimal string of micro-cents>\" }`. The value is a string (never a JSON number) so the bigint survives JSON without precision loss; an account with no ledger activity yet reads `\"0\"`. This is the one-shot complement to `GET /api/v1/account/balance/events` (which streams the same field live over SSE). Scope required: account:read.",
+        "description": "Returns the current prepaid USD balance for the caller's account as `{ \"balance_usd_micros\": \"<decimal string of micro-cents>\" }`. The value is a string (never a JSON number) so the bigint survives JSON without precision loss; an account with no ledger activity yet reads `\"0\"`. A balance that cannot be read is a 503 service-unavailable, never a `\"0\"`. This is the one-shot complement to `GET /api/v1/account/balance/events` (which streams the same field live over SSE). Scope required: account:read.",
         "security": [
           {
             "bearerAuth": []
@@ -914,12 +945,17 @@
           "403": {
             "$ref": "#/components/responses/ForbiddenResponse"
           },
+          "408": { "$ref": "#/components/responses/RequestTimeoutResponse" },
           "429": {
             "$ref": "#/components/responses/RateLimitedResponse"
           },
           "500": {
             "$ref": "#/components/responses/InternalErrorResponse"
-          }
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailableResponse"
+          },
+          "default": { "$ref": "#/components/responses/ProblemResponse" }
         }
       }
     },
@@ -945,9 +981,13 @@
           },
           {
             "schema": {
-              "type": "string"
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
             },
             "required": false,
+            "description": "The page size, clamped to [1, 100].",
             "name": "limit",
             "in": "query"
           }
@@ -983,6 +1023,8 @@
           "403": {
             "$ref": "#/components/responses/ForbiddenResponse"
           },
+          "408": { "$ref": "#/components/responses/RequestTimeoutResponse" },
+          "422": { "$ref": "#/components/responses/InvalidQueryResponse" },
           "429": {
             "$ref": "#/components/responses/RateLimitedResponse"
           },
@@ -991,7 +1033,8 @@
           },
           "503": {
             "$ref": "#/components/responses/ServiceUnavailableResponse"
-          }
+          },
+          "default": { "$ref": "#/components/responses/ProblemResponse" }
         }
       }
     },
@@ -1102,8 +1145,8 @@
       "get": {
         "operationId": "meta.health",
         "tags": ["Meta"],
-        "summary": "Liveness + readiness probe.",
-        "description": "Returns 200 with `status: \"ok\"` when the database is reachable and the Cardano tip is fresh (observed within 10 minutes). Returns 503 with `status: \"degraded\"` when either dependency is unhealthy — load balancers / uptime checks should treat 503 as \"do not serve\". Public — no auth gate. Cross-origin requests are allowed (anonymous public read).",
+        "summary": "Whether the database answers and the chain tip is fresh.",
+        "description": "An answer of any status means that the gateway is running. 200 with `status: \"ok\"` says that the database is reachable and that the Cardano tip was seen within the last 10 minutes, or not yet since the gateway was set up (`cardano_tip_height` is null then); 503 with `status: \"degraded\"` says which of the two is not so. A stale tip is no reason to restart the gateway or to take it out of service: uploads, quotes and reads go on, and what was published is confirmed when the tip moves again. Public — no auth gate.",
         "security": [],
         "responses": {
           "200": {
@@ -1116,6 +1159,7 @@
               }
             }
           },
+          "408": { "$ref": "#/components/responses/RequestTimeoutResponse" },
           "503": {
             "description": "503 — service degraded (db unreachable or Cardano tip stale > 10 minutes).",
             "content": {
@@ -1134,7 +1178,7 @@
         "operationId": "webhooks.create",
         "tags": ["Webhooks"],
         "summary": "Register an account-scoped webhook subscription.",
-        "description": "Registers a delivery target for the account's subject events. The URL is validated through the SSRF guard. A signing secret is minted and returned exactly once in the response; it is encrypted at rest and never returned again (later reads carry only its fingerprint). A subscription receives exactly the events fanned out after it is created; there is no backfill of earlier events. Scope required: webhooks:write.",
+        "description": "Registers a delivery target for the account's subject events. The URL is validated through the SSRF guard. A signing secret is minted and returned exactly once in the response; it is encrypted at rest and never returned again (later reads carry only its fingerprint). A subscription receives exactly the events fanned out after it is created; there is no backfill of earlier events. An account has room for 20 subscriptions. Scope required: webhooks:write.",
         "security": [
           {
             "bearerAuth": []
@@ -1181,6 +1225,10 @@
           "403": {
             "$ref": "#/components/responses/ForbiddenResponse"
           },
+          "408": { "$ref": "#/components/responses/RequestTimeoutResponse" },
+          "409": {
+            "$ref": "#/components/responses/TooManyWebhooksResponse"
+          },
           "422": {
             "$ref": "#/components/responses/WebhookValidationResponse"
           },
@@ -1189,7 +1237,8 @@
           },
           "503": {
             "$ref": "#/components/responses/WebhooksDisabledResponse"
-          }
+          },
+          "default": { "$ref": "#/components/responses/ProblemResponse" }
         }
       },
       "get": {
@@ -1230,12 +1279,14 @@
           "403": {
             "$ref": "#/components/responses/ForbiddenResponse"
           },
+          "408": { "$ref": "#/components/responses/RequestTimeoutResponse" },
           "429": {
             "$ref": "#/components/responses/RateLimitedResponse"
           },
           "503": {
             "$ref": "#/components/responses/WebhooksDisabledResponse"
-          }
+          },
+          "default": { "$ref": "#/components/responses/ProblemResponse" }
         }
       }
     },
@@ -1293,12 +1344,14 @@
           "404": {
             "$ref": "#/components/responses/NotFoundResponse"
           },
+          "408": { "$ref": "#/components/responses/RequestTimeoutResponse" },
           "429": {
             "$ref": "#/components/responses/RateLimitedResponse"
           },
           "503": {
             "$ref": "#/components/responses/WebhooksDisabledResponse"
-          }
+          },
+          "default": { "$ref": "#/components/responses/ProblemResponse" }
         }
       },
       "patch": {
@@ -1355,6 +1408,7 @@
           "404": {
             "$ref": "#/components/responses/NotFoundResponse"
           },
+          "408": { "$ref": "#/components/responses/RequestTimeoutResponse" },
           "422": {
             "$ref": "#/components/responses/WebhookValidationResponse"
           },
@@ -1363,7 +1417,8 @@
           },
           "503": {
             "$ref": "#/components/responses/WebhooksDisabledResponse"
-          }
+          },
+          "default": { "$ref": "#/components/responses/ProblemResponse" }
         }
       },
       "delete": {
@@ -1389,12 +1444,14 @@
           "404": {
             "$ref": "#/components/responses/NotFoundResponse"
           },
+          "408": { "$ref": "#/components/responses/RequestTimeoutResponse" },
           "429": {
             "$ref": "#/components/responses/RateLimitedResponse"
           },
           "503": {
             "$ref": "#/components/responses/WebhooksDisabledResponse"
-          }
+          },
+          "default": { "$ref": "#/components/responses/ProblemResponse" }
         }
       }
     },
@@ -1415,7 +1472,7 @@
         "operationId": "webhooks.deliveries.list",
         "tags": ["Webhooks"],
         "summary": "List a subscription's deliveries (the dead-letter view).",
-        "description": "Returns the subscription's deliveries newest first, in every state (pending, delivered, failed). A failed delivery is the dead-letter: it exhausted its attempts and was skipped, leaving a visible seq gap the receiver can detect and the operator can redrive. The endpoint is the ownership gate: a subscription owned by another account, soft-deleted, or absent returns 404 identically. Scope required: webhooks:read.",
+        "description": "Returns the subscription's deliveries newest first, in every state (pending, delivered, failed) or in the one that `state` names. A failed delivery is the dead-letter: it exhausted its attempts and was skipped, leaving a visible seq gap the receiver can detect and the operator can redrive. The endpoint is the ownership gate: a subscription owned by another account, soft-deleted, or absent returns 404 identically. Scope required: webhooks:read.",
         "security": [
           {
             "bearerAuth": []
@@ -1433,6 +1490,18 @@
               "default": 50
             },
             "description": "The page size, clamped to [1, 200]."
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": { "type": "string" },
+            "description": "The next_cursor of the page before. Without it the list starts from the top."
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "schema": { "type": "string", "enum": ["pending", "delivered", "failed"] },
+            "description": "Only the deliveries in this state. Without it, all of them."
           }
         ],
         "responses": {
@@ -1457,6 +1526,7 @@
               }
             }
           },
+          "400": { "$ref": "#/components/responses/InvalidCursorResponse" },
           "401": {
             "$ref": "#/components/responses/UnauthorizedResponse"
           },
@@ -1466,12 +1536,15 @@
           "404": {
             "$ref": "#/components/responses/NotFoundResponse"
           },
+          "408": { "$ref": "#/components/responses/RequestTimeoutResponse" },
+          "422": { "$ref": "#/components/responses/InvalidQueryResponse" },
           "429": {
             "$ref": "#/components/responses/RateLimitedResponse"
           },
           "503": {
             "$ref": "#/components/responses/WebhooksDisabledResponse"
-          }
+          },
+          "default": { "$ref": "#/components/responses/ProblemResponse" }
         }
       }
     },
@@ -1539,6 +1612,7 @@
           "404": {
             "$ref": "#/components/responses/NotFoundResponse"
           },
+          "408": { "$ref": "#/components/responses/RequestTimeoutResponse" },
           "422": {
             "$ref": "#/components/responses/WebhookValidationResponse"
           },
@@ -1547,7 +1621,8 @@
           },
           "503": {
             "$ref": "#/components/responses/WebhooksDisabledResponse"
-          }
+          },
+          "default": { "$ref": "#/components/responses/ProblemResponse" }
         }
       }
     },
@@ -1605,12 +1680,14 @@
           "404": {
             "$ref": "#/components/responses/NotFoundResponse"
           },
+          "408": { "$ref": "#/components/responses/RequestTimeoutResponse" },
           "429": {
             "$ref": "#/components/responses/RateLimitedResponse"
           },
           "503": {
             "$ref": "#/components/responses/WebhooksDisabledResponse"
-          }
+          },
+          "default": { "$ref": "#/components/responses/ProblemResponse" }
         }
       }
     },
@@ -1668,12 +1745,14 @@
           "404": {
             "$ref": "#/components/responses/NotFoundResponse"
           },
+          "408": { "$ref": "#/components/responses/RequestTimeoutResponse" },
           "429": {
             "$ref": "#/components/responses/RateLimitedResponse"
           },
           "503": {
             "$ref": "#/components/responses/WebhooksDisabledResponse"
-          }
+          },
+          "default": { "$ref": "#/components/responses/ProblemResponse" }
         }
       }
     },
@@ -1682,7 +1761,7 @@
         "operationId": "poe.uploads.sessions.create",
         "tags": ["PoE"],
         "summary": "Create a resumable upload session for a file too large for a single request.",
-        "description": "Declare the whole-file `sha256` and `total_bytes` up front. The server returns the authoritative `chunk_bytes` (the client's request clamped to `max_chunk_bytes`) and the chunk grid, and creates one durable assembling file. Two no-bytes-flowing short-circuits at create preserve the single-shot billing invariants: if the content is already stored for this account the response is 200 with `deduplicated: true` and the existing `ar://` URI and NO session is created; if an entitled account cannot fund the chargeable bytes the response is 402 (`insufficient-storage-credit` / `insufficient-funds` / `no-funding-grant`) with NO session created. The single-shot POST /api/v1/poe/uploads stays byte-stable; this session sub-resource is purely additive. Scope required: poe:create.",
+        "description": "Declare the whole-file `sha256` and `total_bytes` up front. The server returns the authoritative `chunk_bytes` (the client's request clamped to `max_chunk_bytes`) and the chunk grid, and creates one durable assembling file. Two no-bytes-flowing short-circuits at create preserve the single-shot billing invariants: if the content is already stored for this account the response is 200 with `deduplicated: true` and the existing `ar://` URI and NO session is created; if an entitled account cannot fund the chargeable bytes the response is 402 (`insufficient-storage-credit` / `insufficient-funds` / `no-funding-grant`) with NO session created. Content that is already being stored for the account is not asked to be funded again: the session ends with that upload. The single-shot POST /api/v1/poe/uploads stays byte-stable; this session sub-resource is purely additive. Scope required: poe:create.",
         "security": [
           {
             "bearerAuth": []
@@ -1731,6 +1810,7 @@
           "403": {
             "$ref": "#/components/responses/ForbiddenResponse"
           },
+          "408": { "$ref": "#/components/responses/RequestTimeoutResponse" },
           "413": {
             "$ref": "#/components/responses/EnvelopeTooLargeResponse"
           },
@@ -1745,7 +1825,8 @@
           },
           "503": {
             "$ref": "#/components/responses/ServiceUnavailableResponse"
-          }
+          },
+          "default": { "$ref": "#/components/responses/ProblemResponse" }
         }
       }
     },
@@ -1792,6 +1873,7 @@
           "404": {
             "$ref": "#/components/responses/NotFoundResponse"
           },
+          "408": { "$ref": "#/components/responses/RequestTimeoutResponse" },
           "429": {
             "$ref": "#/components/responses/RateLimitedResponse"
           },
@@ -1800,14 +1882,15 @@
           },
           "503": {
             "$ref": "#/components/responses/ServiceUnavailableResponse"
-          }
+          },
+          "default": { "$ref": "#/components/responses/ProblemResponse" }
         }
       },
       "delete": {
         "operationId": "poe.uploads.sessions.abandon",
         "tags": ["PoE"],
         "summary": "Abandon a session and reclaim its assembling file.",
-        "description": "Deletes a pre-completion session and its assembling file. The abandoned-session janitor also reclaims sessions that pass their time-to-live, so calling this is an optimisation, not a requirement. A session the caller does not own returns 404. Scope required: poe:create.",
+        "description": "Deletes a pre-completion session and its assembling file. The abandoned-session janitor also reclaims sessions that pass their time-to-live, so calling this is an optimisation, not a requirement. A session whose upload has gone to storage can no longer be abandoned and returns 422. A session the caller does not own returns 404. Scope required: poe:create.",
         "security": [
           {
             "bearerAuth": []
@@ -1838,6 +1921,10 @@
           "404": {
             "$ref": "#/components/responses/NotFoundResponse"
           },
+          "408": { "$ref": "#/components/responses/RequestTimeoutResponse" },
+          "422": {
+            "$ref": "#/components/responses/WebhookValidationResponse"
+          },
           "429": {
             "$ref": "#/components/responses/RateLimitedResponse"
           },
@@ -1846,7 +1933,8 @@
           },
           "503": {
             "$ref": "#/components/responses/ServiceUnavailableResponse"
-          }
+          },
+          "default": { "$ref": "#/components/responses/ProblemResponse" }
         }
       }
     },
@@ -1946,7 +2034,8 @@
           },
           "503": {
             "$ref": "#/components/responses/ServiceUnavailableResponse"
-          }
+          },
+          "default": { "$ref": "#/components/responses/ProblemResponse" }
         }
       }
     },
@@ -1955,7 +2044,7 @@
         "operationId": "poe.uploads.sessions.complete",
         "tags": ["PoE"],
         "summary": "Finalise a resumable upload: assemble, verify, and store.",
-        "description": "Requires every chunk received (else 409 `incomplete-upload` with the `missing` indices). The assembled file's whole-file SHA-256 is verified against the declared `sha256` (else 400 `sha256-mismatch`, the session is failed and its file deleted, with no attempt and no charge), then the file is handed into the same storage pipeline a single-shot upload uses: deduped once, the free window netted once over the assembled bytes, and billed exactly once. The response mirrors the single-shot per-file disposition (`ok` with the `ar://` URI when it commits inline, or `accepted` with an `attempt_id` to poll). An `Idempotency-Key` header makes the completion replayable; a re-complete of a completed session returns the recorded outcome. Scope required: poe:create.",
+        "description": "Requires every chunk received (else 409 `incomplete-upload` with the `missing` indices). The assembled file's whole-file SHA-256 is verified against the declared `sha256` (else 400 `sha256-mismatch`, the session is failed and its file deleted, with no attempt and no charge), then the file is handed into the same storage pipeline a single-shot upload uses: deduped once, the free window netted once over the assembled bytes, and billed exactly once. The response mirrors the single-shot per-file disposition (`ok` with the `ar://` URI when it commits inline, or `accepted` with an `attempt_id` to poll). When nothing was stored for a reason that can change (a 402 on the balance or the storage credit, a dependency that is down), the session returns to `open` with every chunk in place: top up or wait, then call this again without sending a byte twice. The request can be repeated at will and needs no `Idempotency-Key`: the session itself says what a repeated one gets. A completed session returns its outcome, one whose upload is under way returns `accepted`, and one that another request is still reading and signing returns 503 `service-unavailable` after a short wait. The completion goes on when the client hangs up, so after a broken connection ask again. Scope required: poe:create.",
         "security": [
           {
             "bearerAuth": []
@@ -2005,6 +2094,9 @@
           "410": {
             "$ref": "#/components/responses/SessionGoneResponse"
           },
+          "422": {
+            "$ref": "#/components/responses/StorageRejectedResponse"
+          },
           "429": {
             "$ref": "#/components/responses/RateLimitedResponse"
           },
@@ -2013,7 +2105,8 @@
           },
           "503": {
             "$ref": "#/components/responses/ServiceUnavailableResponse"
-          }
+          },
+          "default": { "$ref": "#/components/responses/ProblemResponse" }
         }
       }
     }
@@ -2149,14 +2242,20 @@
       "RecordResource": {
         "type": "object",
         "properties": {
-          "tx_hash": {
+          "id": {
             "type": "string",
-            "pattern": "^[0-9a-f]{64}$"
+            "pattern": "^poe_[0-9a-hjkmnp-tv-z]{26}$",
+            "description": "The id of the publish. Only on the caller's own records."
+          },
+          "tx_hash": {
+            "type": ["string", "null"],
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Null for a record of the caller's own that has no transaction yet."
           },
           "status": {
             "type": ["string", "null"],
             "enum": ["submitting", "confirming", "confirmed", "failed", null],
-            "description": "Lifecycle status of the record. Chain-derived for everyone on anchored rows: 'confirmed' once the configured confirmation-depth threshold is reached, 'confirming' otherwise. Owner-only window for un-anchored rows: 'submitting' while the submit flow is in progress, 'failed' if it permanently failed. Anonymous and cross-account callers never see un-anchored rows, so on the public wire this is always 'confirming' or 'confirmed'."
+            "description": "Lifecycle status of the record. A record in the index is 'confirmed': the index takes it once its block has reached the configured confirmation-depth threshold. Before that only its owner sees it: 'submitting' while the submit flow is in progress, 'confirming' once the transaction has been sent."
           },
           "block_height": {
             "type": ["integer", "null"],
@@ -2200,6 +2299,11 @@
           "account_id": {
             "type": "string",
             "pattern": "^acct_[0-9a-hjkmnp-tv-z]{26}$"
+          },
+          "conformance_profile": {
+            "type": "string",
+            "enum": ["core", "signed", "sealed", "recipient-sealed"],
+            "description": "What the record holds: no encryption (`core`, or `signed` when the record is signed), or a sealed item (`sealed`, or `recipient-sealed` when it is sealed to recipients and signed)."
           }
         },
         "required": [
@@ -2211,7 +2315,8 @@
           "scheme",
           "item_count",
           "signer_ed25519",
-          "metadata_cbor_base64"
+          "metadata_cbor_base64",
+          "conformance_profile"
         ],
         "additionalProperties": false
       },
@@ -2253,15 +2358,19 @@
           },
           "network_usd_micros": {
             "type": ["string", "null"],
-            "description": "The Cardano network-fee component of a publish debit, in micro-USD as a decimal string, from the consumed quote. Together with service_usd_micros it sums to the publish debit amount. Null for non-publish entries (no quote to decompose)."
+            "description": "The Cardano network fee in a publish debit, in micro-USD as a decimal string. Together with service_usd_micros it sums to the debit. Null for any other entry."
+          },
+          "storage_usd_micros": {
+            "type": ["string", "null"],
+            "description": "The cost of the storage in an upload debit (storage_upload), in micro-USD as a decimal string. Together with service_usd_micros it sums to the debit. Null for any other entry."
           },
           "service_usd_micros": {
             "type": ["string", "null"],
-            "description": "The service-fee (margin) component of a publish debit, in micro-USD as a decimal string, from the consumed quote. The margin is carried on the publish line (storage is billed at raw cost on its own line) so a storage-only upload can be refunded independently. Null for non-publish entries."
+            "description": "The service fee in a publish or an upload debit, in micro-USD as a decimal string: the markup on the cost beside it. Null for any other entry."
           },
           "margin_pct": {
             "type": ["number", "null"],
-            "description": "The markup the publish was priced at, as a fraction (e.g. 0.25 for 25%), from the consumed quote. Null for non-publish entries."
+            "description": "The markup the debit was priced at, as a fraction (e.g. 0.25 for 25%). Null for an entry that is neither a publish nor an upload debit."
           },
           "metadata": {
             "type": "object",
@@ -2280,6 +2389,7 @@
           "ref",
           "quote_id",
           "network_usd_micros",
+          "storage_usd_micros",
           "service_usd_micros",
           "margin_pct",
           "metadata",
@@ -2318,7 +2428,7 @@
         "properties": {
           "type": {
             "type": "string",
-            "format": "uri"
+            "format": "uri-reference"
           },
           "title": {
             "type": "string"
@@ -2365,7 +2475,8 @@
         "properties": {
           "record_bytes": {
             "type": "integer",
-            "exclusiveMinimum": 0
+            "exclusiveMinimum": 0,
+            "maximum": 14500
           },
           "recipient_count": {
             "type": "integer",
@@ -2373,7 +2484,14 @@
           },
           "file_bytes_total": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "description": "The bytes that will be uploaded for this record, all files together (0 for a hash-only record)."
+          },
+          "file_sizes": {
+            "type": "array",
+            "maxItems": 500,
+            "items": { "type": "integer", "minimum": 0 },
+            "description": "The size of each file that will be uploaded, in bytes; they add up to `file_bytes_total`. Every file has the free-storage window for itself, so the forecast of the storage is exact only with them. Without them the total is priced as one file, which is never less than what the uploads are charged."
           }
         },
         "required": ["record_bytes", "recipient_count", "file_bytes_total"],
@@ -2419,7 +2537,7 @@
                 },
                 {
                   "type": "object",
-                  "description": "The bytes are already in flight under a concurrent upload of the same content; this request attached to that attempt rather than starting a second one. Poll GET /api/v1/poe/uploads/attempts/{attempt_id} for the terminal outcome.",
+                  "description": "The upload is under way and will be finished without another request: the same content is already being sent, or the storage provider gave no clear answer to this one. Poll GET /api/v1/poe/uploads/attempts/{attempt_id} for the terminal outcome.",
                   "properties": {
                     "idx": {
                       "type": "integer",
@@ -2504,10 +2622,20 @@
             "minimum": 0,
             "description": "The storage USD (micro-USD) ACTUALLY debited for this attempt, not the reserve-time estimate: 0 when the upload committed but deduped against bytes already stored for this account on this backend. Present only on a `committed` attempt."
           },
+          "next_send_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the gateway will send the content to the storage provider again. Present only on a `reserved` attempt whose last send ended without a clear answer. The waits grow from a minute to an hour, so such an upload can take hours: a client may stop polling, keep the attempt id and come back."
+          },
           "reason": {
             "type": "string",
-            "enum": ["provider_rejected", "unrecoverable_staged_content_lost"],
-            "description": "Why the attempt failed. Present only on a `released` attempt: `provider_rejected` (the provider refused the upload; retry) or `unrecoverable_staged_content_lost` (the bytes did not survive a crash and the provider never received them; re-upload the content)."
+            "enum": [
+              "provider_rejected",
+              "unrecoverable_staged_content_lost",
+              "sends_exhausted",
+              "closed_by_operator"
+            ],
+            "description": "Why the attempt failed. Present only on a `released` attempt: `provider_rejected` (the provider refused the upload; retry), `unrecoverable_staged_content_lost` (the bytes did not survive a crash and the provider never received them), `sends_exhausted` (no send to the provider went through in all the tries an upload gets) or `closed_by_operator` (the operator ended it). Nothing was charged, and the same content can be uploaded again. More reasons may be added."
           }
         },
         "required": ["attempt_id", "state", "sha256", "bytes", "backend"],
@@ -2534,6 +2662,11 @@
           },
           "url": {
             "type": "string"
+          },
+          "tip_block_height": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The newest block the gateway has seen. Absent before it has seen one."
           }
         },
         "required": ["object", "data", "has_more", "next_cursor", "url"],
@@ -2569,24 +2702,6 @@
           "quote_id": {
             "type": "string",
             "format": "uuid"
-          },
-          "signatures": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "cose_sign1": {
-                  "type": "string",
-                  "pattern": "^[0-9a-f]+$"
-                },
-                "cose_key": {
-                  "type": "string",
-                  "pattern": "^[0-9a-f]+$"
-                }
-              },
-              "required": ["cose_sign1"],
-              "additionalProperties": false
-            }
           }
         },
         "required": ["record", "quote_id"],
@@ -2608,15 +2723,18 @@
             "properties": {
               "network_usd_micros": {
                 "type": "string",
-                "pattern": "^[0-9]+$"
+                "pattern": "^[0-9]+$",
+                "description": "The Cardano network fee. The publish charges it."
               },
               "storage_usd_micros": {
                 "type": "string",
-                "pattern": "^[0-9]+$"
+                "pattern": "^[0-9]+$",
+                "description": "What the uploads are forecast to charge: the storage and the service fee on it."
               },
               "service_usd_micros": {
                 "type": "string",
-                "pattern": "^[0-9]+$"
+                "pattern": "^[0-9]+$",
+                "description": "The service fee on the network fee. The publish charges it."
               }
             },
             "required": ["network_usd_micros", "storage_usd_micros", "service_usd_micros"],
@@ -2691,24 +2809,6 @@
                 "quote_id": {
                   "type": "string",
                   "format": "uuid"
-                },
-                "signatures": {
-                  "type": "array",
-                  "items": {
-                    "type": "object",
-                    "properties": {
-                      "cose_sign1": {
-                        "type": "string",
-                        "pattern": "^[0-9a-f]+$"
-                      },
-                      "cose_key": {
-                        "type": "string",
-                        "pattern": "^[0-9a-f]+$"
-                      }
-                    },
-                    "required": ["cose_sign1"],
-                    "additionalProperties": false
-                  }
                 }
               },
               "required": ["record", "quote_id"],
@@ -2861,6 +2961,10 @@
                     "conformance_profile": {
                       "type": "string",
                       "enum": ["core", "signed", "sealed", "recipient-sealed"]
+                    },
+                    "balance_after_usd_micros": {
+                      "type": "string",
+                      "pattern": "^[0-9]+$"
                     }
                   },
                   "required": [
@@ -2872,7 +2976,8 @@
                     "signed",
                     "sealed",
                     "items",
-                    "conformance_profile"
+                    "conformance_profile",
+                    "balance_after_usd_micros"
                   ],
                   "additionalProperties": false
                 },
@@ -2969,11 +3074,13 @@
       },
       "WebhookCreateRequest": {
         "type": "object",
+        "additionalProperties": false,
         "required": ["url"],
         "properties": {
           "url": {
             "type": "string",
             "format": "uri",
+            "maxLength": 2048,
             "description": "The HTTPS delivery target. Validated through the SSRF guard at registration: HTTPS-only by default, and rejected if it resolves to a blocked IP range (private, loopback, link-local, or a cloud metadata address)."
           },
           "enabled_events": {
@@ -2981,16 +3088,18 @@
             "items": {
               "type": "string"
             },
-            "description": "The wire event names to deliver. Omitted or empty means every wire event type. Each value must be a published wire event name (poe_status_changed, cardano_submission_failed, balance_changed, storage_upload_failed, poe_refund_intent, storage_refund_intent)."
+            "description": "The wire event names to deliver. Omitted or empty means every wire event type. Each value must be a published wire event name; an account is sent poe_status_changed, cardano_submission_failed, balance_changed, storage_upload_failed and webhook_endpoint_disabled."
           },
           "label": {
             "type": "string",
+            "maxLength": 200,
             "description": "An optional human label for the subscription."
           }
         }
       },
       "WebhookPatchRequest": {
         "type": "object",
+        "additionalProperties": false,
         "description": "Every field is optional; an absent field is left untouched. Set the label to null to clear it.",
         "properties": {
           "status": {
@@ -3008,10 +3117,12 @@
           "url": {
             "type": "string",
             "format": "uri",
+            "maxLength": 2048,
             "description": "Replace the delivery URL. Re-validated through the SSRF guard."
           },
           "label": {
             "type": ["string", "null"],
+            "maxLength": 200,
             "description": "Set or clear the label. A null clears it."
           }
         }
@@ -3050,7 +3161,7 @@
           },
           "disabled_reason": {
             "type": ["string", "null"],
-            "description": "Why the server auto-disabled the endpoint, when it did."
+            "description": "Why the server disabled the endpoint, when it did: `consecutive_failures`, `stale` (nothing has got through for 72 hours) or `signing_unavailable` (its secret cannot be read)."
           },
           "secret_fp": {
             "type": "string",
@@ -3196,7 +3307,8 @@
             "description": "The last HTTP status seen, or null for a transport error with no status."
           },
           "last_error": {
-            "type": ["string", "null"]
+            "type": ["string", "null"],
+            "description": "Why the last attempt failed: `non-2xx delivery status`, `timeout`, `connection-failed`, `signing-unavailable`, or the reason the URL is refused (`blocked-ip-range`, `dns-resolution-failed`, `no-dns-records`, `unsupported-protocol`, `invalid-url`)."
           },
           "created_at": {
             "type": "string",
@@ -3207,8 +3319,14 @@
       },
       "WebhookDeliveryList": {
         "type": "object",
-        "required": ["items"],
+        "required": ["items", "has_more", "next_cursor"],
         "properties": {
+          "has_more": {
+            "type": "boolean"
+          },
+          "next_cursor": {
+            "type": ["string", "null"]
+          },
           "items": {
             "type": "array",
             "items": {
@@ -3281,7 +3399,8 @@
           },
           "content_type": {
             "type": "string",
-            "description": "The content type recorded for the data-item Content-Type tag. Defaults to application/octet-stream."
+            "maxLength": 1024,
+            "description": "The content type recorded for the data-item Content-Type tag: printable ASCII. Defaults to application/octet-stream."
           }
         }
       },
@@ -3449,7 +3568,7 @@
         }
       },
       "PoeUploadSessionCompleteResponse": {
-        "description": "The completion outcome, mirroring a single-shot per-file disposition: a committed (or deduped) `ok` result, or an `accepted` result whose bytes are in flight under a concurrent attempt (poll GET /api/v1/poe/uploads/attempts/{attempt_id}).",
+        "description": "The completion outcome, mirroring a single-shot per-file disposition: a committed (or deduped) `ok` result, or an `accepted` result for an upload that is still under way (poll GET /api/v1/poe/uploads/attempts/{attempt_id}).",
         "oneOf": [
           {
             "type": "object",
@@ -3585,7 +3704,7 @@
         }
       },
       "ValidationFailedResponse": {
-        "description": "422 — validation-failed: the request body failed validation (non-hex record bytes, a structurally invalid Label 309 record, a malformed quote_id, or a record larger than its quote was priced for).",
+        "description": "422 — validation-failed: the request body failed validation (a `record_bytes` outside the quotable range, non-hex record bytes, a structurally invalid Label 309 record, a malformed quote_id, or a record larger than its quote was priced for).",
         "content": {
           "application/problem+json": {
             "schema": {
@@ -3930,6 +4049,24 @@
           }
         }
       },
+      "StorageRejectedResponse": {
+        "description": "422 — storage-rejected. The storage provider examined the content and refused it: nothing was stored or charged, and the same bytes end the same way.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/ProblemDetails"
+            },
+            "example": {
+              "type": "https://gateway.example/api/v1/errors#storage-rejected",
+              "title": "Storage provider refused the content",
+              "status": 422,
+              "detail": "the storage provider refused this content: Turbo answered 400 Bad Request: Invalid Data Item!",
+              "code": "storage-rejected",
+              "trace_id": "01977c8a-7c5e-7000-8000-000000000000"
+            }
+          }
+        }
+      },
       "WebhooksDisabledResponse": {
         "description": "503 — webhook subscriptions are not enabled on this deployment.",
         "content": {
@@ -3940,8 +4077,18 @@
           }
         }
       },
+      "TooManyWebhooksResponse": {
+        "description": "409 — `too-many-webhooks`: the account has as many subscriptions as it may have. Delete one that is no longer used.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/ProblemDetails"
+            }
+          }
+        }
+      },
       "WebhookValidationResponse": {
-        "description": "422 — the delivery URL was rejected by the SSRF guard or the event filter named an unknown wire event type.",
+        "description": "422 — the delivery URL was rejected by the SSRF guard, the URL or the label is too long, or the event filter named an unknown wire event type.",
         "content": {
           "application/problem+json": {
             "schema": {
@@ -3980,8 +4127,18 @@
           }
         }
       },
+      "UploadsTooManyResponse": {
+        "description": "429 — `rate-limited`: the request budget is spent; or `too-many-open-sessions`: the account's uploads under way already hold as many bytes as the gateway allows one account. Wait for one of them to finish.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/ProblemDetails"
+            }
+          }
+        }
+      },
       "SessionTooManyResponse": {
-        "description": "429 — `too-many-open-sessions`: the account already has the maximum number of concurrently open sessions.",
+        "description": "429 — `too-many-open-sessions`: the account already has the maximum number of open sessions, or this one would take the bytes they declare past the gateway's per-account limit. Complete or abandon a session first.",
         "content": {
           "application/problem+json": {
             "schema": {
@@ -3999,25 +4156,49 @@
             }
           }
         }
+      },
+      "ProblemResponse": {
+        "description": "Any other answer is a problem too, with the status that `/errors` lists for its code.",
+        "content": {
+          "application/problem+json": {
+            "schema": { "$ref": "#/components/schemas/ProblemDetails" }
+          }
+        }
+      },
+      "RequestTimeoutResponse": {
+        "description": "408 — the request was not finished in the time the gateway gives it. Whether it had an effect is not known: repeat a publish with the same `Idempotency-Key`.",
+        "content": {
+          "application/problem+json": {
+            "schema": { "$ref": "#/components/schemas/ProblemDetails" },
+            "example": {
+              "type": "https://errors.example.com/v1#request-timeout",
+              "title": "Request timeout",
+              "status": 408,
+              "detail": "the request was not finished within 30 seconds",
+              "code": "request-timeout",
+              "trace_id": "01977c8a-7c5e-7000-8000-000000000000"
+            }
+          }
+        }
       }
     },
     "headers": {
       "RateLimit-Reset": {
-        "description": "IETF draft-ietf-httpapi-ratelimit-headers-09. Seconds until the current sliding window rolls over — the earliest moment `RateLimit-Remaining` could fully reset.",
+        "description": "IETF draft-ietf-httpapi-ratelimit-headers-09. Seconds until the whole budget is there again, if nothing more is spent. On a 429 the seconds until this request would be admitted, as in `Retry-After`.",
         "schema": {
           "type": "integer",
           "minimum": 1
         }
       },
       "RateLimit-Remaining": {
-        "description": "IETF draft-ietf-httpapi-ratelimit-headers-09. Tokens left in the current sliding window after this request was counted. Zero on a 429 response.",
+        "description": "IETF draft-ietf-httpapi-ratelimit-headers-09. What is left of the budget after this request was counted. It is made good steadily. At zero a burst of up to one more budget is still admitted.",
         "schema": {
           "type": "integer",
           "minimum": 0
         }
       },
       "RateLimit-Limit": {
-        "description": "IETF draft-ietf-httpapi-ratelimit-headers-09. The per-window request ceiling enforced for the API key on this endpoint, in requests per 60 seconds.",
+        "description": "IETF draft-ietf-httpapi-ratelimit-headers-09. The budget of the credential, or of the client address, in requests per 60 seconds.",
         "schema": {
           "type": "integer",
           "minimum": 1

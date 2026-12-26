@@ -52,6 +52,9 @@ fn held_arweave_address() -> String {
     arweave_address(&signer.owner())
 }
 
+/// The address of the key that takes over in a rotation.
+const NEW_ADDRESS: &str = "the-address-of-the-new-key";
+
 /// Build the control router state declaring the instance holds the fixture
 /// Arweave signing key, so the source-register route can confirm possession.
 fn control_state(pool: sqlx::PgPool) -> ControlState {
@@ -69,10 +72,12 @@ fn control_state(pool: sqlx::PgPool) -> ControlState {
             ..Default::default()
         },
         Vec::new(),
-        vec![ControlFundingKey {
-            address: held_arweave_address(),
-            label: "storage".to_string(),
-        }],
+        [held_arweave_address(), NEW_ADDRESS.to_string()]
+            .map(|address| ControlFundingKey {
+                address,
+                label: "storage".to_string(),
+            })
+            .into(),
     )
 }
 
@@ -285,32 +290,6 @@ async fn an_operator_runs_the_full_source_lifecycle() {
     assert_eq!(body["total_winc_balance"], "5000000");
     assert_eq!(body["stale_source_count"], 0);
 
-    // Drain transitions active -> draining.
-    let (status, body) = call(
-        &router,
-        "POST",
-        &format!("/control/v1/storage/sources/{source_id}/drain"),
-        at,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["changed"], true);
-    assert_eq!(body["status"], "draining");
-    assert_eq!(source_status_of(&db.pool, source_id).await, "draining");
-    // Idempotent: a second drain reports the real status, no change.
-    let (status, body) = call(
-        &router,
-        "POST",
-        &format!("/control/v1/storage/sources/{source_id}/drain"),
-        at,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["changed"], false);
-    assert_eq!(body["status"], "draining");
-
     // The auto-issued service grant can be revoked, then a fresh operator grant
     // issued. Revoke mirrors the wallet convention: POST .../revoke.
     let (status, body) = call(
@@ -347,6 +326,44 @@ async fn an_operator_runs_the_full_source_lifecycle() {
     .await;
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(body["issued"], true);
+
+    // The source is in use by that grant, so it goes before the drain.
+    let grant_id = body["grant_id"].as_str().unwrap();
+    let (status, _) = call(
+        &router,
+        "POST",
+        &format!("/control/v1/storage/sources/{source_id}/grants/{grant_id}/revoke"),
+        at,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Drain transitions active -> draining.
+    let (status, body) = call(
+        &router,
+        "POST",
+        &format!("/control/v1/storage/sources/{source_id}/drain"),
+        at,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["changed"], true);
+    assert_eq!(body["status"], "draining");
+    assert_eq!(source_status_of(&db.pool, source_id).await, "draining");
+    // Idempotent: a second drain reports the real status, no change.
+    let (status, body) = call(
+        &router,
+        "POST",
+        &format!("/control/v1/storage/sources/{source_id}/drain"),
+        at,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["changed"], false);
+    assert_eq!(body["status"], "draining");
 
     // The drain + register + grant + revoke each appended an audit row under A.
     let (status, body) = call(&router, "GET", "/control/v1/audit", at, None).await;
@@ -422,7 +439,7 @@ async fn a_re_register_converges_on_the_single_service_grant() {
         json!({ "label": "renamed", "backend": "turbo", "address": address }),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(body["created"], false);
     assert_eq!(body["grant_id"].as_str().unwrap(), first_grant);
     assert_eq!(live_service_grants(&db.pool, "turbo").await, 1);
@@ -435,6 +452,84 @@ async fn a_re_register_converges_on_the_single_service_grant() {
             .await
             .expect("label");
     assert_eq!(label, "renamed");
+}
+
+/// The rotation of the Arweave key as the operator does it. Every step that would leave the
+/// uploads without a source, or would only look as if it had moved them, is refused.
+#[tokio::test]
+async fn an_operator_rotates_the_arweave_key() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let router = control_router(control_state(db.pool.clone()));
+    let a = provision_tenant(&router, &db.pool, "a").await;
+    let post = async |path: String, body: Value| {
+        call(
+            &router,
+            "POST",
+            &format!("/control/v1/storage/sources/{path}"),
+            Some(&a.operator_token),
+            Some(body),
+        )
+        .await
+    };
+
+    let address = held_arweave_address();
+    let mut sources = Vec::new();
+    for (label, address) in [("old", address.as_str()), ("new", NEW_ADDRESS)] {
+        let body = json!({ "label": label, "backend": "turbo", "address": address });
+        let (status, body) = register_source(&router, &a.root_secret, body).await;
+        assert_eq!(status, StatusCode::CREATED);
+        sources.push(body);
+    }
+    let id = |n: usize| sources[n]["source_id"].as_str().unwrap().to_string();
+    let (old, new) = (id(0), id(1));
+    assert!(sources[0]["grant_id"].is_string());
+    assert_eq!(sources[0]["serving_source_id"], old);
+    // The new source is there to be topped up, and the uploads stay where they are.
+    assert_eq!(sources[1]["grant_id"], Value::Null);
+    assert_eq!(sources[1]["serving_source_id"], old);
+
+    let (status, body) = post(format!("{new}/grants"), json!({ "scope": "service" })).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["code"], "grant-held-by-another-source");
+    let (status, body) = post(format!("{old}/drain"), json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["code"], "source-in-use");
+
+    let transfer = json!({ "to_source_id": new });
+    let (status, body) = post(format!("{old}/transfer"), transfer.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["grants"], 1);
+    // Asked again, as after a lost answer, it is done already.
+    let (status, body) = post(format!("{old}/transfer"), transfer).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["grants"], 0);
+    let (status, _) = post(format!("{old}/drain"), json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let token = Some(a.operator_token.as_str());
+    let (_, body) = call(&router, "GET", "/control/v1/storage/sources", token, None).await;
+    let listed: Vec<_> = body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (&s["label"], &s["status"], &s["live_grants"]))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (&json!("new"), &json!("active"), &json!(1)),
+            (&json!("old"), &json!("draining"), &json!(0)),
+        ]
+    );
+    let (_, body) = call(&router, "GET", "/control/v1/audit", token, None).await;
+    let transfers = body["data"].as_array().unwrap().iter();
+    let transfers = transfers.filter(|row| row["action"] == "storage.transfer");
+    assert_eq!(transfers.count(), 1);
+
+    // Back is not possible any more: the old source takes no uploads.
+    let (status, body) = post(format!("{new}/transfer"), json!({ "to_source_id": old })).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["code"], "source-not-active");
 }
 
 /// The full cross-operator breach matrix: operator A's token cannot register over,
@@ -542,7 +637,8 @@ async fn an_operator_cannot_touch_another_operators_source() {
 }
 
 /// An account-scope grant requires an account the registrar owns: a foreign or
-/// absent account is a 404, and a missing account_id is a 422.
+/// absent account is a 404, and a missing account_id is a 422. So is an account_id with a
+/// scope that is wider than the account.
 #[tokio::test]
 async fn an_account_grant_requires_an_owned_account() {
     let db = TestDb::fresh().await.expect("fresh db");
@@ -560,16 +656,20 @@ async fn an_account_grant_requires_an_owned_account() {
     let source_id = body["source_id"].as_str().unwrap().to_string();
     let at = Some(a.operator_token.as_str());
 
-    // account scope with no account_id is a 422.
-    let (status, _) = call(
-        &router,
-        "POST",
-        &format!("/control/v1/storage/sources/{source_id}/grants"),
-        at,
-        Some(json!({ "scope": "account" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    for scope in [
+        json!({ "scope": "account" }),
+        json!({ "scope": "operator", "account_id": Uuid::now_v7() }),
+    ] {
+        let (status, _) = call(
+            &router,
+            "POST",
+            &format!("/control/v1/storage/sources/{source_id}/grants"),
+            at,
+            Some(scope),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
 
     // account scope naming an account A does not own is a 404.
     let foreign_account = Uuid::now_v7();

@@ -39,7 +39,7 @@ pub enum AdjustmentOutcome {
     /// refusal is atomic against a concurrent enable/disable — there is no
     /// check-then-write window. Debits and reversals are NOT subject to this and
     /// still apply to a disabled account (a closing account must remain
-    /// settleable). A REPLAY is not refused: a caller-supplied ref whose entry
+    /// settleable). A REPLAY is not refused: a ref whose entry
     /// already landed reports [`AdjustmentOutcome::Applied`] (an idempotent
     /// no-op) even after the account left `active`, so a redelivery never
     /// masquerades as a refusal.
@@ -95,9 +95,9 @@ const OPERATOR_REF_PREFIX: &str = "op:";
 /// The inverse of [`operator_scoped_ref`] for exactly `operator_id`: strips the
 /// `op:<operator_id>:` prefix this engine wrote, returning the original
 /// operator-supplied string. A ref that does NOT carry this operator's prefix is
-/// returned verbatim — it was minted by the engine (the un-prefixed `adjust-<uuid>`
-/// of a ref-less adjustment, or a non-adjustment kind's natural key such as a
-/// publish record id), so it has no operator prefix to peel. The internal
+/// returned verbatim — it was minted by the engine (a non-adjustment kind's natural key
+/// such as a publish record id, or the `adjust-<uuid>` of an adjustment older than the
+/// rule that each has a ref), so it has no operator prefix to peel. The internal
 /// namespacing therefore never leaks the operator id onto an account-facing read.
 #[must_use]
 pub fn strip_operator_scoped_ref(operator_id: Uuid, stored_ref: &str) -> &str {
@@ -135,17 +135,10 @@ where
 /// exceeding it is rejected. The reason is stamped into the entry metadata for the
 /// audit trail.
 ///
-/// `idempotency_ref` lets a caller pin the entry's `(kind, ref)` idempotency key
-/// to a deterministic value derived from the originating event (a Stripe payment
-/// intent, a welcome grant tied to an account id, ...). A redelivered call with
-/// the same ref collapses to an idempotent no-op rather than a second balance
-/// move. `None` falls back to a fresh per-call ref, preserving the prior
-/// "every adjustment is distinct" behaviour for callers that have no stable key. An
-/// empty or whitespace-only `Some(ref)` is rejected: it is not a meaningful
-/// idempotency key (the wire contract requires a non-empty `ref`), and accepting it
-/// would silently collapse two unrelated empty-ref adjustments onto one key. A
-/// caller with no stable key omits the ref (passing `None`) rather than passing an
-/// empty string.
+/// `reference` names the event behind the adjustment (a payment, a welcome grant tied to an
+/// account id, ...) and is its `(kind, ref)` idempotency key: a repeat after a lost answer
+/// collapses to a no-op rather than a second balance move. A blank one names nothing, and
+/// two unrelated adjustments would share it, so it is rejected.
 ///
 /// The kind must already be registered (the bootstrap path does this); the
 /// `balance_apply` trigger refuses an adjustment that would overdraw the account.
@@ -175,7 +168,7 @@ pub async fn apply_adjustment<'a, A>(
     amount_usd_micros: i64,
     reason: &str,
     cap_usd_micros: i64,
-    idempotency_ref: Option<&str>,
+    reference: &str,
     request_id: Option<Uuid>,
 ) -> Result<AdjustmentOutcome>
 where
@@ -196,34 +189,17 @@ where
             "adjustment magnitude exceeds the configured cap of {cap_usd_micros} micro-USD"
         )));
     }
-    // A supplied ref must be a meaningful idempotency key. An empty or whitespace-only
-    // ref is not: it would become a real (kind, ref) key that two unrelated empty-ref
-    // adjustments collide on. A caller with no stable key omits the ref entirely
-    // (None mints a fresh uuid), rather than passing an empty string.
-    if let Some(r) = idempotency_ref {
-        if r.trim().is_empty() {
-            return Err(Error::Config(
-                "an adjustment ref, when provided, must not be empty".into(),
-            ));
-        }
+    if reference.trim().is_empty() {
+        return Err(Error::Config("an adjustment ref must not be empty".into()));
     }
 
     let entry = LedgerEntry {
         account_id,
         kind: MANUAL_ADJUSTMENT_KIND.to_string(),
         amount_micros: amount_usd_micros,
-        // A caller-supplied ref pins the (kind, ref) idempotency key to the
-        // originating event so a redelivered call is a no-op; absent one, mint a
-        // fresh ref per adjustment so every distinct operator adjustment lands.
-        //
-        // A supplied ref is namespaced to the AUTHENTICATED operator before it
-        // reaches the global (kind, ref) key space, so one operator's ref can never
-        // collide with another's. A minted ref is a fresh UUIDv7, globally unique by
-        // construction and untargetable by another operator, so it is left as-is.
-        r#ref: Some(match idempotency_ref {
-            Some(r) => operator_scoped_ref(operator_id, r),
-            None => format!("adjust-{}", Uuid::now_v7()),
-        }),
+        // Namespaced to the AUTHENTICATED operator before it reaches the global
+        // (kind, ref) key space, so one operator's ref never collides with another's.
+        r#ref: Some(operator_scoped_ref(operator_id, reference)),
         quote_id: None,
         metadata: serde_json::json!({ "reason": reason }),
         request_id,
@@ -280,37 +256,33 @@ where
         return Ok(AdjustmentOutcome::AccountNotFound);
     };
     if status != AccountStatus::Active {
-        // Before refusing, distinguish a REPLAY from a genuinely new credit. A
-        // caller-supplied ref pins the credit to its originating event; if that
-        // entry already landed (it applied while the account was still active),
-        // a redelivery must report the applied outcome — returning
-        // AccountNotActive would hide the applied credit and invite the caller
-        // to re-issue it under a fresh ref. Only a caller-supplied ref can
-        // replay: a minted `adjust-<uuid>` ref is fresh per call.
-        if idempotency_ref.is_some() {
-            let existing: Option<(Uuid, i64)> = sqlx::query_as(
-                "SELECT account_id, amount_micros FROM cw_core.balance_ledger \
-                 WHERE kind = $1 AND ref = $2",
-            )
-            .bind(MANUAL_ADJUSTMENT_KIND)
-            .bind(entry.r#ref.as_deref())
-            .fetch_optional(&mut *txn)
-            .await?;
-            if let Some((applied_account, applied_amount)) = existing {
-                txn.rollback().await?;
-                // Mirror the journal's replay verification: a matching row is
-                // the idempotent no-op; the same ref reused with a different
-                // account or amount is a caller bug, never a silent success.
-                return if applied_account == account_id && applied_amount == amount_usd_micros {
-                    Ok(AdjustmentOutcome::Applied(InsertOutcome::AlreadyApplied))
-                } else {
-                    Err(Error::Config(format!(
-                        "ledger entry for ({MANUAL_ADJUSTMENT_KIND:?}, ref {:?}) already \
-                         exists with different account/amount",
-                        entry.r#ref
-                    )))
-                };
-            }
+        // Before refusing, distinguish a REPLAY from a genuinely new credit. The ref pins
+        // the credit to its originating event; if that entry already landed (it applied
+        // while the account was still active), a redelivery must report the applied outcome
+        // — returning AccountNotActive would hide the applied credit and invite the caller
+        // to re-issue it under a fresh ref.
+        let existing: Option<(Uuid, i64)> = sqlx::query_as(
+            "SELECT account_id, amount_micros FROM cw_core.balance_ledger \
+             WHERE kind = $1 AND ref = $2",
+        )
+        .bind(MANUAL_ADJUSTMENT_KIND)
+        .bind(entry.r#ref.as_deref())
+        .fetch_optional(&mut *txn)
+        .await?;
+        if let Some((applied_account, applied_amount)) = existing {
+            txn.rollback().await?;
+            // Mirror the journal's replay verification: a matching row is the idempotent
+            // no-op; the same ref reused with a different account or amount is a caller
+            // bug, never a silent success.
+            return if applied_account == account_id && applied_amount == amount_usd_micros {
+                Ok(AdjustmentOutcome::Applied(InsertOutcome::AlreadyApplied))
+            } else {
+                Err(Error::Config(format!(
+                    "ledger entry for ({MANUAL_ADJUSTMENT_KIND:?}, ref {:?}) already \
+                     exists with different account/amount",
+                    entry.r#ref
+                )))
+            };
         }
         // A genuinely new credit to an owned-but-non-active account is refused.
         // The transaction holds no write, so the rollback leaves the balance and

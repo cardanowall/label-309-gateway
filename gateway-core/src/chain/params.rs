@@ -32,11 +32,13 @@
 //! marker — not `fetched_at` — has gone stale, which is the genuine "the loop
 //! has stalled" signal.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
+use super::egress::ProviderEgress;
 use crate::{Error, Result};
 
 /// A Cardano network the engine can fetch and cache parameters for.
@@ -231,28 +233,39 @@ pub trait ProtocolParamsSource: Send + Sync {
 pub struct KoiosParamsSource {
     client: reqwest::Client,
     config: KoiosConfig,
+    /// The request budget of the provider, which every caller of it shares.
+    egress: Arc<ProviderEgress>,
 }
 
 impl KoiosParamsSource {
     /// Build a source with a sensible request timeout, addressed per `config`
-    /// (`KoiosConfig::default()` is the keyless public tier).
+    /// (`KoiosConfig::default()` is the keyless public tier), whose requests are taken
+    /// from `egress`.
     ///
     /// Returns [`Error::ChainProvider`] if the TLS-backed client cannot be
     /// constructed (which only fails on a broken platform crypto backend).
-    pub fn new(config: KoiosConfig) -> Result<Self> {
+    pub fn new(config: KoiosConfig, egress: Arc<ProviderEgress>) -> Result<Self> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
             .build()
             .map_err(|e| Error::ChainProvider(format!("building HTTP client: {e}")))?;
-        Ok(Self { client, config })
+        Ok(Self::with_client(client, config, egress))
     }
 
     /// Build a source over a caller-provided client (for shared connection
     /// pooling, a custom timeout, or a test pointing `config.base_url` at a
     /// local fake).
     #[must_use]
-    pub fn with_client(client: reqwest::Client, config: KoiosConfig) -> Self {
-        Self { client, config }
+    pub fn with_client(
+        client: reqwest::Client,
+        config: KoiosConfig,
+        egress: Arc<ProviderEgress>,
+    ) -> Self {
+        Self {
+            client,
+            config,
+            egress,
+        }
     }
 
     /// GET a Koios path on `network`, decoding the JSON body into `T`. Maps both
@@ -263,6 +276,7 @@ impl KoiosParamsSource {
         network: Network,
         path: &str,
     ) -> Result<T> {
+        self.egress.admit().await?;
         let url = format!("{}{path}", self.config.base_url_for(network));
         let mut request = self.client.get(&url);
         if let Some(key) = self.config.api_key.as_deref() {

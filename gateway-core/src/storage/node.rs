@@ -1,18 +1,20 @@
 //! A minimal Arweave node/gateway HTTP client for the operator funding surface.
 //!
 //! The base-layer endpoints this client speaks (`/wallet/{address}/balance`,
-//! `/tx_anchor`, `/price/{bytes}/{target}`, `POST /tx`) are served identically by
+//! `/tx_anchor`, `/price/{bytes}/{target}`, `/tx/{id}/status`, `POST /tx`) are served by
 //! a public Arweave gateway (production) and by the ArLocal development emulator,
 //! so one client backs both deployments; only the base URL differs. It is used
 //! by the control plane's operator-balance read (the live AR balance of the
 //! funding wallet) and by the storage top-up (anchor + fee quote + transfer
-//! broadcast). It never touches key material: signing happens in the keyring and
+//! broadcast and its fate). It never touches key material: signing happens in the keyring and
 //! this client only carries the finished transaction JSON.
 //!
 //! These calls are operator-initiated (an admin opening the funding console or
-//! issuing a top-up), not request-path traffic, so they make live network reads
-//! by design — the cached-balance discipline that keeps quotes off external
+//! issuing a top-up) or follow an unfinished top-up in the background, not
+//! request-path traffic, so they make live network reads by design — the cached-balance discipline that keeps quotes off external
 //! oracles does not apply to an explicit operator refresh.
+
+use reqwest::StatusCode;
 
 use crate::storage::backend::StorageError;
 
@@ -85,6 +87,24 @@ impl ArweaveNodeClient {
         text.trim()
             .parse::<u64>()
             .map_err(|e| StorageError::Unavailable(format!("transfer price is not a number: {e}")))
+    }
+
+    /// Whether the network knows a transaction (`GET /tx/{id}/status`): it is in a block, or
+    /// waits for one.
+    pub async fn knows_tx(&self, tx_id: &str) -> Result<bool, StorageError> {
+        let url = format!("{}/tx/{tx_id}/status", self.base());
+        let response =
+            self.client.get(url).send().await.map_err(|e| {
+                StorageError::Unavailable(format!("asking for the transaction: {e}"))
+            })?;
+        match response.status() {
+            StatusCode::OK | StatusCode::ACCEPTED => Ok(true),
+            // The second is what arweave.net says of an id it does not know.
+            StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST => Ok(false),
+            status => Err(StorageError::Unavailable(format!(
+                "asking for the transaction: the Arweave node answered {status}"
+            ))),
+        }
     }
 
     /// Broadcast a signed format-2 transaction (`POST /tx`).

@@ -10,14 +10,12 @@ use crate::api::problem::ERROR_REGISTRY;
 use crate::api::state::AppState;
 use crate::api::OPENAPI_JSON;
 
-/// The crate version, surfaced as the health `version`.
-const VERSION: &str = env!("CARGO_PKG_VERSION");
-
 /// The tip-age threshold past which the indexer is considered stalled and health
 /// degrades to 503.
 const TIP_STALE_SECONDS: i64 = 600;
 
-/// `GET /api/v1/health` — liveness with dependency status.
+/// `GET /api/v1/health` — what the gateway depends on. An answer of any status means that it is
+/// running.
 ///
 /// 200 with `status: "ok"` when the database answers and the chain tip is fresh;
 /// 503 with `status: "degraded"` when the database is unreachable or the tip is
@@ -25,23 +23,26 @@ const TIP_STALE_SECONDS: i64 = 600;
 /// the tip height/age, and the db-ok flag so an operator can see which dependency
 /// degraded.
 pub async fn health(State(state): State<AppState>) -> Response {
-    let db_ok = sqlx::query_scalar::<_, i32>("SELECT 1")
+    let ping_ok = sqlx::query_scalar::<_, i32>("SELECT 1")
         .fetch_one(&state.pool)
         .await
         .is_ok();
 
     // The freshest tip across networks: the gateway runs one network per
     // deployment, so at most one row is meaningful, but MAX keeps it robust.
-    let tip: Option<(i64, i64)> = sqlx::query_as(
+    let tip_read: std::result::Result<Option<(i64, i64)>, sqlx::Error> = sqlx::query_as(
         "SELECT tip_block_height, \
                 EXTRACT(EPOCH FROM (now() - tip_observed_at))::bigint AS age \
          FROM cw_core.cardano_tip \
          ORDER BY tip_observed_at DESC LIMIT 1",
     )
     .fetch_optional(&state.pool)
-    .await
-    .ok()
-    .flatten();
+    .await;
+
+    // A failed tip read is a database failure, not "no tip yet": reading it as an
+    // absent tip would report a healthy gateway that cannot answer its queries.
+    let db_ok = ping_ok && tip_read.is_ok();
+    let tip = tip_read.ok().flatten();
 
     let (tip_height, tip_age) = match tip {
         Some((h, a)) => (Some(h), Some(a)),
@@ -53,7 +54,7 @@ pub async fn health(State(state): State<AppState>) -> Response {
 
     let body = json!({
         "status": if healthy { "ok" } else { "degraded" },
-        "version": VERSION,
+        "version": state.config.version,
         // The network this deployment serves, so a client can tell a preprod
         // gateway from a mainnet one before trusting its records.
         "network": state.config.network.as_str(),

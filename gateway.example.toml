@@ -1,5 +1,7 @@
 # Example gateway configuration. Copy to gateway.toml and adjust.
 #
+# A key the gateway does not know stops it at boot, so a misspelled one is noticed.
+#
 # The file carries no secrets: the database URL, the keyring passphrase, and
 # every API key arrive through the environment (each with a docker-secrets
 # `_FILE` twin). See gateway/README.md for the environment reference and
@@ -20,8 +22,8 @@ worker_id = "gateway-1"
 keyring_path = "/etc/gateway/keyring.age"
 
 # Record byte-lengths the startup fee-stability check certifies the band
-# against. Must include the largest record the deployment will accept.
-fee_shape_record_sizes = [1, 64, 65, 1024, 14000]
+# against, besides the largest one the gateway quotes (14500), which it always checks.
+fee_shape_record_sizes = [1, 64, 65, 1024]
 
 # The lovelace range a wallet UTxO must fall in to fund one publish; the wallet
 # loops groom funds into mid-band UTxOs, and the quote prices against mid.
@@ -39,13 +41,12 @@ min_canonical_count = 4
 # The HTTP planes (/api/v1 data, /control/v1 control, /admin console). Delete
 # this section to run the background plane alone.
 [http]
+# The health check of the container image asks port 8080.
 bind = "0.0.0.0:8080"
 # Base URL the RFC 7807 problem `type` members are built from. An identifier,
 # not a served URL.
 problem_type_base = "https://errors.example.com/gateway/v1"
-# Static ADA->USD (micro-USD per ADA) and the quote markup (0.25 = 25%). With
-# [fx] present the live snapshot supersedes the static rate.
-ada_usd_micros = 450000
+# The quote markup over cost (0.25 = 25%).
 margin_pct = 0.25
 # Wall-clock ceiling (seconds) on an ordinary request; SSE and upload ingress
 # are exempt by construction.
@@ -59,7 +60,8 @@ sse_max_streams_per_account = 32
 
 # Live FX: one refresh cron is the only oracle caller; every quote reads its
 # cached snapshot. Prices come from keyless CoinPaprika by default (no API key).
-# Delete this section to price from the static [http] rate instead.
+# Required with [http]. A test network may price from fixed numbers instead: replace
+# this section with [static_rates] (ada_usd_micros, ar_usd_per_byte_femto).
 [fx]
 # Use CoinGecko as the primary provider (CoinPaprika stays the fallback):
 # uncomment and set GATEWAY_COINGECKO_API_KEY; "demo" (free) or "pro" (paid).
@@ -84,26 +86,28 @@ payment_url = "https://payment.ardrive.io"
 gateway_url = "https://arweave.net"
 # Local ArLocal endpoint. Required only for backend = "arlocal"; ignored here.
 # arlocal_endpoint = "http://localhost:1984"
-# Scratch dir streamed uploads pass through (tmpfs is fine) and the durable dir
-# staged content is promoted to (must survive a crash, so never tmpfs). Both
-# must be writable by the runtime user; the published image owns /var/lib/gateway.
-staging_dir = "/var/lib/gateway/staging"
+# The directory every upload is received in and sent from. It must survive a crash, so
+# never tmpfs, and be writable by the runtime user (the image owns /var/lib/gateway).
 durable_staging_dir = "/var/lib/gateway/durable"
+# Uploads are refused (503) while they would leave less than this free on its disk.
+min_free_disk_bytes = 5368709120
+# What one account may have there in uploads under way (429 beyond it).
+max_staged_bytes_per_account = 68719476736
+# An upload that sends nothing for this many seconds is cut off.
+upload_idle_timeout_secs = 120
 # Uploads at or under this many bytes are stored free of charge (100 KiB).
 free_storage_bytes = 102400
-# Static per-byte storage rate (femto-USD/byte). Superseded by the live [fx]
-# snapshot; required by the schema so a quote never prices storage at zero.
-ar_usd_per_byte_femto = 20955000
 # Winc-credit housekeeping: the reconcile cron (the only winc network caller),
 # the credit floor below which uploads are refused, and the drift alert.
 winc_refresh_schedule = "0 */5 * * * *"
 winc_safety_floor = 0
 winc_drift_alert_threshold = 0
-# Upload lifecycle clocks (seconds). The horizon and the lease must both exceed
-# the timeout; validated at load.
+# Upload lifecycle clocks (seconds): how long a send to the provider may go without
+# progress, when an interrupted upload is picked up, and how soon a dead process
+# loses its claim.
 upload_timeout_secs = 300
 reconcile_horizon_secs = 900
-upload_claim_lease_ttl_secs = 360
+upload_claim_lease_ttl_secs = 120
 attempt_stuck_passes = 12
 
 # Resumable-upload sessions. The defaults fit under a ~100 MB proxy body cap; a

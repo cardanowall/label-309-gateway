@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::api::ids::encode_poe_id;
 use crate::api::middleware::auth::Viewer;
-use crate::api::middleware::idempotency::{self, StoredResponse};
+use crate::api::middleware::idempotency::{self, Settled};
 use crate::api::middleware::rate_limit::RateDecision;
 use crate::api::middleware::scope;
 use crate::api::problem::Problem;
@@ -35,7 +35,10 @@ use crate::api::routes::guard;
 use crate::api::state::AppState;
 use crate::api::wire::{project_record, RecordProjection};
 use crate::chain::submit::{SubmitJob, SUBMIT_QUEUE};
-use crate::ledger::quote::{consume_quote_in_tx, ConsumeOutcome, ConsumeRejection};
+use crate::ledger::journal::load_balance_micros;
+use crate::ledger::quote::{
+    consume_quote_in_tx, ConsumeOutcome, ConsumeRejection, MAX_QUOTE_RECORD_BYTES,
+};
 use crate::runtime::enqueue::{enqueue, EnqueueOptions};
 
 /// The maximum records a single publish-batch may carry.
@@ -48,16 +51,12 @@ struct PublishBody {
     record: String,
     /// The quote id from `/poe/quote`.
     quote_id: String,
-    /// Optional path-2 wallet signature sidecars.
-    #[serde(default)]
-    #[allow(dead_code)]
-    signatures: Option<Vec<Value>>,
 }
 
 /// `POST /api/v1/poe/publish` — publish a single record.
 ///
-/// Requires `poe:create`. Validates the record, runs the idempotency replay
-/// check, then either dedups (200) or runs the exactly-once publish transaction
+/// Requires `poe:create`. Binds the idempotency key, validates the record, then
+/// either dedups (200) or runs the exactly-once publish transaction
 /// (202: record insert + in-transaction quote consume + submit enqueue +
 /// `submitting` subject event). A 402 is non-committing so a retry after a top-up
 /// runs fresh.
@@ -75,23 +74,6 @@ pub async fn publish_one(
             Err(resp) => return resp,
         };
 
-    // Idempotency replay: a stored response for this (account, key, body) replays
-    // verbatim before any work, so a retry never re-enters the publish transaction.
-    let idem = match resolve_idempotency(
-        &state,
-        &viewer,
-        &headers,
-        "/api/v1/poe/publish",
-        &body,
-        trace,
-    )
-    .await
-    {
-        Ok(IdempotencyState::Replay(resp)) => return finish(resp, &decision),
-        Ok(IdempotencyState::Fresh(ctx)) => ctx,
-        Err(resp) => return finish(resp, &decision),
-    };
-
     let parsed: PublishBody = match serde_json::from_slice(&body) {
         Ok(b) => b,
         Err(e) => {
@@ -106,21 +88,29 @@ pub async fn publish_one(
         }
     };
 
-    let response =
-        match publish_record(&state, &viewer, &parsed.record, &parsed.quote_id, trace).await {
-            Ok(outcome) => {
-                let (status, body) = outcome.into_single_parts();
-                if let Some(ctx) = &idem {
-                    ctx.store_if_committing(status, &body).await;
-                }
-                (status, [(header::CONTENT_TYPE, "application/json")], body).into_response()
-            }
-            Err(failure) => {
-                // A 402 is non-committing: the idempotency context deliberately does not
-                // store it, so a retry after a top-up runs fresh.
-                failure.into_problem(base, trace)
-            }
+    let path = "/api/v1/poe/publish";
+    let account = viewer.account_id;
+    let claim = match idempotency::claim(&state, account, &headers, path, &body, trace).await {
+        Ok(claim) => claim,
+        Err(answer) => return finish(answer, &decision),
+    };
+
+    let published = publish_record(&state, &viewer, &parsed.record, &parsed.quote_id, trace).await;
+    let published = published.map(PublishOutcome::into_single_parts);
+    if let Some(claim) = claim {
+        let settled = match &published {
+            Ok((status, body)) => Settled::Whole(*status, body),
+            Err(failure) if failure.unclear => Settled::InPart,
+            Err(_) => Settled::Nothing,
         };
+        claim.settle(settled).await;
+    }
+    let response = match published {
+        Ok((status, body)) => {
+            (status, [(header::CONTENT_TYPE, "application/json")], body).into_response()
+        }
+        Err(failure) => failure.into_problem(base, trace),
+    };
 
     finish(response, &decision)
 }
@@ -132,9 +122,6 @@ struct BatchEntry {
     record: String,
     /// The quote id from `/poe/quote`.
     quote_id: String,
-    #[serde(default)]
-    #[allow(dead_code)]
-    signatures: Option<Vec<Value>>,
 }
 
 /// The `POST /api/v1/poe/publish-batch` request body.
@@ -158,29 +145,20 @@ pub async fn publish_batch(
     let trace = guard::new_trace_id();
     let base = &state.config.problem_type_base;
 
-    // Parse first to learn N (the rate-limit token cost), but authorize before any
-    // observable answer so an unauthenticated caller never learns the body shape.
-    let parsed: std::result::Result<BatchBody, _> = serde_json::from_slice(&body);
-
-    let token_cost = match &parsed {
-        Ok(b) if !b.records.is_empty() && b.records.len() <= MAX_BATCH_RECORDS => {
-            b.records.len() as i64
-        }
-        // Malformed, empty, or over-large: authorize with one token; the specific
-        // error is reported after auth succeeds.
-        _ => 1,
+    let scope = scope::SCOPE_POE_CREATE;
+    let viewer = match guard::authenticate(&state, &headers, scope, trace).await {
+        Ok(viewer) => viewer,
+        Err(resp) => return resp,
     };
 
-    let (viewer, decision) = match guard::authorize(
-        &state,
-        &headers,
-        scope::SCOPE_POE_CREATE,
-        token_cost,
-        trace,
-    )
-    .await
-    {
-        Ok(v) => v,
+    // A batch costs a token for each of its records. One that is refused below costs one.
+    let parsed: std::result::Result<BatchBody, _> = serde_json::from_slice(&body);
+    let token_cost = match &parsed {
+        Ok(b) if (1..=MAX_BATCH_RECORDS).contains(&b.records.len()) => b.records.len() as i64,
+        _ => 1,
+    };
+    let decision = match guard::meter(&state, &viewer, token_cost, trace).await {
+        Ok(decision) => decision,
         Err(resp) => return resp,
     };
 
@@ -216,19 +194,11 @@ pub async fn publish_batch(
         );
     }
 
-    let idem = match resolve_idempotency(
-        &state,
-        &viewer,
-        &headers,
-        "/api/v1/poe/publish-batch",
-        &body,
-        trace,
-    )
-    .await
-    {
-        Ok(IdempotencyState::Replay(resp)) => return finish(resp, &decision),
-        Ok(IdempotencyState::Fresh(ctx)) => ctx,
-        Err(resp) => return finish(resp, &decision),
+    let path = "/api/v1/poe/publish-batch";
+    let account = viewer.account_id;
+    let claim = match idempotency::claim(&state, account, &headers, path, &body, trace).await {
+        Ok(claim) => claim,
+        Err(answer) => return finish(answer, &decision),
     };
 
     // Run each record independently; a per-record failure becomes an error object
@@ -236,6 +206,7 @@ pub async fn publish_batch(
     let mut results: Vec<Value> = Vec::with_capacity(parsed.records.len());
     let mut last_balance: Option<String> = None;
     let mut any_non_committing = false;
+    let mut any_unclear = false;
 
     for (idx, entry) in parsed.records.iter().enumerate() {
         match publish_record(&state, &viewer, &entry.record, &entry.quote_id, trace).await {
@@ -248,9 +219,8 @@ pub async fn publish_batch(
                 results.push(item);
             }
             Err(failure) => {
-                if failure.non_committing {
-                    any_non_committing = true;
-                }
+                any_non_committing |= failure.non_committing;
+                any_unclear |= failure.unclear;
                 results.push(json!({
                     "record_idx": idx,
                     "error": { "code": failure.code, "detail": failure.detail },
@@ -260,10 +230,33 @@ pub async fn publish_batch(
     }
 
     // The batch balance is the latest successful debit's post-balance, or the
-    // current balance when nothing committed.
+    // current balance when nothing committed. A failed read is a 503, never a
+    // fabricated "0" balance; nothing committed, so a retry runs the batch fresh.
+    let any_committed = last_balance.is_some();
     let balance_after = match last_balance {
         Some(b) => b,
-        None => current_balance(&state, viewer.account_id).await.to_string(),
+        None => match load_balance_micros(&state.pool, viewer.account_id).await {
+            Ok(b) => b.to_string(),
+            Err(e) => {
+                if let Some(claim) = claim {
+                    let settled = if any_unclear {
+                        Settled::InPart
+                    } else {
+                        Settled::Nothing
+                    };
+                    claim.settle(settled).await;
+                }
+                return finish(
+                    Problem::of(
+                        "service-unavailable",
+                        "the balance is temporarily unavailable",
+                    )
+                    .caused_by(&e)
+                    .into_response_with(base, trace),
+                    &decision,
+                );
+            }
+        },
     };
 
     let body = serde_json::to_string(&json!({
@@ -272,12 +265,16 @@ pub async fn publish_batch(
     }))
     .unwrap_or_else(|_| "{}".into());
 
-    // A batch with any non-committing (402) record is itself non-committing: a
-    // same-key retry must run fresh so the topped-up records publish.
-    if let Some(ctx) = &idem {
-        if !any_non_committing {
-            ctx.store_if_committing(StatusCode::OK, &body).await;
-        }
+    // A batch with a record nobody could pay for (402) leaves no response: sent again after
+    // a top-up, it goes on with that record. If another record of it was paid, or may have
+    // been, the key stays bound to this batch meanwhile, and does not serve to pay for a different one.
+    if let Some(claim) = claim {
+        let settled = match (any_non_committing, any_committed || any_unclear) {
+            (false, _) => Settled::Whole(StatusCode::OK, &body),
+            (true, true) => Settled::InPart,
+            (true, false) => Settled::Nothing,
+        };
+        claim.settle(settled).await;
     }
 
     finish(
@@ -340,12 +337,14 @@ impl PublishOutcome {
 }
 
 /// A single-record publish failure: a stable code, a detail, whether the
-/// failure is non-committing (a 402, so a same-key retry runs fresh), and any
-/// extension members the problem body carries (e.g. the 402's balance/shortfall).
+/// failure is non-committing (a 402, so a same-key retry runs fresh), whether the record may
+/// have been published all the same, and any extension members the problem body carries (e.g.
+/// the 402's balance/shortfall).
 struct PublishFailure {
     code: String,
     detail: String,
     non_committing: bool,
+    unclear: bool,
     extensions: serde_json::Map<String, Value>,
 }
 
@@ -367,8 +366,8 @@ impl PublishFailure {
 /// the quote (the debit, bound to the record), enqueues the Cardano submit, and
 /// appends the `submitting` subject event, then commits, returning the 202
 /// outcome. Submitting identical bytes for the same account again returns the
-/// prior row's projection (the 200 dedup outcome). A consume rejection rolls the
-/// whole transaction back, leaving no debit and no record.
+/// prior row's projection (the 200 dedup outcome), unless that one failed for good. A
+/// consume rejection rolls the whole transaction back, leaving no debit and no record.
 async fn publish_record(
     state: &AppState,
     viewer: &Viewer,
@@ -376,6 +375,13 @@ async fn publish_record(
     quote_id_str: &str,
     trace: Uuid,
 ) -> std::result::Result<PublishOutcome, PublishFailure> {
+    // Refuse an oversized record before decoding it: no quote can be priced for one,
+    // so every further step over its bytes is work an attacker gets for free.
+    if record_hex.len() > 2 * MAX_QUOTE_RECORD_BYTES as usize {
+        return Err(validation(&format!(
+            "record exceeds the {MAX_QUOTE_RECORD_BYTES}-byte maximum"
+        )));
+    }
     let record_bytes =
         hex::decode(record_hex).map_err(|_| validation("record must be canonical-CBOR hex"))?;
     let quote_id = Uuid::parse_str(quote_id_str)
@@ -392,7 +398,9 @@ async fn publish_record(
         .await
         .map_err(db_failure)?
     {
-        let balance = current_balance(state, viewer.account_id).await;
+        let balance = load_balance_micros(&state.pool, viewer.account_id)
+            .await
+            .map_err(db_failure)?;
         return Ok(dedup_outcome(existing, projection, balance));
     }
 
@@ -404,6 +412,7 @@ async fn publish_record(
             code: "not-found".into(),
             detail: "no operator is provisioned for this account".into(),
             non_committing: false,
+            unclear: false,
             extensions: serde_json::Map::new(),
         })?;
 
@@ -421,6 +430,7 @@ async fn publish_record(
          VALUES ($1, $2, $3, $4, $5, 'submitting', $6) \
          ON CONFLICT (account_id, record_sha256) \
            WHERE account_id IS NOT NULL AND record_sha256 IS NOT NULL \
+             AND status <> 'permanent_failure' \
            DO NOTHING",
     )
     .bind(record_id)
@@ -444,9 +454,12 @@ async fn publish_record(
                 code: "internal-error".into(),
                 detail: "the dedup race left no winning row".into(),
                 non_committing: false,
+                unclear: false,
                 extensions: serde_json::Map::new(),
             })?;
-        let balance = current_balance(state, viewer.account_id).await;
+        let balance = load_balance_micros(&state.pool, viewer.account_id)
+            .await
+            .map_err(db_failure)?;
         return Ok(dedup_outcome(existing, projection, balance));
     }
 
@@ -481,6 +494,7 @@ async fn publish_record(
                 code: "internal-error".into(),
                 detail: "the quote was already consumed for a fresh record".into(),
                 non_committing: false,
+                unclear: false,
                 extensions: serde_json::Map::new(),
             });
         }
@@ -521,7 +535,11 @@ async fn publish_record(
     .await
     .map_err(db_failure)?;
 
-    txn.commit().await.map_err(|e| db_failure(e.into()))?;
+    // Without an answer to the commit nobody knows whether the record is in.
+    txn.commit().await.map_err(|e| PublishFailure {
+        unclear: true,
+        ..db_failure(e.into())
+    })?;
 
     Ok(PublishOutcome {
         id: encode_poe_id(record_id),
@@ -555,6 +573,7 @@ fn validation(detail: &str) -> PublishFailure {
         code: "validation-failed".into(),
         detail: detail.into(),
         non_committing: false,
+        unclear: false,
         extensions: serde_json::Map::new(),
     }
 }
@@ -566,18 +585,21 @@ fn reject_to_failure(reason: ConsumeRejection) -> PublishFailure {
             code: "quote-not-found".into(),
             detail: "the quote does not exist for this account".into(),
             non_committing: false,
+            unclear: false,
             extensions: serde_json::Map::new(),
         },
         ConsumeRejection::NotPending => PublishFailure {
             code: "quote-already-consumed".into(),
             detail: "the quote was already spent by a prior publish".into(),
             non_committing: false,
+            unclear: false,
             extensions: serde_json::Map::new(),
         },
         ConsumeRejection::Expired => PublishFailure {
             code: "quote-expired".into(),
             detail: "the quote's time-to-live lapsed before it was consumed".into(),
             non_committing: false,
+            unclear: false,
             extensions: serde_json::Map::new(),
         },
         ConsumeRejection::RecordTooLarge {
@@ -594,6 +616,7 @@ fn reject_to_failure(reason: ConsumeRejection) -> PublishFailure {
                  {quoted_bytes} bytes; request a new quote for this record size"
             ),
             non_committing: false,
+            unclear: false,
             extensions: serde_json::Map::new(),
         },
         ConsumeRejection::InsufficientFunds {
@@ -618,18 +641,26 @@ fn reject_to_failure(reason: ConsumeRejection) -> PublishFailure {
                 detail: "the account balance does not cover the quoted price".into(),
                 // A 402 is non-committing: a retry after a top-up runs fresh.
                 non_committing: true,
+                unclear: false,
                 extensions,
             }
         }
     }
 }
 
-/// Map a database error to an internal publish failure.
-fn db_failure(_e: crate::Error) -> PublishFailure {
+/// Map a database error to a transient publish failure.
+///
+/// Non-committing: a database failure is transient and leaves nothing a fresh run
+/// would contradict (the publish dedups on the record bytes), so a batch carrying
+/// one is not stored under its idempotency key and a same-key retry runs fresh
+/// instead of replaying the outage.
+fn db_failure(e: crate::Error) -> PublishFailure {
+    tracing::error!(error = %e, "a publish could not be recorded");
     PublishFailure {
         code: "service-unavailable".into(),
         detail: "the publish path could not reach the database".into(),
-        non_committing: false,
+        non_committing: true,
+        unclear: false,
         extensions: serde_json::Map::new(),
     }
 }
@@ -641,7 +672,8 @@ struct ExistingRecord {
     status: String,
 }
 
-/// Find an existing record by `(account_id, record_sha256)`.
+/// Find the record an account has published with these bytes. One that failed for good was
+/// refunded and will never be on chain, so it does not stand in the way of another try.
 async fn find_existing(
     state: &AppState,
     account_id: Uuid,
@@ -649,7 +681,7 @@ async fn find_existing(
 ) -> crate::Result<Option<ExistingRecord>> {
     let row: Option<(Uuid, Option<Vec<u8>>, String)> = sqlx::query_as(
         "SELECT id, tx_hash, status FROM cw_core.poe_record \
-         WHERE account_id = $1 AND record_sha256 = $2",
+         WHERE account_id = $1 AND record_sha256 = $2 AND status <> 'permanent_failure'",
     )
     .bind(account_id)
     .bind(record_sha256)
@@ -672,161 +704,15 @@ async fn operator_for_account(state: &AppState, account_id: Uuid) -> crate::Resu
     Ok(op)
 }
 
-/// The account's current balance in micro-USD (0 when no ledger activity).
-async fn current_balance(state: &AppState, account_id: Uuid) -> i64 {
-    sqlx::query_scalar(
-        "SELECT coalesce((SELECT balance_micros FROM cw_core.balance WHERE account_id = $1), 0)",
-    )
-    .bind(account_id)
-    .fetch_one(&state.pool)
-    .await
-    .unwrap_or(0)
-}
-
 /// Stamp the rate-limit headers onto a finished response.
 fn finish(mut response: Response, decision: &RateDecision) -> Response {
     guard::apply_rate_headers(&mut response, decision);
     response
 }
 
-// ===========================================================================
-// Idempotent replay for the mutating publish routes.
-// ===========================================================================
-
-/// The idempotency decision for a request: replay a stored response, or carry the
-/// context to store the committing response after the handler runs.
-enum IdempotencyState {
-    /// Replay this stored response verbatim (stamped `Idempotent-Replayed`).
-    Replay(Response),
-    /// Run the handler; the context (when `Some`) stores the committing response.
-    Fresh(Option<IdempotencyContext>),
-}
-
-/// The context for storing a committing response under an idempotency key.
-struct IdempotencyContext {
-    pool: sqlx::PgPool,
-    account_id: Uuid,
-    key: String,
-    request_hash: Vec<u8>,
-}
-
-impl IdempotencyContext {
-    /// Store a committing response (status not in the non-committing set) for
-    /// replay. Best-effort: a store failure never fails the already-produced
-    /// response.
-    async fn store_if_committing(&self, status: StatusCode, body: &str) {
-        if idempotency::is_non_committing(status.as_u16()) {
-            return;
-        }
-        let stored = StoredResponse {
-            status: status.as_u16(),
-            body: body.as_bytes().to_vec(),
-            content_type: "application/json".into(),
-        };
-        let _ = idempotency::store(
-            &self.pool,
-            self.account_id,
-            &self.key,
-            &self.request_hash,
-            &stored,
-            chrono::Utc::now(),
-        )
-        .await;
-    }
-}
-
-/// Resolve the idempotency state for a mutating request from its
-/// `Idempotency-Key` header.
-///
-/// A request without the header runs fresh with no replay storage. A request with
-/// a key that has a stored response for the same (account, key, body) replays it;
-/// a key reused with a different body is a conflict (409); otherwise the handler
-/// runs and the context records the committing response.
-async fn resolve_idempotency(
-    state: &AppState,
-    viewer: &Viewer,
-    headers: &HeaderMap,
-    path: &str,
-    body: &[u8],
-    trace: Uuid,
-) -> std::result::Result<IdempotencyState, Response> {
-    let base = &state.config.problem_type_base;
-    let Some(key) = headers
-        .get("idempotency-key")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-    else {
-        return Ok(IdempotencyState::Fresh(None));
-    };
-
-    let request_hash = idempotency::request_hash("POST", path, body);
-
-    match idempotency::lookup(
-        &state.pool,
-        viewer.account_id,
-        &key,
-        &request_hash,
-        chrono::Utc::now(),
-    )
-    .await
-    {
-        Ok(idempotency::Lookup::Miss) => Ok(IdempotencyState::Fresh(Some(IdempotencyContext {
-            pool: state.pool.clone(),
-            account_id: viewer.account_id,
-            key,
-            request_hash,
-        }))),
-        Ok(idempotency::Lookup::Hit(stored)) => {
-            Ok(IdempotencyState::Replay(replay_response(stored)))
-        }
-        Ok(idempotency::Lookup::Conflict) => Err(Problem::of(
-            "idempotency-key-conflict",
-            "the idempotency key was reused with a different request payload",
-        )
-        .into_response_with(base, trace)),
-        Err(_) => Err(Problem::of(
-            "service-unavailable",
-            "the idempotency store is temporarily unavailable",
-        )
-        .into_response_with(base, trace)),
-    }
-}
-
-/// Replay a stored response, stamping the `Idempotent-Replayed` header so a caller
-/// can distinguish a replay from a fresh result.
-fn replay_response(stored: StoredResponse) -> Response {
-    let status = StatusCode::from_u16(stored.status).unwrap_or(StatusCode::OK);
-    let content_type = header::HeaderValue::from_str(&stored.content_type)
-        .unwrap_or_else(|_| header::HeaderValue::from_static("application/json"));
-    let mut response = (status, stored.body).into_response();
-    response
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, content_type);
-    response.headers_mut().insert(
-        "idempotent-replayed",
-        header::HeaderValue::from_static("true"),
-    );
-    response
-}
-
-/// Whether a status code is a fresh-vs-replay marker. A successful fresh publish
-/// is 202; a dedup replay is 200. Exposed for the publish-pipeline tests.
-#[must_use]
-pub fn is_fresh_publish(status: StatusCode) -> bool {
-    status == StatusCode::ACCEPTED
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn fresh_publish_is_202() {
-        assert!(is_fresh_publish(StatusCode::ACCEPTED));
-        assert!(!is_fresh_publish(StatusCode::OK));
-    }
 
     #[test]
     fn insufficient_funds_is_non_committing_and_carries_the_shortfall() {
@@ -875,17 +761,5 @@ mod tests {
             f.detail.contains("8192") && f.detail.contains('1'),
             "the detail names the actual and quoted sizes"
         );
-    }
-
-    #[test]
-    fn replay_response_stamps_the_replayed_header() {
-        let stored = StoredResponse {
-            status: 202,
-            body: b"{\"id\":\"poe_x\"}".to_vec(),
-            content_type: "application/json".into(),
-        };
-        let resp = replay_response(stored);
-        assert_eq!(resp.status(), StatusCode::ACCEPTED);
-        assert_eq!(resp.headers().get("idempotent-replayed").unwrap(), "true");
     }
 }

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Gateway control plane",
-    "version": "1.5.0",
+    "version": "1.7.0",
     "description": "The operator-only administrative API. Provisions accounts, mints credentials, rotates and revokes them, registers wallets and storage funding sources, adjusts balances, reads the live storage funding position, converts AR into prepaid storage credits, and serves the audit log. Authenticated with an operator token or the operator root credential; a small account-level subset accepts an account-scoped token acting on itself. Separate from the data-plane contract and independently versioned."
   },
   "servers": [
@@ -19,6 +19,60 @@
         "description": "An operator token, the operator root credential, or (for account-level routes) an account-scoped token."
       }
     },
+    "responses": {
+      "InvalidCursor": {
+        "description": "The cursor is not one that a page of this list has handed out.",
+        "content": {
+          "application/problem+json": {
+            "schema": { "$ref": "#/components/schemas/Problem" }
+          }
+        }
+      },
+      "InvalidBody": {
+        "description": "The body is not JSON, is not declared as JSON, or is too large (code invalid-body).",
+        "content": {
+          "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
+        }
+      },
+      "ValidationFailed": {
+        "description": "The request does not match its schema (code validation-failed). A field or a query parameter that it does not name is refused as well.",
+        "content": {
+          "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
+        }
+      },
+      "Unauthorized": {
+        "description": "No credential, or one that is unknown, revoked or expired (code unauthorized).",
+        "content": {
+          "application/problem+json": {
+            "schema": { "$ref": "#/components/schemas/Problem" }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "The credential may not do this (code insufficient-scope).",
+        "content": {
+          "application/problem+json": {
+            "schema": { "$ref": "#/components/schemas/Problem" }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "There is no such resource, or it is of another operator (code not-found).",
+        "content": {
+          "application/problem+json": {
+            "schema": { "$ref": "#/components/schemas/Problem" }
+          }
+        }
+      },
+      "Problem": {
+        "description": "Any other answer is a problem too: 500 internal-error for a failure that is logged, 503 service-unavailable for one that passes.",
+        "content": {
+          "application/problem+json": {
+            "schema": { "$ref": "#/components/schemas/Problem" }
+          }
+        }
+      }
+    },
     "schemas": {
       "ListEnvelope": {
         "type": "object",
@@ -27,6 +81,15 @@
           "object": { "type": "string", "const": "list" },
           "data": { "type": "array", "items": {} },
           "count": { "type": "integer" }
+        }
+      },
+      "Page": {
+        "description": "A page of a list. Read on with `cursor` set to `next_cursor` until `has_more` is false.",
+        "allOf": [{ "$ref": "#/components/schemas/ListEnvelope" }],
+        "required": ["has_more", "next_cursor"],
+        "properties": {
+          "has_more": { "type": "boolean" },
+          "next_cursor": { "type": ["string", "null"] }
         }
       },
       "ClampedDebitResult": {
@@ -55,7 +118,13 @@
       },
       "RotatedRootCredential": {
         "type": "object",
-        "required": ["credential_id", "secret", "revoked_credential_id", "operator_id"],
+        "required": [
+          "credential_id",
+          "secret",
+          "takes_over_from",
+          "withdrawn_credential_id",
+          "operator_id"
+        ],
         "properties": {
           "credential_id": {
             "type": "string",
@@ -66,10 +135,15 @@
             "type": "string",
             "description": "The successor's plaintext secret, shown once; it is never stored and cannot be recovered."
           },
-          "revoked_credential_id": {
+          "takes_over_from": {
             "type": "string",
             "format": "uuid",
-            "description": "The old root this rotation revoked."
+            "description": "The presented root, which stays live until the successor commits the rotation."
+          },
+          "withdrawn_credential_id": {
+            "type": ["string", "null"],
+            "format": "uuid",
+            "description": "The successor of an earlier rotation that was never committed, now revoked."
           },
           "operator_id": { "type": "string", "format": "uuid" }
         }
@@ -80,12 +154,16 @@
         "properties": {
           "credential_id": { "type": "string", "format": "uuid" },
           "kind": { "type": "string", "enum": ["operator_root"] },
-          "label": { "type": "string", "nullable": true },
+          "label": { "type": ["string", "null"] },
+          "takes_over_from": {
+            "type": ["string", "null"],
+            "format": "uuid",
+            "description": "The root that this one is to replace, while the rotation is not committed."
+          },
           "created_at": { "type": "string", "format": "date-time" },
           "revoked_at": {
-            "type": "string",
+            "type": ["string", "null"],
             "format": "date-time",
-            "nullable": true,
             "description": "When the credential was revoked, or null while live."
           }
         }
@@ -96,24 +174,21 @@
         "properties": {
           "token_id": { "type": "string", "format": "uuid" },
           "account_id": {
-            "type": "string",
+            "type": ["string", "null"],
             "format": "uuid",
-            "nullable": true,
             "description": "The account the token is scoped to, or null for an operator token."
           },
           "scopes": { "type": "array", "items": { "type": "string" } },
           "minted_by": {
-            "type": "string",
+            "type": ["string", "null"],
             "format": "uuid",
-            "nullable": true,
             "description": "The row id of the credential that minted the token — the lineage a credential revocation cascades through."
           },
           "expires_at": { "type": "string", "format": "date-time" },
           "created_at": { "type": "string", "format": "date-time" },
           "revoked_at": {
-            "type": "string",
+            "type": ["string", "null"],
             "format": "date-time",
-            "nullable": true,
             "description": "When the token was revoked, or null while un-revoked."
           }
         }
@@ -127,8 +202,7 @@
           "account_id": { "type": "string", "format": "uuid" },
           "scopes": { "type": "array", "items": { "type": "string" } },
           "rate_limit_per_min": {
-            "type": "integer",
-            "nullable": true,
+            "type": ["integer", "null"],
             "description": "The custom per-minute request budget the token carries, or null when it uses the fixed fallback."
           },
           "expires_at": { "type": "string", "format": "date-time" }
@@ -160,13 +234,24 @@
           "status": { "type": "string", "enum": ["active", "disabled"] },
           "balance_usd_micros": { "type": "integer" },
           "ledger_entry_count": { "type": "integer" },
-          "quote_count": { "type": "integer" },
+          "quote_count": {
+            "type": "integer",
+            "description": "The quotes on record. One nobody spent is deleted 30 days after it lapsed."
+          },
           "publish_count": { "type": "integer" }
         }
       },
       "CreatedKey": {
         "type": "object",
-        "required": ["key_id", "secret", "prefix", "scopes", "rate_limit_per_min", "created_at"],
+        "required": [
+          "key_id",
+          "secret",
+          "prefix",
+          "scopes",
+          "rate_limit_per_min",
+          "issued_by",
+          "created_at"
+        ],
         "properties": {
           "key_id": { "type": "string", "format": "uuid" },
           "secret": { "type": "string", "description": "The api-key secret, shown once." },
@@ -175,6 +260,11 @@
           "rate_limit_per_min": {
             "type": ["integer", "null"],
             "description": "The custom per-minute request budget the key carries, or null when it meters against the data-plane default budget."
+          },
+          "issued_by": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The credential the key was issued with. The key outlives it."
           },
           "created_at": { "type": "string", "format": "date-time" }
         }
@@ -189,7 +279,10 @@
           "network",
           "status",
           "available_utxos",
-          "canonical_utxos"
+          "canonical_utxos",
+          "available_lovelace",
+          "canonical_lovelace",
+          "split_fees_lovelace"
         ],
         "properties": {
           "wallet_id": { "type": "string", "format": "uuid" },
@@ -200,6 +293,18 @@
           "status": { "type": "string", "enum": ["active", "draining", "retired"] },
           "available_utxos": { "type": "integer" },
           "canonical_utxos": { "type": "integer" },
+          "available_lovelace": {
+            "type": "integer",
+            "description": "What the available outputs hold."
+          },
+          "canonical_lovelace": {
+            "type": "integer",
+            "description": "What the canonical outputs hold: the part a publish can spend right away. The rest waits to be split or merged, or came with native tokens and is never spent."
+          },
+          "split_fees_lovelace": {
+            "type": "integer",
+            "description": "What the wallet has paid in network fees for splitting and merging its own outputs."
+          },
           "created_at": { "type": "string", "format": "date-time" }
         }
       },
@@ -212,6 +317,8 @@
           "backend",
           "arweave_address",
           "status",
+          "live_grants",
+          "unsettled_uploads",
           "stale"
         ],
         "properties": {
@@ -221,11 +328,22 @@
           "backend": { "type": "string", "enum": ["turbo", "direct-arweave", "arlocal"] },
           "arweave_address": { "type": "string" },
           "status": { "type": "string", "enum": ["active", "draining", "retired"] },
+          "live_grants": {
+            "type": "integer",
+            "description": "Grants that uploads draw on this source by. A source with any cannot be drained."
+          },
+          "unsettled_uploads": {
+            "type": "integer",
+            "description": "Uploads charged to this source that are neither stored nor given up on, of whichever operator's accounts. Its key is needed as long as there are any."
+          },
           "winc_balance": {
             "type": ["string", "null"],
             "description": "The cached believed winc balance, null until the first reconcile stamps one."
           },
-          "fundable_bytes": { "type": ["integer", "null"] },
+          "fundable_bytes": {
+            "type": ["integer", "null"],
+            "description": "The bytes that balance pays for at the provider's price, null until the first reconcile reads it."
+          },
           "last_reconciled_at": { "type": ["string", "null"], "format": "date-time" },
           "last_error": { "type": ["string", "null"] },
           "stale": {
@@ -254,7 +372,7 @@
       },
       "FxSnapshot": {
         "type": "object",
-        "description": "The live FX snapshot the gateway prices publishes from, plus its freshness. When no snapshot has been written yet (cold start), only available (false), stale (true), freshness_ceiling_seconds, and operator_default_margin_pct are present.",
+        "description": "The live FX snapshot the gateway prices publishes from, plus its freshness. A test network whose configuration fixes the rates reports those, as of now. When no snapshot has been written yet (cold start), only available (false), stale (true), freshness_ceiling_seconds, and operator_default_margin_pct are present.",
         "required": [
           "available",
           "stale",
@@ -289,7 +407,7 @@
           },
           "source": {
             "type": "string",
-            "description": "The oracle source that produced the snapshot. Present only when available is true."
+            "description": "The oracle source that produced the snapshot, or `operator-config` for fixed rates. Present only when available is true."
           },
           "freshness_ceiling_seconds": {
             "type": "integer",
@@ -345,8 +463,8 @@
           },
           "status": {
             "type": "string",
-            "enum": ["signed", "submitted", "submit_failed", "registered", "credited"],
-            "description": "How far the conversion provably progressed. signed/submitted/submit_failed retry FORWARD via the register route; registered means the payment service accepted the transfer and credits it at confirmation depth (the register route keeps polling it forward); credited is terminal — the provider credit landed and was journalled into the believed balance."
+            "enum": ["signed", "submitted", "submit_failed", "registered", "credited", "expired"],
+            "description": "How far the conversion provably progressed. The gateway takes an unfinished one forward with every reconcile pass (`winc_refresh_schedule`). registered means the payment service accepted the transfer and credits it at confirmation depth. expired means that neither the network nor the payment service knows the transfer, which is too old to be mined: the funds have not left the wallet, and another top-up takes a new key. credited is terminal — the provider credit landed and was journalled into the believed balance."
           },
           "last_error": {
             "type": ["string", "null"],
@@ -428,8 +546,13 @@
       "OperatorWalletBalance": {
         "type": "object",
         "description": "The operator's live on-chain ADA balance per Cardano signing wallet, as a pure overlay keyed by wallet_id: the live total lovelace at each wallet's address read from Koios. A balance overlay, not a roster — the identity fields (label, address, status, UTxO counts) stay owned by GET /wallets and are joined on by wallet_id. A LIVE chain read backing an explicit operator refresh, not request-path traffic.",
-        "required": ["chain_configured", "fetched_at", "balances"],
+        "required": ["chain_configured", "fetched_at", "balances", "has_more", "next_cursor"],
         "properties": {
+          "has_more": {
+            "type": "boolean",
+            "description": "Whether there are more wallets. The pages are the ones of GET /wallets."
+          },
+          "next_cursor": { "type": ["string", "null"] },
           "chain_configured": {
             "type": "boolean",
             "description": "Whether the chain seam is wired; false reports every balance unavailable rather than inventing a figure."
@@ -463,6 +586,11 @@
           "id": { "type": "string", "format": "uuid" },
           "actor_kind": { "type": "string", "enum": ["operator", "account", "system"] },
           "actor_id": { "type": ["string", "null"], "format": "uuid" },
+          "credential_id": {
+            "type": ["string", "null"],
+            "format": "uuid",
+            "description": "The credential that the actor presented: a root, an access token, or an api key. Null for a system action, and for a row older than this record."
+          },
           "action": { "type": "string" },
           "target_type": { "type": "string" },
           "target_id": { "type": "string" },
@@ -476,7 +604,7 @@
         "type": "object",
         "required": ["type", "title", "status", "code"],
         "properties": {
-          "type": { "type": "string" },
+          "type": { "type": "string", "format": "uri-reference" },
           "title": { "type": "string" },
           "status": { "type": "integer" },
           "detail": { "type": "string" },
@@ -526,20 +654,26 @@
       },
       "WebhookCreateRequest": {
         "type": "object",
+        "additionalProperties": false,
         "description": "The operator firehose registration body. The URL is validated through the SSRF guard; enabled_events filters on published wire event names (empty/omitted = all).",
         "required": ["url"],
         "properties": {
-          "url": { "type": "string", "description": "The HTTPS delivery target." },
+          "url": {
+            "type": "string",
+            "maxLength": 2048,
+            "description": "The HTTPS delivery target."
+          },
           "enabled_events": {
             "type": "array",
             "items": { "type": "string" },
-            "description": "Wire event names to deliver; empty or omitted = all."
+            "description": "Wire event names to deliver; empty or omitted = all. An operator is sent poe_status_changed, cardano_submission_failed, balance_changed, storage_upload_failed, poe_refund_intent, storage_credit_low, storage_credit_drift, storage_upload_stuck and webhook_endpoint_disabled."
           },
-          "label": { "type": "string", "description": "An optional human label." }
+          "label": { "type": "string", "maxLength": 200, "description": "An optional human label." }
         }
       },
       "WebhookPatchRequest": {
         "type": "object",
+        "additionalProperties": false,
         "description": "Partial update of a firehose subscription. Every field is optional; an absent field is left untouched. A null label clears it.",
         "properties": {
           "status": {
@@ -548,8 +682,8 @@
             "description": "Move between active and paused (re-activating resets the auto-disable counter). disabled is server-only."
           },
           "enabled_events": { "type": "array", "items": { "type": "string" } },
-          "url": { "type": "string" },
-          "label": { "type": ["string", "null"] }
+          "url": { "type": "string", "maxLength": 2048 },
+          "label": { "type": ["string", "null"], "maxLength": 200 }
         }
       },
       "WebhookEndpoint": {
@@ -571,7 +705,10 @@
           "url": { "type": "string" },
           "enabled_events": { "type": "array", "items": { "type": "string" } },
           "status": { "type": "string", "enum": ["active", "paused", "disabled"] },
-          "disabled_reason": { "type": ["string", "null"] },
+          "disabled_reason": {
+            "type": ["string", "null"],
+            "description": "Why the server disabled the endpoint, when it did: `consecutive_failures`, `stale` (nothing has got through for 72 hours) or `signing_unavailable` (its secret cannot be read)."
+          },
           "secret_fp": {
             "type": "string",
             "description": "Hex sha256 fingerprint of the active signing secret."
@@ -651,8 +788,281 @@
           "next_attempt_at": { "type": "string", "format": "date-time" },
           "delivered_at": { "type": ["string", "null"], "format": "date-time" },
           "last_status": { "type": ["integer", "null"] },
-          "last_error": { "type": ["string", "null"] },
+          "last_error": {
+            "type": ["string", "null"],
+            "description": "Why the last attempt failed: `non-2xx delivery status`, `timeout`, `connection-failed`, `signing-unavailable`, or the reason the URL is refused (`blocked-ip-range`, `dns-resolution-failed`, `no-dns-records`, `unsupported-protocol`, `invalid-url`)."
+          },
           "created_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "AccountStatusChange": {
+        "type": "object",
+        "required": ["account_id", "status", "changed"],
+        "properties": {
+          "account_id": { "type": "string", "format": "uuid" },
+          "status": { "type": "string", "enum": ["active", "disabled"] },
+          "changed": {
+            "type": "boolean",
+            "description": "False when the account had this status already."
+          }
+        }
+      },
+      "LedgerAdjustment": {
+        "type": "object",
+        "required": ["account_id", "amount_usd_micros", "applied"],
+        "properties": {
+          "account_id": { "type": "string", "format": "uuid" },
+          "amount_usd_micros": { "type": "integer" },
+          "applied": {
+            "type": "boolean",
+            "description": "False when an entry of this `ref` was there already."
+          }
+        }
+      },
+      "AccountMargin": {
+        "type": "object",
+        "required": ["account_id", "margin_pct", "margin_source"],
+        "properties": {
+          "account_id": { "type": "string", "format": "uuid" },
+          "margin_pct": { "type": "number" },
+          "margin_source": { "type": "string", "const": "account-override" }
+        }
+      },
+      "ClearedAccountMargin": {
+        "type": "object",
+        "required": ["account_id", "cleared", "margin_source"],
+        "properties": {
+          "account_id": { "type": "string", "format": "uuid" },
+          "cleared": {
+            "type": "boolean",
+            "description": "False when the account had no override."
+          },
+          "margin_source": { "type": "string", "const": "operator-default" }
+        }
+      },
+      "Key": {
+        "type": "object",
+        "required": [
+          "key_id",
+          "prefix",
+          "label",
+          "scopes",
+          "rate_limit_per_min",
+          "issued_by",
+          "last_used_at",
+          "revoked_at",
+          "created_at"
+        ],
+        "properties": {
+          "key_id": { "type": "string", "format": "uuid" },
+          "prefix": { "type": "string" },
+          "label": { "type": ["string", "null"] },
+          "scopes": { "type": "array", "items": { "type": "string" } },
+          "rate_limit_per_min": {
+            "type": ["integer", "null"],
+            "description": "The request budget per minute of the key, or null for the default one."
+          },
+          "issued_by": {
+            "type": ["string", "null"],
+            "format": "uuid",
+            "description": "The credential the key was issued with."
+          },
+          "last_used_at": { "type": ["string", "null"], "format": "date-time" },
+          "revoked_at": { "type": ["string", "null"], "format": "date-time" },
+          "created_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "WalletRegistration": {
+        "type": "object",
+        "required": ["wallet_id", "created", "grant_id"],
+        "properties": {
+          "wallet_id": { "type": "string", "format": "uuid" },
+          "created": {
+            "type": "boolean",
+            "description": "False when the wallet was registered already."
+          },
+          "grant_id": {
+            "type": ["string", "null"],
+            "format": "uuid",
+            "description": "The grant that says who may publish with the wallet."
+          }
+        }
+      },
+      "WalletStatusChange": {
+        "type": "object",
+        "required": ["wallet_id", "status", "changed"],
+        "properties": {
+          "wallet_id": { "type": "string", "format": "uuid" },
+          "status": { "type": "string", "enum": ["active", "draining", "retired"] },
+          "changed": {
+            "type": "boolean",
+            "description": "False when the wallet had this status already."
+          }
+        }
+      },
+      "WalletGrant": {
+        "type": "object",
+        "required": ["wallet_id", "grant_id", "issued"],
+        "properties": {
+          "wallet_id": { "type": "string", "format": "uuid" },
+          "grant_id": { "type": "string", "format": "uuid" },
+          "issued": {
+            "type": "boolean",
+            "description": "False when the scope was granted already."
+          }
+        }
+      },
+      "RevokedWalletGrant": {
+        "type": "object",
+        "required": ["wallet_id", "grant_id", "revoked"],
+        "properties": {
+          "wallet_id": { "type": "string", "format": "uuid" },
+          "grant_id": { "type": "string", "format": "uuid" },
+          "revoked": {
+            "type": "boolean",
+            "description": "False when the grant was revoked already."
+          }
+        }
+      },
+      "FundingSourceRegistration": {
+        "type": "object",
+        "required": ["source_id", "created", "grant_id", "serving_source_id"],
+        "properties": {
+          "source_id": { "type": "string", "format": "uuid" },
+          "created": {
+            "type": "boolean",
+            "description": "False when the source was registered already."
+          },
+          "grant_id": {
+            "type": ["string", "null"],
+            "format": "uuid",
+            "description": "The grant that was issued with it, if any."
+          },
+          "serving_source_id": {
+            "type": ["string", "null"],
+            "format": "uuid",
+            "description": "The source that uploads of the scope draw on."
+          }
+        }
+      },
+      "FundingSourceStatusChange": {
+        "type": "object",
+        "required": ["source_id", "status", "changed"],
+        "properties": {
+          "source_id": { "type": "string", "format": "uuid" },
+          "status": { "type": "string", "enum": ["active", "draining", "retired"] },
+          "changed": {
+            "type": "boolean",
+            "description": "False when the source had this status already."
+          }
+        }
+      },
+      "FundingSourceTransfer": {
+        "type": "object",
+        "required": ["source_id", "to_source_id", "grants"],
+        "properties": {
+          "source_id": { "type": "string", "format": "uuid" },
+          "to_source_id": { "type": "string", "format": "uuid" },
+          "grants": { "type": "integer", "description": "How many live grants were moved." }
+        }
+      },
+      "FundingSourceGrant": {
+        "type": "object",
+        "required": ["source_id", "grant_id", "issued"],
+        "properties": {
+          "source_id": { "type": "string", "format": "uuid" },
+          "grant_id": { "type": "string", "format": "uuid" },
+          "issued": {
+            "type": "boolean",
+            "description": "False when the scope was granted already."
+          }
+        }
+      },
+      "RevokedFundingSourceGrant": {
+        "type": "object",
+        "required": ["source_id", "grant_id", "revoked"],
+        "properties": {
+          "source_id": { "type": "string", "format": "uuid" },
+          "grant_id": { "type": "string", "format": "uuid" },
+          "revoked": {
+            "type": "boolean",
+            "description": "False when the grant was revoked already."
+          }
+        }
+      },
+      "UnsettledUpload": {
+        "type": "object",
+        "required": [
+          "attempt_id",
+          "account_id",
+          "backend",
+          "sha256",
+          "bytes",
+          "held_usd_micros",
+          "data_item_id",
+          "created_at",
+          "sending",
+          "sends",
+          "next_send_at",
+          "last_error"
+        ],
+        "properties": {
+          "attempt_id": { "type": "string", "format": "uuid" },
+          "account_id": { "type": "string", "format": "uuid" },
+          "backend": { "type": "string" },
+          "sha256": { "type": "string" },
+          "bytes": { "type": "integer" },
+          "held_usd_micros": { "type": "integer", "description": "What the account paid for it." },
+          "data_item_id": { "type": ["string", "null"] },
+          "created_at": { "type": "string", "format": "date-time" },
+          "sending": {
+            "type": "boolean",
+            "description": "Whether an instance has the upload in hand right now."
+          },
+          "sends": { "type": "integer" },
+          "next_send_at": { "type": ["string", "null"], "format": "date-time" },
+          "last_error": { "type": ["string", "null"] }
+        }
+      },
+      "ProviderUsage": {
+        "type": "object",
+        "required": ["provider", "network", "day", "request_count", "denied_count"],
+        "properties": {
+          "provider": { "type": "string" },
+          "network": { "type": "string" },
+          "day": { "type": "string", "format": "date" },
+          "request_count": { "type": "integer" },
+          "denied_count": {
+            "type": "integer",
+            "description": "Requests that the local budget refused."
+          }
+        }
+      },
+      "StuckTransaction": {
+        "type": "object",
+        "required": [
+          "attempt_id",
+          "poe_id",
+          "kind",
+          "status",
+          "wallet_id",
+          "tx_hash",
+          "fee_lovelace",
+          "created_at",
+          "sent_at",
+          "replacement_pending"
+        ],
+        "properties": {
+          "attempt_id": { "type": "string", "format": "uuid" },
+          "poe_id": { "type": ["string", "null"] },
+          "kind": { "type": "string" },
+          "status": { "type": "string" },
+          "wallet_id": { "type": "string", "format": "uuid" },
+          "tx_hash": { "type": ["string", "null"] },
+          "fee_lovelace": { "type": ["integer", "null"] },
+          "created_at": { "type": "string", "format": "date-time" },
+          "sent_at": { "type": ["string", "null"], "format": "date-time" },
+          "replacement_pending": { "type": "boolean" }
         }
       }
     }
@@ -725,22 +1135,24 @@
               "application/json": { "schema": { "$ref": "#/components/schemas/OperatorToken" } }
             }
           },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "The presented credential is not the operator root." }
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
     "/operator/root/rotate": {
       "post": {
         "operationId": "operator.rotateRoot",
-        "summary": "Rotate the presented root credential.",
-        "description": "Authenticated by the operator root credential only; the rotation replaces the exact credential that authenticated the call. One transaction revokes the presented root and mints its successor, so the operator is never left rootless and a concurrently revoked root cannot mint a replacement. Revocation cascades through the mint lineage: every operator token minted from the old root, and every account token minted beneath those, stops authenticating immediately. Data-plane api keys are untouched. The successor's secret is returned exactly once.",
+        "summary": "Mint the successor of the presented root credential.",
+        "description": "Authenticated by the operator root credential only; the successor replaces the exact credential that authenticated the call, and takes over when it commits the rotation itself (`POST /operator/root/rotate/commit`). Until then both roots are live, so a deployment changes over without a pause, and an answer that is lost on the way is made good by rotating again: that revokes the successor which was not committed. The successor's secret is returned exactly once.",
         "requestBody": {
           "required": false,
           "content": {
             "application/json": {
               "schema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                   "label": {
                     "type": "string",
@@ -760,10 +1172,55 @@
               }
             }
           },
-          "401": {
-            "description": "Missing or invalid credential, or the presented root was revoked concurrently."
+          "400": { "$ref": "#/components/responses/InvalidBody" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": {
+            "description": "`rotation-not-committed`: the presented root is itself a successor that has yet to take over.",
+            "content": {
+              "application/problem+json": {
+                "schema": { "$ref": "#/components/schemas/Problem" }
+              }
+            }
           },
-          "403": { "description": "The presented credential is not the operator root." }
+          "422": { "$ref": "#/components/responses/ValidationFailed" },
+          "default": { "$ref": "#/components/responses/Problem" }
+        }
+      }
+    },
+    "/operator/root/rotate/commit": {
+      "post": {
+        "operationId": "operator.commitRootRotation",
+        "summary": "Take over from the root that the presented one replaces.",
+        "description": "Authenticated by the successor of a rotation, which proves that its secret has arrived. The root it replaces is revoked, and with it every operator token minted from that root and every account token minted beneath those. Data-plane api keys are untouched. Repeating the call changes nothing.",
+        "responses": {
+          "200": {
+            "description": "What the call did. `committed` is false when the presented root is not waiting to take over: the rotation is committed already, or this is not the successor.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["credential_id", "committed", "revoked_credential_id"],
+                  "properties": {
+                    "credential_id": {
+                      "type": "string",
+                      "format": "uuid",
+                      "description": "The presented root credential."
+                    },
+                    "committed": { "type": "boolean" },
+                    "revoked_credential_id": {
+                      "type": ["string", "null"],
+                      "format": "uuid",
+                      "description": "The root that was replaced and is now revoked."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -772,16 +1229,38 @@
         "operationId": "credentials.list",
         "summary": "List the operator's control credentials.",
         "description": "Ids and lifecycle only; a stored secret is unrecoverable by design. Revoked credentials stay listed, so the roster doubles as rotation history.",
-        "parameters": [{ "name": "limit", "in": "query", "schema": { "type": "integer" } }],
+        "parameters": [
+          { "name": "limit", "in": "query", "schema": { "type": "integer" } },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": { "type": "string" },
+            "description": "The next_cursor of the page before. Without it the list starts from the top."
+          }
+        ],
         "responses": {
           "200": {
             "description": "The credential roster.",
             "content": {
-              "application/json": { "schema": { "$ref": "#/components/schemas/ListEnvelope" } }
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/Page" },
+                    {
+                      "properties": {
+                        "data": { "items": { "$ref": "#/components/schemas/ControlCredential" } }
+                      }
+                    }
+                  ]
+                }
+              }
             }
           },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." }
+          "400": { "$ref": "#/components/responses/InvalidCursor" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "422": { "$ref": "#/components/responses/ValidationFailed" },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -814,10 +1293,60 @@
               }
             }
           },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "The presented credential is not the operator root." },
-          "404": { "description": "No such credential under this operator." },
-          "409": { "description": "The target is the operator's only live root credential." }
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": {
+            "description": "The target is the operator's only live root credential.",
+            "content": {
+              "application/problem+json": {
+                "schema": { "$ref": "#/components/schemas/Problem" }
+              }
+            }
+          },
+          "default": { "$ref": "#/components/responses/Problem" }
+        }
+      }
+    },
+    "/scopes": {
+      "get": {
+        "operationId": "scopes.list",
+        "summary": "List the scopes a key or an account token can be issued with.",
+        "description": "The scope registry of this deployment, by name: the core scopes and those a vendor has added. It is small and never paged.",
+        "responses": {
+          "200": {
+            "description": "The registered scopes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/ListEnvelope" },
+                    {
+                      "properties": {
+                        "data": {
+                          "items": {
+                            "type": "object",
+                            "required": ["scope", "description", "registered_by"],
+                            "properties": {
+                              "scope": { "type": "string", "examples": ["poe:read"] },
+                              "description": { "type": "string" },
+                              "registered_by": {
+                                "type": "string",
+                                "description": "Who registered it: `core` for a scope of the gateway itself."
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -826,16 +1355,38 @@
         "operationId": "tokens.list",
         "summary": "List the operator's access tokens.",
         "description": "Ids and lifecycle only; a token secret is unrecoverable by design. Expired and revoked tokens stay listed within the page as recent history.",
-        "parameters": [{ "name": "limit", "in": "query", "schema": { "type": "integer" } }],
+        "parameters": [
+          { "name": "limit", "in": "query", "schema": { "type": "integer" } },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": { "type": "string" },
+            "description": "The next_cursor of the page before. Without it the list starts from the top."
+          }
+        ],
         "responses": {
           "200": {
             "description": "The token roster.",
             "content": {
-              "application/json": { "schema": { "$ref": "#/components/schemas/ListEnvelope" } }
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/Page" },
+                    {
+                      "properties": {
+                        "data": { "items": { "$ref": "#/components/schemas/AccessTokenSummary" } }
+                      }
+                    }
+                  ]
+                }
+              }
             }
           },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." }
+          "400": { "$ref": "#/components/responses/InvalidCursor" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "422": { "$ref": "#/components/responses/ValidationFailed" },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -868,9 +1419,10 @@
               }
             }
           },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." },
-          "404": { "description": "No such token under this operator." }
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -878,30 +1430,88 @@
       "post": {
         "operationId": "accounts.create",
         "summary": "Create an account under the operator.",
+        "description": "Mints a new active account owned by the calling operator. IDEMPOTENT on the optional idempotency_key, scoped to the calling operator: the first call with a key creates the account and returns 201, and every later call with the same key returns that same account as a 200 (with its current status) instead of minting another, so a caller that lost the response or crashed before recording the account id can retry safely. The key permanently names that account, including after it is disabled. A natural key is the caller's own identifier for the user the account belongs to. The same key under a different operator is unrelated. Without a key every call mints a new account.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "idempotency_key": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "description": "The caller's unique name for this account (unique per operator): at most 200 bytes of UTF-8, not blank, without NUL characters. Retrying with the same key returns the account it already created."
+                  }
+                }
+              }
+            }
+          }
+        },
         "responses": {
+          "200": {
+            "description": "The account this idempotency key already created, returned unchanged.",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/Account" } }
+            }
+          },
           "201": {
             "description": "The created account.",
             "content": {
               "application/json": { "schema": { "$ref": "#/components/schemas/Account" } }
             }
           },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." }
+          "400": { "$ref": "#/components/responses/InvalidBody" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "422": {
+            "description": "Validation failed: an unknown field, or an idempotency_key that is blank, longer than 200 bytes of UTF-8, or carries a NUL character.",
+            "content": {
+              "application/problem+json": {
+                "schema": { "$ref": "#/components/schemas/Problem" }
+              }
+            }
+          },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       },
       "get": {
         "operationId": "accounts.list",
         "summary": "List the operator's accounts.",
-        "parameters": [{ "name": "limit", "in": "query", "schema": { "type": "integer" } }],
+        "parameters": [
+          { "name": "limit", "in": "query", "schema": { "type": "integer" } },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": { "type": "string" },
+            "description": "The next_cursor of the page before. Without it the list starts from the top."
+          }
+        ],
         "responses": {
           "200": {
             "description": "The account roster.",
             "content": {
-              "application/json": { "schema": { "$ref": "#/components/schemas/ListEnvelope" } }
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/Page" },
+                    {
+                      "properties": {
+                        "data": { "items": { "$ref": "#/components/schemas/Account" } }
+                      }
+                    }
+                  ]
+                }
+              }
             }
           },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." }
+          "400": { "$ref": "#/components/responses/InvalidCursor" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "422": { "$ref": "#/components/responses/ValidationFailed" },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -921,14 +1531,29 @@
           "required": false,
           "content": {
             "application/json": {
-              "schema": { "type": "object", "properties": { "reason": { "type": "string" } } }
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": { "reason": { "type": "string" } }
+              }
             }
           }
         },
         "responses": {
-          "200": { "description": "The disable outcome." },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." }
+          "200": {
+            "description": "The disable outcome.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AccountStatusChange" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/InvalidBody" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "422": { "$ref": "#/components/responses/ValidationFailed" },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -948,14 +1573,29 @@
           "required": false,
           "content": {
             "application/json": {
-              "schema": { "type": "object", "properties": { "reason": { "type": "string" } } }
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": { "reason": { "type": "string" } }
+              }
             }
           }
         },
         "responses": {
-          "200": { "description": "The enable outcome." },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." }
+          "200": {
+            "description": "The enable outcome.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AccountStatusChange" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/InvalidBody" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "422": { "$ref": "#/components/responses/ValidationFailed" },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -978,8 +1618,10 @@
               "application/json": { "schema": { "$ref": "#/components/schemas/AccountUsage" } }
             }
           },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Not permitted to read this account." }
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -1001,7 +1643,8 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": ["amount_usd_micros", "reason"],
+                "additionalProperties": false,
+                "required": ["amount_usd_micros", "reason", "ref"],
                 "properties": {
                   "amount_usd_micros": {
                     "type": "integer",
@@ -1011,7 +1654,7 @@
                   "ref": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "Optional caller-supplied idempotency reference. Pins the entry's (kind, ref) key to the originating event so a redelivered call is a no-op. Omitted, a fresh per-call ref is minted."
+                    "description": "Names the event behind the adjustment, such as a payment. It is the idempotency key: a call repeated with it moves the balance once and answers the same, with `applied: false`. Two adjustments of one operator never share it."
                   }
                 }
               }
@@ -1019,10 +1662,18 @@
           }
         },
         "responses": {
-          "200": { "description": "The adjustment outcome." },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." },
-          "404": { "description": "No such account under this operator." },
+          "200": {
+            "description": "The adjustment outcome.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/LedgerAdjustment" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/InvalidBody" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
           "409": {
             "description": "The account is not active (disabled or being closed), so a positive credit is refused atomically — no balance is moved (code account-not-active). Debits and reversals are still accepted; re-enable the account, then retry the credit.",
             "content": {
@@ -1034,7 +1685,8 @@
             "content": {
               "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
             }
-          }
+          },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -1057,6 +1709,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "additionalProperties": false,
                 "required": ["amount_usd_micros", "reason", "ref"],
                 "properties": {
                   "amount_usd_micros": {
@@ -1083,14 +1736,17 @@
               }
             }
           },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." },
+          "400": { "$ref": "#/components/responses/InvalidBody" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
           "422": {
             "description": "The debit was rejected (non-positive amount, cap, reason, or empty ref).",
             "content": {
               "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
             }
-          }
+          },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -1113,6 +1769,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "additionalProperties": false,
                 "required": ["margin_pct"],
                 "properties": {
                   "margin_pct": {
@@ -1127,17 +1784,24 @@
         },
         "responses": {
           "200": {
-            "description": "The override was set; echoes margin_pct and margin_source 'account-override'."
+            "description": "The override was set; echoes margin_pct and margin_source 'account-override'.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AccountMargin" }
+              }
+            }
           },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." },
-          "404": { "description": "No such account under this operator." },
+          "400": { "$ref": "#/components/responses/InvalidBody" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
           "422": {
             "description": "The override was rejected (a negative percentage).",
             "content": {
               "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
             }
-          }
+          },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       },
       "delete": {
@@ -1154,11 +1818,17 @@
         ],
         "responses": {
           "200": {
-            "description": "The override was cleared (or none was present); echoes margin_source 'operator-default'."
+            "description": "The override was cleared (or none was present); echoes margin_source 'operator-default'.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ClearedAccountMargin" }
+              }
+            }
           },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." },
-          "404": { "description": "No such account under this operator." }
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -1180,11 +1850,12 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                   "scopes": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "The data-plane scopes the token carries; an empty or omitted list mints a token with no scopes. Every scope must exist in the instance's scope registry. The core registry values are poe:read, poe:create, account:read, webhooks:read, webhooks:write, and billing:read; an operator may register additional vendor scopes in the registry. An unknown scope is rejected with a 422 problem whose detail lists the registered names.",
+                    "description": "The data-plane scopes the token carries; an empty or omitted list mints a token with no scopes. Every scope must exist in the instance's scope registry. The core registry values are poe:read, poe:create, account:read, webhooks:read, webhooks:write, keys:manage, and billing:read; an operator may register additional vendor scopes in the registry. An unknown scope is rejected with a 422 problem whose detail lists the registered names.",
                     "examples": [["poe:create", "account:read"], ["poe:read"]]
                   },
                   "rate_limit_per_min": {
@@ -1205,14 +1876,17 @@
               "application/json": { "schema": { "$ref": "#/components/schemas/AccountToken" } }
             }
           },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Not permitted to act on this account." },
+          "400": { "$ref": "#/components/responses/InvalidBody" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
           "422": {
             "description": "An unknown scope or invalid input; the problem detail lists the registered scope names.",
             "content": {
               "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
             }
-          }
+          },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -1220,6 +1894,7 @@
       "post": {
         "operationId": "accounts.keys.create",
         "summary": "Create an api key for the account.",
+        "description": "A credential of the account needs the keys:manage scope, and issues nothing broader than itself. The key outlives the credential it was issued with, which `issued_by` names.",
         "parameters": [
           {
             "name": "account_id",
@@ -1234,12 +1909,13 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "additionalProperties": false,
                 "required": ["scopes"],
                 "properties": {
                   "scopes": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "The data-plane scopes the key carries; must be non-empty. Every scope must exist in the instance's scope registry. The core registry values are poe:read, poe:create, account:read, webhooks:read, webhooks:write, and billing:read; an operator may register additional vendor scopes in the registry. An unknown scope is rejected with a 422 problem whose detail lists the registered names.",
+                    "description": "The data-plane scopes the key carries; must be non-empty. Every scope must exist in the instance's scope registry. The core registry values are poe:read, poe:create, account:read, webhooks:read, webhooks:write, keys:manage, and billing:read; an operator may register additional vendor scopes in the registry. An unknown scope is rejected with a 422 problem whose detail lists the registered names.",
                     "examples": [["poe:read", "poe:create"], ["account:read"]]
                   },
                   "rate_limit_per_min": {
@@ -1261,19 +1937,23 @@
               "application/json": { "schema": { "$ref": "#/components/schemas/CreatedKey" } }
             }
           },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Not permitted to act on this account." },
+          "400": { "$ref": "#/components/responses/InvalidBody" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
           "422": {
             "description": "An unknown scope or invalid input; the problem detail lists the registered scope names.",
             "content": {
               "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
             }
-          }
+          },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       },
       "get": {
         "operationId": "accounts.keys.list",
         "summary": "List the account's api keys.",
+        "description": "A credential of the account needs the keys:manage scope. `issued_by` names the credential each key was issued with; it is null for a key older than this record.",
         "parameters": [
           {
             "name": "account_id",
@@ -1281,17 +1961,38 @@
             "required": true,
             "schema": { "type": "string", "format": "uuid" }
           },
-          { "name": "limit", "in": "query", "schema": { "type": "integer" } }
+          { "name": "limit", "in": "query", "schema": { "type": "integer" } },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": { "type": "string" },
+            "description": "The next_cursor of the page before. Without it the list starts from the top."
+          }
         ],
         "responses": {
           "200": {
             "description": "The key listing (metadata only; secrets are never returned).",
             "content": {
-              "application/json": { "schema": { "$ref": "#/components/schemas/ListEnvelope" } }
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/Page" },
+                    {
+                      "properties": {
+                        "data": { "items": { "$ref": "#/components/schemas/Key" } }
+                      }
+                    }
+                  ]
+                }
+              }
             }
           },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Not permitted to read this account." }
+          "400": { "$ref": "#/components/responses/InvalidCursor" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "422": { "$ref": "#/components/responses/ValidationFailed" },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -1299,6 +2000,7 @@
       "post": {
         "operationId": "accounts.keys.revoke",
         "summary": "Revoke an api key.",
+        "description": "A credential of the account needs the keys:manage scope.",
         "parameters": [
           {
             "name": "account_id",
@@ -1314,9 +2016,28 @@
           }
         ],
         "responses": {
-          "200": { "description": "The revoke outcome." },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Not permitted to act on this account." }
+          "200": {
+            "description": "The revoke outcome.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["key_id", "revoked"],
+                  "properties": {
+                    "key_id": { "type": "string", "format": "uuid" },
+                    "revoked": {
+                      "type": "boolean",
+                      "description": "False when the key was revoked already."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -1324,6 +2045,7 @@
       "post": {
         "operationId": "accounts.keys.relabel",
         "summary": "Relabel an api key.",
+        "description": "A credential of the account needs the keys:manage scope.",
         "parameters": [
           {
             "name": "account_id",
@@ -1342,14 +2064,39 @@
           "required": false,
           "content": {
             "application/json": {
-              "schema": { "type": "object", "properties": { "label": { "type": "string" } } }
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": { "label": { "type": "string" } }
+              }
             }
           }
         },
         "responses": {
-          "200": { "description": "The relabel outcome." },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Not permitted to act on this account." }
+          "200": {
+            "description": "The relabel outcome.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["key_id", "relabeled"],
+                  "properties": {
+                    "key_id": { "type": "string", "format": "uuid" },
+                    "relabeled": {
+                      "type": "boolean",
+                      "description": "Always true: a key that the account does not have is a 404."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/InvalidBody" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "422": { "$ref": "#/components/responses/ValidationFailed" },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -1364,24 +2111,43 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "additionalProperties": false,
                 "required": ["label", "address", "network"],
                 "properties": {
                   "label": { "type": "string" },
                   "address": { "type": "string" },
                   "network": { "type": "string", "enum": ["mainnet", "preprod", "preview"] },
                   "scope": { "type": "string", "enum": ["service", "operator", "account"] },
-                  "scope_account_id": { "type": "string", "format": "uuid" }
+                  "scope_account_id": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "The account of the scope `account`. Refused with any other scope."
+                  }
                 }
               }
             }
           }
         },
         "responses": {
-          "201": {
-            "description": "The registered wallet id, whether it was newly created, and the auto-issued grant id."
+          "200": {
+            "description": "The wallet was registered already: its id, `created` false, and the id of its grant.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WalletRegistration" }
+              }
+            }
           },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "The presented credential is not the operator root." },
+          "201": {
+            "description": "The registered wallet id, whether it was newly created, and the auto-issued grant id.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WalletRegistration" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/InvalidBody" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
           "409": {
             "description": "The address is already registered as a wallet by another operator.",
             "content": {
@@ -1393,22 +2159,45 @@
             "content": {
               "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
             }
-          }
+          },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       },
       "get": {
         "operationId": "wallets.list",
         "summary": "List the operator's wallets with UTxO statistics.",
-        "parameters": [{ "name": "limit", "in": "query", "schema": { "type": "integer" } }],
+        "parameters": [
+          { "name": "limit", "in": "query", "schema": { "type": "integer" } },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": { "type": "string" },
+            "description": "The next_cursor of the page before. Without it the list starts from the top."
+          }
+        ],
         "responses": {
           "200": {
             "description": "The wallet roster.",
             "content": {
-              "application/json": { "schema": { "$ref": "#/components/schemas/ListEnvelope" } }
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/Page" },
+                    {
+                      "properties": {
+                        "data": { "items": { "$ref": "#/components/schemas/Wallet" } }
+                      }
+                    }
+                  ]
+                }
+              }
             }
           },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." }
+          "400": { "$ref": "#/components/responses/InvalidCursor" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "422": { "$ref": "#/components/responses/ValidationFailed" },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -1417,7 +2206,15 @@
         "operationId": "wallets.operatorBalance",
         "summary": "The operator's live on-chain ADA balance per signing wallet.",
         "description": "A LIVE chain read backing an explicit operator refresh: for every Cardano signing wallet the operator administers, the total lovelace across its address's UTxOs read from Koios, alongside the database roster. Degrades gracefully: a deployment with no chain seam reports chain_configured false; an unreachable provider lands as a per-wallet balance_error while every other wallet still serves.",
-        "parameters": [{ "name": "limit", "in": "query", "schema": { "type": "integer" } }],
+        "parameters": [
+          { "name": "limit", "in": "query", "schema": { "type": "integer" } },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": { "type": "string" },
+            "description": "The next_cursor of the page before. Without it the list starts from the top."
+          }
+        ],
         "responses": {
           "200": {
             "description": "The live per-wallet ADA position.",
@@ -1427,8 +2224,11 @@
               }
             }
           },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." }
+          "400": { "$ref": "#/components/responses/InvalidCursor" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "422": { "$ref": "#/components/responses/ValidationFailed" },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -1448,14 +2248,29 @@
           "required": false,
           "content": {
             "application/json": {
-              "schema": { "type": "object", "properties": { "reason": { "type": "string" } } }
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": { "reason": { "type": "string" } }
+              }
             }
           }
         },
         "responses": {
-          "200": { "description": "The drain outcome." },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." }
+          "200": {
+            "description": "The drain outcome.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WalletStatusChange" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/InvalidBody" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "422": { "$ref": "#/components/responses/ValidationFailed" },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -1475,14 +2290,29 @@
           "required": false,
           "content": {
             "application/json": {
-              "schema": { "type": "object", "properties": { "reason": { "type": "string" } } }
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": { "reason": { "type": "string" } }
+              }
             }
           }
         },
         "responses": {
-          "200": { "description": "The reactivate outcome." },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." }
+          "200": {
+            "description": "The reactivate outcome.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WalletStatusChange" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/InvalidBody" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "422": { "$ref": "#/components/responses/ValidationFailed" },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -1505,26 +2335,48 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "additionalProperties": false,
                 "required": ["scope"],
                 "properties": {
                   "scope": { "type": "string", "enum": ["service", "operator", "account"] },
-                  "account_id": { "type": "string", "format": "uuid" }
+                  "account_id": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "The account of the scope `account`. Refused with any other scope."
+                  }
                 }
               }
             }
           }
         },
         "responses": {
-          "201": { "description": "The grant id and whether it was newly issued." },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." },
-          "404": { "description": "No wallet (or account) the operator administers matches." },
+          "200": {
+            "description": "The scope was granted already: the id of its grant, and `issued` false.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WalletGrant" }
+              }
+            }
+          },
+          "201": {
+            "description": "The grant id and whether it was newly issued.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WalletGrant" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/InvalidBody" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
           "422": {
             "description": "An invalid scope or missing account_id.",
             "content": {
               "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
             }
-          }
+          },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -1548,10 +2400,18 @@
           }
         ],
         "responses": {
-          "200": { "description": "The revoke outcome." },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." },
-          "404": { "description": "No grant on a wallet the operator administers matches." }
+          "200": {
+            "description": "The revoke outcome.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/RevokedWalletGrant" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -1559,13 +2419,14 @@
       "post": {
         "operationId": "storage.sources.register",
         "summary": "Register a storage funding source from a keyring Arweave entry.",
-        "description": "Requires the operator root credential. Registration binds a shared-keyring Arweave key to an owning operator, so it is an instance-administrator action: an ordinary operator token must not claim a key it merely shares custody of. A funding source is a global identity: one row per (backend, arweave_address), the credit pool attached to one address at one provider. `address` must be a verified Arweave address the instance physically holds a signing key for (derived from the JWK at keyring unlock), so a row is never written for an address no signer can back. The optional `scope` is the draw grant the registration confers (defaults to the instance's configured default storage scope): `service` (every account may draw it), `operator` (the registrar only), or `account` (a named account the registrar owns, requiring `scope_account_id`). The resolved grant is auto-issued; a `service` scope converges on the backend's existing live service grant if one exists. Grants on an already-owned source stay operator-manageable.",
+        "description": "Requires the operator root credential. Registration binds a shared-keyring Arweave key to an owning operator, so it is an instance-administrator action: an ordinary operator token must not claim a key it merely shares custody of. A funding source is a global identity: one row per (backend, arweave_address), the credit pool attached to one address at one provider. `address` must be a verified Arweave address the instance physically holds a signing key for (derived from the JWK at keyring unlock), so a row is never written for an address no signer can back. The optional `scope` is the draw grant the registration confers (defaults to the instance's configured default storage scope): `service` (every account may draw it), `operator` (the registrar only), or `account` (a named account the registrar owns, requiring `scope_account_id`). The resolved grant is auto-issued, unless another source of the operator serves that scope: then the source is registered without a grant, `grant_id` is null and `serving_source_id` names the other source, whose grants `transfer` moves here. Grants on an already-owned source stay operator-manageable.",
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "type": "object",
+                "additionalProperties": false,
                 "required": ["label", "backend", "address"],
                 "properties": {
                   "label": { "type": "string" },
@@ -1575,18 +2436,36 @@
                     "description": "A verified Arweave address the instance holds a signing key for."
                   },
                   "scope": { "type": "string", "enum": ["service", "operator", "account"] },
-                  "scope_account_id": { "type": "string", "format": "uuid" }
+                  "scope_account_id": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "The account of the scope `account`. Refused with any other scope."
+                  }
                 }
               }
             }
           }
         },
         "responses": {
-          "201": {
-            "description": "The registered source id, whether it was newly created, and the auto-issued grant id."
+          "200": {
+            "description": "The source was registered already: the fields of a new one, with `created` false.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/FundingSourceRegistration" }
+              }
+            }
           },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "The presented credential is not the operator root." },
+          "201": {
+            "description": "The registered `source_id`, whether it was newly `created`, the auto-issued `grant_id` (null when none was issued), and `serving_source_id`, the source from which uploads of the scope draw (null when the registered source is draining or retired).",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/FundingSourceRegistration" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/InvalidBody" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
           "409": {
             "description": "The address is already registered as a funding source by another operator.",
             "content": {
@@ -1598,22 +2477,45 @@
             "content": {
               "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
             }
-          }
+          },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       },
       "get": {
         "operationId": "storage.sources.list",
         "summary": "List the operator's funding sources with cached credit diagnostics.",
-        "parameters": [{ "name": "limit", "in": "query", "schema": { "type": "integer" } }],
+        "parameters": [
+          { "name": "limit", "in": "query", "schema": { "type": "integer" } },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": { "type": "string" },
+            "description": "The next_cursor of the page before. Without it the list starts from the top."
+          }
+        ],
         "responses": {
           "200": {
             "description": "The funding-source roster.",
             "content": {
-              "application/json": { "schema": { "$ref": "#/components/schemas/ListEnvelope" } }
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/Page" },
+                    {
+                      "properties": {
+                        "data": { "items": { "$ref": "#/components/schemas/FundingSource" } }
+                      }
+                    }
+                  ]
+                }
+              }
             }
           },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." }
+          "400": { "$ref": "#/components/responses/InvalidCursor" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "422": { "$ref": "#/components/responses/ValidationFailed" },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -1621,7 +2523,7 @@
       "post": {
         "operationId": "storage.sources.drain",
         "summary": "Transition a funding source from active to draining.",
-        "description": "A draining source takes no new charges; an in-flight upload settles by source id and is never stranded.",
+        "description": "A draining source takes no new charges; an in-flight upload settles by source id and is never stranded. A source with live grants cannot be drained: transfer them to another source first, or revoke them.",
         "parameters": [
           {
             "name": "source_id",
@@ -1634,23 +2536,43 @@
           "required": false,
           "content": {
             "application/json": {
-              "schema": { "type": "object", "properties": { "reason": { "type": "string" } } }
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": { "reason": { "type": "string" } }
+              }
             }
           }
         },
         "responses": {
-          "200": { "description": "The drain outcome." },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." },
-          "404": { "description": "No source the operator owns matches." }
+          "200": {
+            "description": "The drain outcome.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/FundingSourceStatusChange" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/InvalidBody" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": {
+            "description": "The source has live grants (code source-in-use).",
+            "content": {
+              "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
+            }
+          },
+          "422": { "$ref": "#/components/responses/ValidationFailed" },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
-    "/storage/sources/{source_id}/grants": {
+    "/storage/sources/{source_id}/transfer": {
       "post": {
-        "operationId": "storage.sources.grants.issue",
-        "summary": "Issue a draw grant on a funding source.",
-        "description": "Only the source's owner may grant on it. The `scope` is `service` (every account may draw it), `operator` (the registrar), or `account` (a named account the registrar owns, requiring `account_id`). Issuing is idempotent per scope subject.",
+        "operationId": "storage.sources.transfer",
+        "summary": "Move the uploads that draw from a funding source to another one.",
+        "description": "Moves every live grant of the source to `to_source_id` in one step, so no upload is refused meanwhile. A grant keeps its id. Both sources belong to the operator and to the same backend, and the one to transfer to is active. In-flight uploads settle by the source they were charged to.",
         "parameters": [
           {
             "name": "source_id",
@@ -1665,26 +2587,109 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "additionalProperties": false,
+                "required": ["to_source_id"],
+                "properties": { "to_source_id": { "type": "string", "format": "uuid" } }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The two source ids and `grants`, how many live grants were moved.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/FundingSourceTransfer" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/InvalidBody" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": {
+            "description": "The source to transfer to is draining or retired (code source-not-active).",
+            "content": {
+              "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
+            }
+          },
+          "422": {
+            "description": "The two sources are the same, or belong to different backends.",
+            "content": {
+              "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
+            }
+          },
+          "default": { "$ref": "#/components/responses/Problem" }
+        }
+      }
+    },
+    "/storage/sources/{source_id}/grants": {
+      "post": {
+        "operationId": "storage.sources.grants.issue",
+        "summary": "Issue a draw grant on a funding source.",
+        "description": "Only the source's owner may grant on it. The `scope` is `service` (every account may draw it), `operator` (the registrar), or `account` (a named account the registrar owns, requiring `account_id`). Issuing is idempotent. A backend has one source per scope subject, so a scope that another source serves is a conflict: `transfer` moves it.",
+        "parameters": [
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string", "format": "uuid" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
                 "required": ["scope"],
                 "properties": {
                   "scope": { "type": "string", "enum": ["service", "operator", "account"] },
-                  "account_id": { "type": "string", "format": "uuid" }
+                  "account_id": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "The account of the scope `account`. Refused with any other scope."
+                  }
                 }
               }
             }
           }
         },
         "responses": {
-          "201": { "description": "The grant id and whether it was newly issued." },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." },
-          "404": { "description": "No source (or account) the operator owns matches." },
+          "200": {
+            "description": "The scope was granted already: the id of its grant, and `issued` false.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/FundingSourceGrant" }
+              }
+            }
+          },
+          "201": {
+            "description": "The grant id and whether it was newly issued.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/FundingSourceGrant" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/InvalidBody" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": {
+            "description": "Another source serves the scope (code grant-held-by-another-source, or address-already-registered when it is another operator's), or this one is draining or retired (code source-not-active).",
+            "content": {
+              "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
+            }
+          },
           "422": {
             "description": "An invalid scope or missing account_id.",
             "content": {
               "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
             }
-          }
+          },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -1708,10 +2713,18 @@
           }
         ],
         "responses": {
-          "200": { "description": "The revoke outcome." },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." },
-          "404": { "description": "No grant on a source the operator owns matches." }
+          "200": {
+            "description": "The revoke outcome.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/RevokedFundingSourceGrant" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -1719,7 +2732,7 @@
       "get": {
         "operationId": "storage.funding",
         "summary": "Aggregate funding status across the operator's sources.",
-        "description": "Rolls up the cached believed winc and provider-reported fundable bytes across every source the operator owns, with a stale-source count. Reads cached rows only; makes no provider call.",
+        "description": "Rolls up the cached believed winc and the bytes it pays for across every source the operator owns, with a stale-source count. Reads cached rows only; makes no provider call.",
         "responses": {
           "200": {
             "description": "The aggregate funding status.",
@@ -1727,8 +2740,9 @@
               "application/json": { "schema": { "$ref": "#/components/schemas/FundingStatus" } }
             }
           },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." }
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -1746,8 +2760,9 @@
               }
             }
           },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." }
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -1762,6 +2777,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "additionalProperties": false,
                 "required": ["ar_amount_winston", "idempotency_key"],
                 "properties": {
                   "ar_amount_winston": {
@@ -1797,12 +2813,19 @@
               "application/json": { "schema": { "$ref": "#/components/schemas/StorageTopUp" } }
             }
           },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." },
-          "404": { "description": "No active source the operator owns matches." },
+          "400": { "$ref": "#/components/responses/InvalidBody" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
           "422": {
-            "description": "Validation failed: malformed amount, missing or blank idempotency_key, an idempotency_key reused with a different source or amount, insufficient wallet balance, no payment service on this backend (turbo-not-active), or no active funding source (no-funding-source)."
-          }
+            "description": "Validation failed: malformed amount, missing or blank idempotency_key, an idempotency_key reused with a different source or amount, insufficient wallet balance, no payment service on this backend (turbo-not-active), or no active funding source (no-funding-source).",
+            "content": {
+              "application/problem+json": {
+                "schema": { "$ref": "#/components/schemas/Problem" }
+              }
+            }
+          },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -1817,17 +2840,37 @@
             "in": "query",
             "required": false,
             "schema": { "type": "integer", "minimum": 1, "maximum": 500 }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": { "type": "string" },
+            "description": "The next_cursor of the page before. Without it the list starts from the top."
           }
         ],
         "responses": {
           "200": {
             "description": "The conversion journal page.",
             "content": {
-              "application/json": { "schema": { "$ref": "#/components/schemas/ListEnvelope" } }
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/Page" },
+                    {
+                      "properties": {
+                        "data": { "items": { "$ref": "#/components/schemas/StorageTopUp" } }
+                      }
+                    }
+                  ]
+                }
+              }
             }
           },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." }
+          "400": { "$ref": "#/components/responses/InvalidCursor" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "422": { "$ref": "#/components/responses/ValidationFailed" },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -1835,7 +2878,7 @@
       "post": {
         "operationId": "storage.topUps.register",
         "summary": "Retry an unfinished top-up forward.",
-        "description": "Re-broadcasts the persisted, byte-identical transfer when its broadcast is unconfirmed, then re-registers the same transaction id with the payment service. Never re-signs (a re-sign would mint a second transfer and move the funds twice). Idempotent for an already-registered top-up.",
+        "description": "Takes an unfinished top-up forward now instead of with the next reconcile pass, and looks at an expired one again: broadcasts the persisted, byte-identical transfer when the network does not know it, then re-registers the same transaction id with the payment service. Never re-signs (a re-sign would mint a second transfer and move the funds twice). Idempotent for an already-registered top-up.",
         "parameters": [
           {
             "name": "topup_id",
@@ -1851,12 +2894,121 @@
               "application/json": { "schema": { "$ref": "#/components/schemas/StorageTopUp" } }
             }
           },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." },
-          "404": { "description": "No top-up against a source the operator owns matches." },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
           "422": {
-            "description": "The deployment has no payment service to register with (turbo-not-active / storage-not-configured)."
+            "description": "The deployment has no payment service to register with (turbo-not-active / storage-not-configured).",
+            "content": {
+              "application/problem+json": {
+                "schema": { "$ref": "#/components/schemas/Problem" }
+              }
+            }
+          },
+          "default": { "$ref": "#/components/responses/Problem" }
+        }
+      }
+    },
+    "/storage/uploads/unsettled": {
+      "get": {
+        "operationId": "storage.uploads.unsettled",
+        "summary": "List the uploads that are neither stored nor given up on.",
+        "description": "The unsettled uploads of the operator's accounts, oldest first: those being sent right now, those waiting for the next send, and those of which the provider cannot say whether it holds them. What the account is charged for each is held until it is settled.",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, clamped to 1..=500.",
+            "schema": { "type": "integer" }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": { "type": "string" },
+            "description": "The next_cursor of the page before. Without it the list starts from the top."
           }
+        ],
+        "responses": {
+          "200": {
+            "description": "The unsettled uploads.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/Page" },
+                    {
+                      "properties": {
+                        "data": { "items": { "$ref": "#/components/schemas/UnsettledUpload" } }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/InvalidCursor" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "422": { "$ref": "#/components/responses/ValidationFailed" },
+          "default": { "$ref": "#/components/responses/Problem" }
+        }
+      }
+    },
+    "/storage/uploads/{attempt_id}/close": {
+      "post": {
+        "operationId": "storage.uploads.close",
+        "summary": "End an unsettled upload and return what was held for it.",
+        "description": "Releases the upload with the reason `closed_by_operator`: the held amount goes back to the account, which is told by a `storage_upload_failed` event, and the content is not sent again. If the provider has stored it after all, it stays stored at the operator's expense.",
+        "parameters": [
+          {
+            "name": "attempt_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string", "format": "uuid" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": { "reason": { "type": "string" } }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The upload is closed: attempt_id, returned_usd_micros.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["attempt_id", "returned_usd_micros"],
+                  "properties": {
+                    "attempt_id": { "type": "string", "format": "uuid" },
+                    "returned_usd_micros": {
+                      "type": "integer",
+                      "description": "What went back to the account."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/InvalidBody" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": {
+            "description": "The content is being sent right now, or the upload is not unsettled (code upload-not-closable).",
+            "content": {
+              "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
+            }
+          },
+          "422": { "$ref": "#/components/responses/ValidationFailed" },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -1877,11 +3029,125 @@
           "200": {
             "description": "The per-day provider usage rows (newest first).",
             "content": {
-              "application/json": { "schema": { "$ref": "#/components/schemas/ListEnvelope" } }
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/ListEnvelope" },
+                    {
+                      "properties": {
+                        "data": { "items": { "$ref": "#/components/schemas/ProviderUsage" } }
+                      }
+                    }
+                  ]
+                }
+              }
             }
           },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." }
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "422": { "$ref": "#/components/responses/ValidationFailed" },
+          "default": { "$ref": "#/components/responses/Problem" }
+        }
+      }
+    },
+    "/chain/transactions/stuck": {
+      "get": {
+        "operationId": "chain.transactions.stuck",
+        "summary": "List the transactions that are not getting on chain.",
+        "description": "The transactions of the operator's wallets that are not on chain and show no sign of getting there, oldest first. `status` is `stuck` for one that was sent and has been waiting past the alert threshold, and `recorded` for one that could not be sent for ten minutes. `kind` is `publish`, `replacement` or `split`; a split moves a wallet's own funds and has no `poe_id`. A listed transaction may still land.",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, clamped to 1..=500.",
+            "schema": { "type": "integer" }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": { "type": "string" },
+            "description": "The next_cursor of the page before. Without it the list starts from the top."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The stuck transactions.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/Page" },
+                    {
+                      "properties": {
+                        "data": { "items": { "$ref": "#/components/schemas/StuckTransaction" } }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/InvalidCursor" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "422": { "$ref": "#/components/responses/ValidationFailed" },
+          "default": { "$ref": "#/components/responses/Problem" }
+        }
+      }
+    },
+    "/chain/transactions/{attempt_id}/replace": {
+      "post": {
+        "operationId": "chain.transactions.replace",
+        "summary": "Publish a stuck transaction's record by another transaction.",
+        "description": "Enqueues a new transaction with the same record that spends an input of the stuck one, so that at most one of the two can land. The record is published whichever it is; no money moves and nothing is refunded. The replacement needs one more free output of the same wallet and waits until there is one. If it cannot be made, the record goes back to the stuck transaction, which can be replaced again.",
+        "parameters": [
+          {
+            "name": "attempt_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string", "format": "uuid" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": { "reason": { "type": "string" } }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "The replacement is enqueued: attempt_id, poe_id, replacement_pending.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["attempt_id", "poe_id", "replacement_pending"],
+                  "properties": {
+                    "attempt_id": { "type": "string", "format": "uuid" },
+                    "poe_id": { "type": "string" },
+                    "replacement_pending": { "type": "boolean" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/InvalidBody" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": {
+            "description": "The transaction is not stuck, is being replaced already, or publishes no record (code transaction-not-replaceable).",
+            "content": {
+              "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
+            }
+          },
+          "422": { "$ref": "#/components/responses/ValidationFailed" },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -1897,8 +3163,9 @@
               "application/json": { "schema": { "$ref": "#/components/schemas/FxSnapshot" } }
             }
           },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." }
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -1906,17 +3173,39 @@
       "get": {
         "operationId": "webhooks.health",
         "summary": "The webhook health summary across the operator's subscriptions.",
-        "description": "Per-endpoint health for the operator's own firehose subscriptions and the account-scoped subscriptions under accounts the operator owns: dead and pending delivery counts, the oldest pending instants, the auto-disable accumulator, and the last success. Endpoints sort worst-first. Reads the live health view; attempts no delivery.",
-        "parameters": [{ "name": "limit", "in": "query", "schema": { "type": "integer" } }],
+        "description": "Per-endpoint health for the operator's own firehose subscriptions and the account-scoped subscriptions under accounts the operator owns: dead and pending delivery counts, the oldest pending instants, the auto-disable accumulator, and the last success. Newest endpoint first. Attempts no delivery.",
+        "parameters": [
+          { "name": "limit", "in": "query", "schema": { "type": "integer" } },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": { "type": "string" },
+            "description": "The next_cursor of the page before. Without it the list starts from the top."
+          }
+        ],
         "responses": {
           "200": {
-            "description": "The webhook health summary (worst-first).",
+            "description": "The webhook health summary.",
             "content": {
-              "application/json": { "schema": { "$ref": "#/components/schemas/ListEnvelope" } }
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/Page" },
+                    {
+                      "properties": {
+                        "data": { "items": { "$ref": "#/components/schemas/WebhookHealth" } }
+                      }
+                    }
+                  ]
+                }
+              }
             }
           },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." }
+          "400": { "$ref": "#/components/responses/InvalidCursor" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "422": { "$ref": "#/components/responses/ValidationFailed" },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -1924,7 +3213,7 @@
       "post": {
         "operationId": "webhooks.create",
         "summary": "Register an operator firehose subscription.",
-        "description": "Registers a delivery target that receives every event under the operator: the events of every account it owns plus its operator-plane-only subjects (storage funding refunds). The URL is validated through the SSRF guard. A signing secret is minted and returned exactly once; it is encrypted at rest and never returned again (later reads carry only its fingerprint). A subscription receives exactly the events fanned out after it is created; there is no backfill. Requires operator authority.",
+        "description": "Registers a delivery target that receives every event under the operator: the events of every account it owns plus its operator-plane-only subjects (storage funding refunds). The URL is validated through the SSRF guard. A signing secret is minted and returned exactly once; it is encrypted at rest and never returned again (later reads carry only its fingerprint). A subscription receives exactly the events fanned out after it is created; there is no backfill. An operator has room for 20 subscriptions. Requires operator authority.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1942,11 +3231,24 @@
               }
             }
           },
-          "400": { "description": "Malformed request body." },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." },
+          "400": {
+            "description": "Malformed request body.",
+            "content": {
+              "application/problem+json": {
+                "schema": { "$ref": "#/components/schemas/Problem" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": {
+            "description": "The operator has as many subscriptions as it may have (`too-many-webhooks`).",
+            "content": {
+              "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
+            }
+          },
           "422": {
-            "description": "The URL was rejected by the SSRF guard, or an event filter names an unknown wire event type.",
+            "description": "The URL was rejected by the SSRF guard, the URL or the label is too long, or an event filter names an unknown wire event type.",
             "content": {
               "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
             }
@@ -1956,7 +3258,8 @@
             "content": {
               "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
             }
-          }
+          },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       },
       "get": {
@@ -1967,17 +3270,29 @@
           "200": {
             "description": "The operator's firehose subscriptions.",
             "content": {
-              "application/json": { "schema": { "$ref": "#/components/schemas/ListEnvelope" } }
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/ListEnvelope" },
+                    {
+                      "properties": {
+                        "data": { "items": { "$ref": "#/components/schemas/WebhookEndpoint" } }
+                      }
+                    }
+                  ]
+                }
+              }
             }
           },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
           "503": {
             "description": "Webhook subscriptions are not enabled on this deployment.",
             "content": {
               "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
             }
-          }
+          },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -2002,20 +3317,16 @@
               "application/json": { "schema": { "$ref": "#/components/schemas/WebhookEndpoint" } }
             }
           },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." },
-          "404": {
-            "description": "No such firehose subscription for this operator.",
-            "content": {
-              "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
-            }
-          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
           "503": {
             "description": "Webhook subscriptions are not enabled on this deployment.",
             "content": {
               "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
             }
-          }
+          },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       },
       "patch": {
@@ -2035,15 +3346,17 @@
               "application/json": { "schema": { "$ref": "#/components/schemas/WebhookEndpoint" } }
             }
           },
-          "400": { "description": "Malformed request body." },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." },
-          "404": {
-            "description": "No such firehose subscription for this operator.",
+          "400": {
+            "description": "Malformed request body.",
             "content": {
-              "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
+              "application/problem+json": {
+                "schema": { "$ref": "#/components/schemas/Problem" }
+              }
             }
           },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
           "422": {
             "description": "An invalid status, an unknown wire event type, or an SSRF-rejected URL.",
             "content": {
@@ -2055,7 +3368,8 @@
             "content": {
               "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
             }
-          }
+          },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       },
       "delete": {
@@ -2064,20 +3378,16 @@
         "description": "Soft-deletes the firehose subscription owned by the operator; it stops matching fan-out immediately. Returns 204 on a delete that took effect, 404 if no such row exists for the operator (including an already-deleted one). Requires operator authority.",
         "responses": {
           "204": { "description": "The firehose subscription was deleted." },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." },
-          "404": {
-            "description": "No such firehose subscription for this operator.",
-            "content": {
-              "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
-            }
-          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
           "503": {
             "description": "Webhook subscriptions are not enabled on this deployment.",
             "content": {
               "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
             }
-          }
+          },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -2104,20 +3414,16 @@
               }
             }
           },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." },
-          "404": {
-            "description": "No such firehose subscription for this operator.",
-            "content": {
-              "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
-            }
-          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
           "503": {
             "description": "Webhook subscriptions are not enabled on this deployment.",
             "content": {
               "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
             }
-          }
+          },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -2142,12 +3448,14 @@
               "application/json": { "schema": { "$ref": "#/components/schemas/WebhookEndpoint" } }
             }
           },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
           "404": {
             "description": "No open rotation window, or no such firehose subscription for this operator.",
             "content": {
-              "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
+              "application/problem+json": {
+                "schema": { "$ref": "#/components/schemas/Problem" }
+              }
             }
           },
           "503": {
@@ -2155,7 +3463,8 @@
             "content": {
               "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
             }
-          }
+          },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -2172,36 +3481,57 @@
       "get": {
         "operationId": "webhooks.deliveries.list",
         "summary": "List a firehose subscription's deliveries (the dead-letter view).",
-        "description": "Returns the subscription's deliveries newest first, in every state (pending, delivered, failed). A failed delivery is the dead-letter: it exhausted its attempts and was skipped, leaving a visible seq gap the receiver can detect and the operator can redrive. The endpoint is the ownership gate: a foreign, soft-deleted, or absent subscription returns 404 identically. Requires operator authority.",
+        "description": "Returns the subscription's deliveries newest first, in every state (pending, delivered, failed) or in the one that `state` names. A failed delivery is the dead-letter: it exhausted its attempts and was skipped, leaving a visible seq gap the receiver can detect and the operator can redrive. The endpoint is the ownership gate: a foreign, soft-deleted, or absent subscription returns 404 identically. Requires operator authority.",
         "parameters": [
           {
             "name": "limit",
             "in": "query",
             "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 },
             "description": "The page size, clamped to [1, 200]."
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": { "type": "string" },
+            "description": "The next_cursor of the page before. Without it the list starts from the top."
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "schema": { "type": "string", "enum": ["pending", "delivered", "failed"] },
+            "description": "Only the deliveries in this state. Without it, all of them."
           }
         ],
         "responses": {
           "200": {
             "description": "The subscription's deliveries, newest first.",
             "content": {
-              "application/json": { "schema": { "$ref": "#/components/schemas/ListEnvelope" } }
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/Page" },
+                    {
+                      "properties": {
+                        "data": { "items": { "$ref": "#/components/schemas/WebhookDelivery" } }
+                      }
+                    }
+                  ]
+                }
+              }
             }
           },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." },
-          "404": {
-            "description": "No such firehose subscription for this operator.",
-            "content": {
-              "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
-            }
-          },
+          "400": { "$ref": "#/components/responses/InvalidCursor" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "422": { "$ref": "#/components/responses/ValidationFailed" },
           "503": {
             "description": "Webhook subscriptions are not enabled on this deployment.",
             "content": {
               "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
             }
-          }
+          },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -2227,15 +3557,24 @@
         "summary": "Redrive a failed firehose delivery.",
         "description": "Re-arms a failed (dead-letter) delivery: state returns to pending and it becomes immediately due, while attempts is left intact so the prior failures stand and the redelivery reuses the same Webhook-Id and body. A delivery not under an owned endpoint is 404; one that exists but is not failed is 422. Re-enabling a disabled endpoint (PATCH to active) is a separate step. Requires operator authority.",
         "responses": {
-          "200": { "description": "The delivery was re-armed to pending." },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." },
-          "404": {
-            "description": "No such delivery under an owned firehose subscription.",
+          "200": {
+            "description": "The delivery was re-armed to pending.",
             "content": {
-              "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["id", "state"],
+                  "properties": {
+                    "id": { "type": "string", "format": "uuid" },
+                    "state": { "type": "string", "const": "pending" }
+                  }
+                }
+              }
             }
           },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
           "422": {
             "description": "The delivery exists but is not failed (still pending or already delivered).",
             "content": {
@@ -2247,7 +3586,8 @@
             "content": {
               "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
             }
-          }
+          },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     },
@@ -2264,17 +3604,43 @@
           { "name": "action", "in": "query", "schema": { "type": "string" } },
           { "name": "target_type", "in": "query", "schema": { "type": "string" } },
           { "name": "target_id", "in": "query", "schema": { "type": "string" } },
-          { "name": "limit", "in": "query", "schema": { "type": "integer" } }
+          {
+            "name": "credential_id",
+            "in": "query",
+            "description": "Only what was done with this credential.",
+            "schema": { "type": "string", "format": "uuid" }
+          },
+          { "name": "limit", "in": "query", "schema": { "type": "integer" } },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": { "type": "string" },
+            "description": "The next_cursor of the page before. Without it the list starts from the top."
+          }
         ],
         "responses": {
           "200": {
             "description": "The audit log page (newest first).",
             "content": {
-              "application/json": { "schema": { "$ref": "#/components/schemas/ListEnvelope" } }
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/Page" },
+                    {
+                      "properties": {
+                        "data": { "items": { "$ref": "#/components/schemas/AuditRecord" } }
+                      }
+                    }
+                  ]
+                }
+              }
             }
           },
-          "401": { "description": "Missing or invalid credential." },
-          "403": { "description": "Operator authority required." }
+          "400": { "$ref": "#/components/responses/InvalidCursor" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "422": { "$ref": "#/components/responses/ValidationFailed" },
+          "default": { "$ref": "#/components/responses/Problem" }
         }
       }
     }

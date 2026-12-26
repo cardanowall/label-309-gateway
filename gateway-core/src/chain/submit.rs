@@ -31,18 +31,17 @@
 //! 429) releases the UTxO lease and returns [`JobOutcome::Defer`], which does NOT
 //! consume a retry attempt. The terminal arms (a pre-broadcast build failure at
 //! the final attempt, an over-budget record at any attempt, a malformed or
-//! non-conflicting replacement, or a deterministic node reject whose own
-//! transaction a fresh lookup proves absent from chain — on a resume
-//! re-broadcast additionally corroborated by the attempt outliving the
-//! indexer-lag horizon) flip the record to
+//! non-conflicting replacement, or a node refusing the very first copy of a
+//! transaction once too often) flip the record to
 //! `permanent_failure` and write the single refund intent. A transient or
-//! ambiguous broadcast failure is NOT terminal: once the attempt is recorded the
-//! spend is durable, so the broadcast is retried and then left in-flight for the
-//! confirm authority, which abandons it only on a settlement-deep conflicting
-//! spend. The transaction carries no validity interval, so it can land at any
+//! ambiguous broadcast failure is NOT terminal: a copy may have reached a node, so
+//! the broadcast is retried, and from then on even a refusal proves nothing. The
+//! transaction is the confirm authority's, which abandons it only on a
+//! settlement-deep conflicting spend. The transaction carries no validity interval, so it can land at any
 //! later block and is never refunded merely for failing to broadcast.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use pallas_primitives::conway::Tx as ConwayTx;
 use pallas_primitives::Fragment;
@@ -51,12 +50,16 @@ use uuid::Uuid;
 
 use crate::chain::attempt::{self, AttemptInput, AttemptKind, AttemptOutput, NewAttempt};
 use crate::chain::confirm::{record_permanent_failure, RefundReason, CONFIRM_QUEUE};
-use crate::chain::gateway::{is_deterministic_node_reject, TxPresence};
+use crate::chain::gateway::is_deterministic_node_reject;
+use crate::error::violates_constraint;
 use crate::runtime::enqueue::{enqueue_dedupe, EnqueueOptions};
+use crate::runtime::locks::AdvisoryLock;
 use crate::runtime::{Backoff, JobContext, JobHandler, JobOutcome};
 use crate::wallet::grant::{authorize_spend, AuthorizedWallet, SpendPrincipal};
 use crate::wallet::keyring::UnlockedKeyring;
-use crate::wallet::pool::{pick_wallet, record_submission, try_lock_wallet};
+use crate::wallet::pool::{
+    record_submission, spendable_wallets, try_lock_wallet, try_lock_wallet_with_deadline,
+};
 use crate::wallet::utxo::{self, ChangeOutput, SpentInput, UtxoLease, UtxoRef};
 use crate::{Error, Result};
 
@@ -71,45 +74,43 @@ pub const SUBMIT_MAX_ATTEMPTS: i32 = 5;
 /// The fixed delay between submit retries.
 pub const SUBMIT_BACKOFF_SECS: u32 = 30;
 
-/// How old a recorded attempt must be before a deterministic-reject
-/// RE-broadcast may trust an AFFIRMATIVE provider absence enough to abandon and
-/// refund.
+/// How old a split that was never seen to land must be for a refusal to end it.
 ///
-/// On a resume, absence has a second innocent explanation the reject cannot
-/// rule out: the earlier "failed" broadcast reached a relay and the transaction
-/// confirmed, but the provider's INDEXER (db-sync sitting behind the very node
-/// that rejected the re-broadcast) has not indexed that block yet, so a status
-/// lookup still answers "no record" — the same answer a truly-dead transaction
-/// gives. A self-landed transaction cannot have entered a block before its
-/// attempt row existed (record-before-broadcast), so once the row has outlived
-/// this horizon and a fresh lookup STILL affirms absence, the absence is
-/// corroborated: a landed transaction would have been indexed by now.
-///
-/// Thirty minutes dominates realistic indexer lag (seconds normally, minutes
-/// under load) with a wide margin. It is deliberately its own constant rather
-/// than riding the mempool alert / proof-of-death horizons: those tune operator
-/// ALERTING and may be re-tuned freely, while this bounds an irreversible
-/// refund. Liveness does not depend on the in-job retries finishing inside the
-/// horizon: the chain-recovery sweep keeps re-enqueuing a stranded recorded
-/// attempt every pass, so the abandon-and-refund fires on the first
-/// re-broadcast past the horizon. The residual assumption is an indexer no more
-/// than ~30 minutes stale; an operator running a resyncing (hours-stale)
-/// indexer must drain it from rotation — the forward scan's non-advancing
-/// frontier surfaces such an instance quickly.
-pub const INDEXER_ABSENCE_HORIZON: std::time::Duration = std::time::Duration::from_secs(1800);
+/// Until then the node may be refusing it because it has an earlier copy. After it that is
+/// still possible, but no harm: a split carries no record and no money, its sources are
+/// checked against the chain before anything spends them again, and if it lands after all
+/// its outputs come in with the next listing of the wallet.
+pub const SPLIT_GIVE_UP_AFTER: chrono::Duration = chrono::Duration::minutes(30);
 
-/// Whether an attempt has outlived [`INDEXER_ABSENCE_HORIZON`].
+/// How long a record waits after each transaction of it the node refused before it is
+/// built again on other inputs. The refusal after the last wait is refunded.
 ///
-/// `created_at` is the record-before-broadcast insert instant, which strictly
-/// precedes the first possible wire contact of the bytes, so it is a safe lower
-/// bound on the earliest block the transaction could have entered. A clock
-/// anomaly that makes the age negative reads as NOT elapsed — the fail-safe
-/// direction (defer, never refund).
-fn absence_horizon_elapsed(created_at: chrono::DateTime<chrono::Utc>) -> bool {
-    (chrono::Utc::now() - created_at)
-        .to_std()
-        .is_ok_and(|age| age >= INDEXER_ABSENCE_HORIZON)
-}
+/// Two things make the node refuse a well-formed transaction: an input spent elsewhere,
+/// and fee parameters that changed under us. The first wait leaves time to check the
+/// wallet against the chain, which retires every such input at once. The rest outlast
+/// an epoch boundary: a provider may report the new parameters minutes later.
+const NODE_REJECT_RETRY_DELAYS: [chrono::Duration; 3] = [
+    chrono::Duration::seconds(30),
+    chrono::Duration::minutes(2),
+    chrono::Duration::minutes(8),
+];
+
+/// How long a submit whose every wallet is busy queues for one before it gives its
+/// place in the batch to another record. A submit holds its wallet for one broadcast,
+/// so a batch of eight on a single wallet normally drains well within this.
+const BUSY_WALLET_WAIT: Duration = Duration::from_secs(20);
+
+/// When a record that queued for a busy wallet in vain is tried again.
+const BUSY_WALLET_RETRY: chrono::Duration = chrono::Duration::seconds(2);
+
+/// When a record is tried again after no wallet was ready. Change becomes spendable
+/// only after confirmations, so there is no point in asking sooner.
+const NO_WALLET_RETRY: chrono::Duration = chrono::Duration::seconds(30);
+
+/// How long a record waits for a wallet before it is refunded, or before its replacement
+/// transaction is given up. Change confirming, a groom and a prompt top-up all fit; past
+/// that the customer is better served by an answer.
+pub const WALLET_WAIT_LIMIT: Duration = Duration::from_secs(60 * 60);
 
 /// The policy for the submit queue: standard worker-pool concurrency (many
 /// records submit in parallel across wallets), the five-attempt budget, and a
@@ -235,22 +236,22 @@ pub enum SubmitError {
         detail: String,
     },
     /// The node rejected the transaction body deterministically (a ledger-invalid
-    /// or already-spent submit a non-transient HTTP status reports). The recorded
-    /// attempt is abandoned with its inputs restored only once a fresh chain
-    /// lookup ALSO proves its own transaction absent — the same reject answers a
-    /// re-broadcast of bytes that already landed and now conflict with themselves
-    /// — and, on a resume re-broadcast, only once the attempt has outlived
-    /// [`INDEXER_ABSENCE_HORIZON`] (a younger absence can be the provider's
-    /// indexer lagging its own node on a self-landed transaction). This is the
-    /// only abandon not gated on a settlement-deep conflicting spend, so it is
-    /// gated on a typed rejection AND a corroborated absence of the attempt's
-    /// own transaction.
+    /// or already-spent submit a non-transient HTTP status reports) the first time it was
+    /// sent it, so no copy of the transaction can land. The recorded attempt is abandoned
+    /// and its inputs are let go. This is the only abandon of a record's transaction not
+    /// gated on a settlement-deep conflicting spend.
     NodeRejected {
         /// The provider's diagnostic detail.
         detail: String,
+        /// When the record is built again on other inputs, if it is.
+        retry_at: Option<chrono::DateTime<chrono::Utc>>,
     },
-    /// No wallet could be locked (every candidate is busy). Retried.
-    WalletLockContention,
+    /// Every wallet that could take the record stayed busy with other submits. The
+    /// record waits.
+    WalletBusy,
+    /// No wallet the record may spend from has a canonical UTxO ready. The record waits
+    /// for change to confirm, for a groom, for funds, or for a grant.
+    NoWalletReady,
 }
 
 /// The submission-pipeline job handler.
@@ -309,36 +310,48 @@ impl<G: crate::chain::gateway::ChainGateway> SubmitHandler<G> {
             }
         };
 
-        // Resolve the wallet. A first submit picks (or honours an entitled pinned
-        // wallet); a cancelling replacement settles its ALREADY-AUTHORIZED in-flight
-        // transaction strictly by the pinned wallet id. Either way the result is an
-        // AuthorizedWallet capability, so a signer is reachable only for a wallet
-        // this path resolved.
-        let Some(wallet) = self.resolve_wallet(job, &record).await? else {
-            // No wallet resolved: a first submit found no eligible/entitled wallet
-            // (none ready, or none the principal may spend), or a replacement's
-            // pinned wallet is missing on this network. Retryable: a replenish, a
-            // freed wallet, or a fresh grant resolves it.
-            return Ok(SubmitOutcome::Failed {
-                error: SubmitError::WalletLockContention,
-            });
-        };
-
-        // The per-wallet session advisory lock guards the whole build window. If
-        // another worker already holds it, the job retries rather than racing on
-        // the same wallet's UTxOs.
-        let lock = match try_lock_wallet(&self.pool, wallet.wallet_id()).await? {
-            Some(lock) => lock,
-            None => {
-                return Ok(SubmitOutcome::Failed {
-                    error: SubmitError::WalletLockContention,
-                });
+        let mut busy = Vec::new();
+        for wallet_id in self.wallets_for(job, &record).await? {
+            let Some(lock) = try_lock_wallet(&self.pool, wallet_id).await? else {
+                busy.push(wallet_id);
+                continue;
+            };
+            let outcome = self.submit_from(job, &record, wallet_id, lock).await?;
+            if !matches!(
+                outcome,
+                SubmitOutcome::Failed {
+                    error: SubmitError::NoWalletReady
+                }
+            ) {
+                return Ok(outcome);
             }
-        };
+        }
 
-        // Run the locked window; the lock guard drops at the end of this scope no
-        // matter which arm returns.
-        let outcome = self.submit_locked(job, &record, &wallet).await;
+        if busy.is_empty() {
+            return Ok(SubmitOutcome::Failed {
+                error: SubmitError::NoWalletReady,
+            });
+        }
+        // Every wallet that could take the record is busy: queue for one of them. The
+        // record's id picks it, so a batch spreads over the wallets.
+        let wallet_id = busy[record.id.as_u128() as usize % busy.len()];
+        match try_lock_wallet_with_deadline(&self.pool, wallet_id, BUSY_WALLET_WAIT).await? {
+            Some(lock) => self.submit_from(job, &record, wallet_id, lock).await,
+            None => Ok(SubmitOutcome::Failed {
+                error: SubmitError::WalletBusy,
+            }),
+        }
+    }
+
+    /// Run the submit from one wallet under its advisory lock, and release the lock.
+    async fn submit_from(
+        &self,
+        job: &SubmitJob,
+        record: &PoeRecordRow,
+        wallet_id: Uuid,
+        lock: AdvisoryLock,
+    ) -> Result<SubmitOutcome> {
+        let outcome = self.submit_locked(job, record, wallet_id).await;
         // Release the lock explicitly (closing its detached connection) before
         // returning, rather than relying on the Drop spawn, so the connection is
         // reclaimed promptly under load.
@@ -347,13 +360,13 @@ impl<G: crate::chain::gateway::ChainGateway> SubmitHandler<G> {
     }
 
     /// The body of one submit attempt with the per-wallet advisory lock already
-    /// held: re-broadcast an already-recorded attempt idempotently, or re-authorize,
-    /// bind, claim, build, sign, RECORD-BEFORE-BROADCAST, broadcast, and flip.
+    /// held: re-broadcast an already-recorded attempt idempotently, or authorize,
+    /// claim, build, sign, RECORD-BEFORE-BROADCAST, broadcast, and flip.
     async fn submit_locked(
         &self,
         job: &SubmitJob,
         record: &PoeRecordRow,
-        wallet: &AuthorizedWallet,
+        wallet_id: Uuid,
     ) -> Result<SubmitOutcome> {
         // Idempotent retry preamble. If the record is already riding an attempt
         // THIS job owns, this is a redelivery (a lease lapse, a Fail requeue, a crash
@@ -362,84 +375,81 @@ impl<G: crate::chain::gateway::ChainGateway> SubmitHandler<G> {
         // dedupes by tx id) and repair the projection, rather than rebuilding.
         //
         // A FIRST submit owns any current attempt for the record. A cancelling
-        // REPLACEMENT owns only a current attempt that is its own already-recorded
-        // replacement (kind='replacement'); when the current attempt is instead the
-        // ORIGINAL it is meant to supersede (a 'publish' the record still rides), the
-        // replacement must fall through to the build path so the atomic supersede-and-
-        // record handoff runs.
+        // REPLACEMENT owns only the one it recorded itself, which names the same original
+        // as the job does. Any other attempt the record rides is the original the job is
+        // to supersede (itself a replacement, perhaps, that got stuck in its turn): it
+        // falls through to the build path, where the atomic supersede-and-record handoff
+        // runs.
         if let Some(attempt_id) = record.current_attempt_id {
-            let resume = if job.replacement_for.is_some() {
-                // Resume only our own recorded replacement, not the original we
-                // supersede. The original is a non-replacement attempt the handoff
-                // takes over; a replacement attempt already here is our redelivery.
-                matches!(
-                    attempt::load_attempt(&self.pool, attempt_id).await?,
-                    Some(a) if a.kind == AttemptKind::Replacement
-                )
-            } else {
-                true
+            let resume = match parse_replacement_tx_hash(job)? {
+                Some(original) => attempt::load_attempt(&self.pool, attempt_id)
+                    .await?
+                    .is_some_and(|a| a.replaces_tx_hash == Some(original)),
+                None => true,
             };
             if resume {
                 return self.resume_recorded_attempt(record, attempt_id).await;
             }
         }
 
-        // Re-resolve the capability on the locked wallet now the lock is held,
-        // closing the window between the pre-lock resolve and signing.
+        // Mint the capability a signer is reached through, now that the lock is held.
         //
-        //   - A NEW spend re-runs authorize_spend on the exact locked wallet, so a
-        //     grant revoked between resolve and lock cannot leak one last signature;
-        //     a no-longer-entitled wallet yields None and fails back to retry. This
-        //     locked re-check is what makes revocation forward-looking: revoke is a
-        //     plain committed UPDATE that takes no lock, so a spend authorizing here
-        //     AFTER the revoke commits reads the stamped revoked_at and is refused,
-        //     while an already-authorized in-flight spend (this lock bounds them to
-        //     at most one per wallet) completes because it was entitled when checked.
-        //   - An IN-FLIGHT settlement (a cancelling replacement) re-resolves by
-        //     wallet id only. It must NOT re-run the entitlement check: that spend
-        //     was authorized at submit time and the replacement can only be built
-        //     against this wallet's UTxOs, so a grant revoked (or the wallet set
-        //     draining) after submit must still settle rather than strand the
-        //     transaction.
-        let reauthorized = if job.replacement_for.is_some() {
+        //   - A NEW spend runs authorize_spend here, so a grant revoked since the
+        //     wallet was listed cannot leak one last signature. This check under the
+        //     lock is what makes revocation forward-looking: revoke is a plain
+        //     committed UPDATE that takes no lock, so a spend authorizing here AFTER
+        //     the revoke commits reads the stamped revoked_at and is refused, while an
+        //     already-authorized in-flight spend (this lock bounds them to at most one
+        //     per wallet) completes because it was entitled when checked.
+        //   - An IN-FLIGHT settlement (a cancelling replacement) resolves by wallet id
+        //     only. It must NOT run the entitlement check: that spend was authorized
+        //     at submit time and the replacement can only be built against this
+        //     wallet's UTxOs, so a grant revoked (or the wallet set draining) after
+        //     submit must still settle rather than strand the transaction.
+        let authorized = if job.replacement_for.is_some() {
             crate::wallet::grant::resolve_inflight_wallet(
                 &self.pool,
-                wallet.wallet_id(),
+                wallet_id,
                 self.config.network.as_str(),
             )
             .await?
         } else {
-            authorize_spend(&self.pool, wallet.wallet_id(), spend_principal(record)).await?
+            authorize_spend(&self.pool, wallet_id, spend_principal(record)).await?
         };
-        let Some(wallet) = reauthorized else {
+        let Some(wallet) = authorized else {
             return Ok(SubmitOutcome::Failed {
-                error: SubmitError::WalletLockContention,
+                error: SubmitError::NoWalletReady,
             });
         };
-
-        // Bind the wallet to the record (unconditional, even on the pinned path,
-        // so a re-enqueued retry that pool-picked a fresh wallet records which one
-        // it actually used).
-        self.bind_wallet(record.id, wallet.wallet_id()).await?;
 
         // Claim a fresh canonical UTxO. A replacement also re-leases the
         // rolled-back transaction's inputs so it spends at least one of them, which
         // is what prevents the old metadata-only transaction from ever landing.
         let canonical_token = Uuid::now_v7();
-        let Some(canonical_lease) = utxo::claim(
-            &self.pool,
-            wallet.wallet_id(),
-            canonical_token,
-            &self.config,
-        )
-        .await?
-        else {
+        let claimed = if job.replacement_for.is_some() {
+            utxo::claim_for_settlement(
+                &self.pool,
+                wallet.wallet_id(),
+                canonical_token,
+                &self.config,
+            )
+            .await?
+        } else {
+            utxo::claim(
+                &self.pool,
+                wallet.wallet_id(),
+                canonical_token,
+                &self.config,
+            )
+            .await?
+        };
+        let Some(canonical_lease) = claimed else {
             return Ok(SubmitOutcome::Failed {
-                error: SubmitError::WalletLockContention,
+                error: SubmitError::NoWalletReady,
             });
         };
 
-        let mut leases: Vec<UtxoLease> = vec![canonical_lease.clone()];
+        let mut leases: Vec<UtxoLease> = vec![canonical_lease];
         // A job marked as a cancelling replacement MUST carry usable forced
         // inputs. An empty or malformed set means the rolled-back transaction's
         // inputs are not known, so this submit could not cancel it: rather than
@@ -469,14 +479,21 @@ impl<G: crate::chain::gateway::ChainGateway> SubmitHandler<G> {
                 }
             };
             let replacement_token = Uuid::now_v7();
-            let mut replacement_leases = utxo::claim_replacement(
+            let replacement_leases = utxo::claim_replacement(
                 &self.pool,
                 wallet.wallet_id(),
                 &forced_refs,
                 replacement_token,
                 &self.config,
             )
-            .await?;
+            .await;
+            let mut replacement_leases = match replacement_leases {
+                Ok(leased) => leased,
+                Err(e) => {
+                    self.release_leases(wallet.wallet_id(), &leases).await;
+                    return Err(e);
+                }
+            };
             // A replacement that cannot re-lease ANY of the rolled-back inputs
             // right now cannot guarantee it cancels the old transaction; release
             // what we hold and retry (the inputs may be momentarily unavailable)
@@ -504,29 +521,12 @@ impl<G: crate::chain::gateway::ChainGateway> SubmitHandler<G> {
             }
         };
 
-        // Byte-budget fast path: a record whose raw bytes already exceed the
-        // protocol maximum can never be submitted, so it is immediately terminal
-        // without even attempting a build. The full-transaction oversize check
-        // below catches the case where the record fits but the assembled (signed,
-        // change-bearing) transaction does not.
-        let record_len = record.record_bytes.len() as u64;
-        if record_len > params.max_tx_size {
-            self.release_leases(wallet.wallet_id(), &leases).await;
-            return Ok(SubmitOutcome::Failed {
-                error: SubmitError::ByteBudgetExceeded {
-                    size: record_len,
-                    max: params.max_tx_size,
-                },
-            });
-        }
-
-        let build = self.build_request(record, &wallet, &leases, &canonical_lease, &params);
+        let build = self.build_request(record, &wallet, &leases, &params);
         let built = match cardano_poe_tx::build_poe_tx(&build) {
             Ok(built) => built,
-            // An oversize FINAL transaction is the same terminal byte-budget
-            // failure as the raw-record precheck: the assembled transaction can
-            // never fit the protocol maximum, so it is refunded with the actual and
-            // maximum sizes rather than retried.
+            // Neither the record nor the assembled (signed, change-bearing)
+            // transaction can shrink on a retry, so a size over the protocol maximum
+            // is terminal: it is refunded with the actual and maximum sizes.
             Err(cardano_poe_tx::BuildError::TxTooLarge { size, max }) => {
                 self.release_leases(wallet.wallet_id(), &leases).await;
                 return Ok(SubmitOutcome::Failed {
@@ -609,29 +609,18 @@ impl<G: crate::chain::gateway::ChainGateway> SubmitHandler<G> {
         };
 
         // BROADCAST the recorded bytes through the failover gateway. A provider
-        // cooldown is a defer (no attempt consumed); a deterministic node reject
-        // abandons-with-restore once a fresh lookup proves the attempt's own
-        // transaction absent from chain (a rejected re-broadcast of self-landed
-        // bytes is repaired instead, never refunded); any other gateway error
-        // leaves the recorded attempt in-flight for the confirm authority to
-        // reconcile (it is ambiguous whether the body reached a node, so the
+        // cooldown is a defer (no attempt consumed); a refusal ends the
+        // transaction; any other gateway error leaves the recorded attempt
+        // in-flight (it is ambiguous whether the body reached a node, so the
         // inputs stay reserved).
-        let accepted = match self.gateway.submit_tx(&signed_tx).await {
+        let Some(answer) = self.send(attempt_id, &signed_tx).await? else {
+            return Ok(SubmitOutcome::AlreadyResolved);
+        };
+        let accepted = match answer {
             Ok(hash) => hash,
             Err(e) => {
-                // This is the attempt's genuine FIRST broadcast (the resume
-                // preamble routes every already-recorded attempt elsewhere), so
-                // an affirmative absence needs no age corroboration: bytes that
-                // were never on the wire before cannot have self-landed. That
-                // holds even under the failover gateway, which downgrades a
-                // secondary reject that followed a failed (ambiguous) primary
-                // attempt to a transient class — so a deterministic reject
-                // reaching this classifier PROVES the reject was the outcome of
-                // the bytes' only wire contact in the call.
                 return self
-                    .classify_broadcast_failure(
-                        record, attempt_id, &e, /* require_absence_corroboration */ false,
-                    )
+                    .classify_broadcast_failure(record, attempt_id, &e)
                     .await;
             }
         };
@@ -650,8 +639,7 @@ impl<G: crate::chain::gateway::ChainGateway> SubmitHandler<G> {
         // projection, appending exactly one `submitted` event. A zero-row flip
         // means a racing generation already moved the record; it is AlreadyResolved
         // and emits no duplicate event.
-        let _ = attempt::mark_broadcast(&self.pool, attempt_id).await?;
-        let flipped = self.mark_broadcast_and_flip(record, attempt_id).await?;
+        let flipped = attempt::mark_sent(&self.pool, attempt_id).await?;
         if !flipped {
             return Ok(SubmitOutcome::AlreadyResolved);
         }
@@ -666,21 +654,6 @@ impl<G: crate::chain::gateway::ChainGateway> SubmitHandler<G> {
             spent_inputs: spent_inputs.iter().map(|s| s.utxo).collect(),
             fee_lovelace: Some(built.fee),
         })
-    }
-
-    /// Mark a record's submit a terminal failure: flip to `permanent_failure`,
-    /// write the single refund intent, and emit the events, in one transaction.
-    /// Shares [`crate::chain::confirm::record_permanent_failure`] so every refund
-    /// path (submit and confirm) writes through one durable single-refund hook
-    /// and the single-refund-by-construction invariant has exactly one writer.
-    async fn fail_permanently(
-        &self,
-        record_id: Uuid,
-        reason: RefundReason,
-        detail: &serde_json::Value,
-    ) -> Result<()> {
-        record_permanent_failure(&self.pool, record_id, reason, detail).await?;
-        Ok(())
     }
 
     /// Load the submittable fields of a record, or `None` when it is not in a
@@ -708,105 +681,34 @@ impl<G: crate::chain::gateway::ChainGateway> SubmitHandler<G> {
             operator_id: row.operator_id,
             account_id: row.account_id,
             record_bytes: row.record_bytes,
-            pinned_wallet_id: row.wallet_id,
+            wallet_id: row.wallet_id,
             current_attempt_id: row.current_attempt_id,
         }))
     }
 
-    /// Resolve the wallet a submit should use, as an [`AuthorizedWallet`]
-    /// capability, on one of two strictly separate paths:
+    /// The wallets to try for a submit, best first.
     ///
-    ///   - **In-flight settlement** (a cancelling replacement, `replacement_for`
-    ///     set): resolve STRICTLY by the record's pinned wallet id via
-    ///     [`resolve_inflight_wallet`], with NO entitlement re-check and NO
-    ///     fallthrough. The replacement's forced inputs are the original wallet's
-    ///     UTxOs, so it can only be built against that same wallet; a grant revoked
-    ///     (or the wallet set `draining`) after the original submit must not strand
-    ///     it. The spend was already authorized at submit time.
-    ///   - **New spend** (a first submit, `replacement_for` absent): the record's
-    ///     pinned wallet when one is bound AND the record's principal is still
-    ///     entitled to spend it (a status check plus [`authorize_spend`]), else the
-    ///     least-loaded pick among the wallets that principal is entitled to. A
-    ///     wallet the principal is no longer entitled to (a revoked grant, or a
-    ///     drained/retired wallet) falls through to a fresh pick.
-    ///
-    /// Either way the capability is minted inside the `grant` module, so a signer
-    /// is never reached from a bare address.
-    async fn resolve_wallet(
-        &self,
-        job: &SubmitJob,
-        record: &PoeRecordRow,
-    ) -> Result<Option<AuthorizedWallet>> {
-        // A cancelling replacement settles an already-authorized in-flight
-        // transaction: it MUST resolve to the wallet the original submit pinned,
-        // and only that wallet, because its forced inputs belong to that wallet.
-        // It never re-runs the entitlement check and never falls through.
-        if job.replacement_for.is_some() {
-            let Some(wallet_id) = record.pinned_wallet_id else {
-                // A replacement with no pinned wallet has no in-flight binding to
-                // settle against; treat as no wallet resolved (retryable). The
-                // submit-time bind always records the wallet, so this is degenerate.
-                return Ok(None);
-            };
-            return crate::wallet::grant::resolve_inflight_wallet(
-                &self.pool,
-                wallet_id,
-                self.config.network.as_str(),
-            )
-            .await;
+    ///   - An **in-flight settlement** (a cancelling replacement, or a transaction
+    ///     already recorded) belongs to the wallet whose UTxOs it spends, and to no
+    ///     other. A grant revoked, or the wallet set `draining`, after that spend was
+    ///     authorized must not strand it.
+    ///   - A **new spend** may come from any wallet the record's principal is entitled
+    ///     to that has a canonical UTxO ready and whose key this instance holds; for
+    ///     another's, another instance has to take the job. The one the record is bound
+    ///     to, if any, goes first.
+    async fn wallets_for(&self, job: &SubmitJob, record: &PoeRecordRow) -> Result<Vec<Uuid>> {
+        if job.replacement_for.is_some() || record.current_attempt_id.is_some() {
+            return Ok(record.wallet_id.into_iter().collect());
         }
-
-        let principal = spend_principal(record);
-
-        if let Some(wallet_id) = record.pinned_wallet_id {
-            // Gate the pinned wallet on a live spend entitlement AND on it still
-            // being active for scheduling on this network: a drained/retired wallet
-            // takes no new submits even though its registrar could still authorize
-            // it.
-            if self.pinned_wallet_is_active(wallet_id).await? {
-                if let Some(authorized) = authorize_spend(&self.pool, wallet_id, principal).await? {
-                    return Ok(Some(authorized));
-                }
-            }
-        }
-
-        let Some(candidate) =
-            pick_wallet(&self.pool, record.operator_id, self.config.network).await?
-        else {
-            return Ok(None);
-        };
-        // The pick already filtered on entitlement, but mint the capability the
-        // signer needs through authorize_spend so the only path to a signer is the
-        // spend check (and the locked-window re-check inside submit_locked closes
-        // the TOCTOU between this and signing).
-        authorize_spend(&self.pool, candidate.wallet_id, principal).await
-    }
-
-    /// Whether a pinned wallet is still `active` on this instance's network
-    /// (eligible for new submits). A drained or retired wallet, a wallet bound to a
-    /// different network, or an unknown id, returns false so the resolve falls
-    /// through to a fresh pick.
-    async fn pinned_wallet_is_active(&self, wallet_id: Uuid) -> Result<bool> {
-        let active: Option<bool> = sqlx::query_scalar(
-            "SELECT (status = 'active') FROM cw_core.operator_wallet \
-             WHERE id = $1 AND network = $2",
-        )
-        .bind(wallet_id)
-        .bind(self.config.network.as_str())
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(active.unwrap_or(false))
-    }
-
-    /// Bind the wallet to the record so a later confirm/rollback prefers the same
-    /// wallet's change lineage and the row records which wallet actually submitted.
-    async fn bind_wallet(&self, record_id: Uuid, wallet_id: Uuid) -> Result<()> {
-        sqlx::query("UPDATE cw_core.poe_record SET wallet_id = $2 WHERE id = $1")
-            .bind(record_id)
-            .bind(wallet_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        let candidates =
+            spendable_wallets(&self.pool, record.operator_id, self.config.network).await?;
+        let mut wallets: Vec<Uuid> = candidates
+            .iter()
+            .filter(|wallet| self.keyring.holds_wallet(&wallet.address))
+            .map(|wallet| wallet.wallet_id)
+            .collect();
+        wallets.sort_by_key(|wallet_id| Some(*wallet_id) != record.wallet_id);
+        Ok(wallets)
     }
 
     /// Load the live cached protocol parameters for the submit's network, with no
@@ -822,34 +724,29 @@ impl<G: crate::chain::gateway::ChainGateway> SubmitHandler<G> {
         })
     }
 
-    /// Assemble the build request: the canonical lease becomes the candidate set,
-    /// every forced (re-leased) input becomes a mandatory spend, and the change
-    /// returns to the wallet's own address.
+    /// Assemble the build request: the transaction spends every leased input, no more and
+    /// no fewer, and the change returns to the wallet's own address.
+    ///
+    /// The leases are what the attempt is accounted by, so an input left to the builder's
+    /// choice could be recorded as spent without being so. A cancelling replacement also
+    /// needs its fresh input for its own sake: on the original's inputs alone it would be
+    /// the original again, under the same hash.
     fn build_request(
         &self,
         record: &PoeRecordRow,
         wallet: &AuthorizedWallet,
         leases: &[UtxoLease],
-        canonical_lease: &UtxoLease,
         params: &cardano_poe_tx::ProtocolParams,
     ) -> cardano_poe_tx::BuildRequest {
-        // The fresh canonical input is the free candidate; the rolled-back inputs
-        // (every lease past the first) are mandatory so the replacement spends at
-        // least one of them. The signer for this authorized wallet supplies the
-        // vkey the fee sizes the single witness against.
+        // The signer for this authorized wallet supplies the vkey the fee sizes the
+        // single witness against.
         let verification_key = self
             .keyring
             .signer_for(wallet)
             .map(|s| s.verification_key())
             .unwrap_or([0u8; 32]);
-        let candidate = cardano_poe_tx::Utxo {
-            tx_hash: hex::encode(canonical_lease.utxo.tx_hash),
-            index: canonical_lease.utxo.output_index,
-            lovelace: canonical_lease.lovelace,
-        };
-        let must_spend: Vec<cardano_poe_tx::Utxo> = leases
+        let must_spend = leases
             .iter()
-            .filter(|lease| lease.utxo != canonical_lease.utxo)
             .map(|lease| cardano_poe_tx::Utxo {
                 tx_hash: hex::encode(lease.utxo.tx_hash),
                 index: lease.utxo.output_index,
@@ -859,7 +756,7 @@ impl<G: crate::chain::gateway::ChainGateway> SubmitHandler<G> {
         cardano_poe_tx::BuildRequest {
             record_bytes: record.record_bytes.clone(),
             metadata_label: cardano_poe_tx::POE_METADATA_LABEL,
-            utxos: vec![candidate],
+            utxos: Vec::new(),
             must_spend,
             protocol: *params,
             change_address: wallet.address().to_string(),
@@ -934,7 +831,7 @@ impl<G: crate::chain::gateway::ChainGateway> SubmitHandler<G> {
             .map(|lovelace| vec![AttemptOutput { index: 0, lovelace }])
             .unwrap_or_default();
 
-        let attempt_id = Uuid::now_v7();
+        let attempt_id = attempt::attempt_id_for(&self.pool, &built.tx_hash).await?;
         let new_attempt = NewAttempt {
             id: attempt_id,
             kind: if is_replacement {
@@ -984,9 +881,11 @@ impl<G: crate::chain::gateway::ChainGateway> SubmitHandler<G> {
             }
         }
 
-        // (b) Insert the attempt row (status='recorded'). A unique-index violation on
-        //     chain_attempt_one_active_per_record means a concurrent generation
-        //     already recorded the active broadcaster: this job lost the race.
+        // (b) Insert the attempt row (status='recorded'). A violation of the
+        //     one-active-per-record index means a concurrent generation already
+        //     recorded the active broadcaster: this job lost the race. Any other
+        //     failure, a hash that a live attempt already has among them, is an error:
+        //     this record's transaction has not been sent.
         if let Err(e) = attempt::record_attempt_in_tx(&mut tx, &new_attempt).await {
             tx.rollback().await?;
             if is_one_active_violation(&e) {
@@ -1001,7 +900,7 @@ impl<G: crate::chain::gateway::ChainGateway> SubmitHandler<G> {
         //     whose prior attempt the supersede above cleared. A zero-row update
         //     means another generation won the record: roll back and lose the race.
         let claimed = self
-            .claim_generation_in_tx(&mut tx, record, attempt_id, is_replacement)
+            .claim_generation_in_tx(&mut tx, record, &new_attempt)
             .await?;
         if !claimed {
             tx.rollback().await?;
@@ -1028,9 +927,10 @@ impl<G: crate::chain::gateway::ChainGateway> SubmitHandler<G> {
 
     /// The supersede half of the atomic replacement handoff, inside the caller's
     /// record-before-broadcast transaction: load the superseded original by its
-    /// transaction hash, verify the replacement re-spends one of its inputs, mark it
-    /// `superseded`, and clear the record's `current_attempt_id` so the
-    /// replacement's generation guard can claim the record.
+    /// transaction hash, verify the replacement conflicts with it and with every earlier
+    /// transaction of the record that can still land, mark it `superseded`, and clear the
+    /// record's `current_attempt_id` so the replacement's generation guard can claim the
+    /// record.
     async fn supersede_original_in_tx(
         &self,
         tx: &mut sqlx::PgConnection,
@@ -1046,17 +946,20 @@ impl<G: crate::chain::gateway::ChainGateway> SubmitHandler<G> {
             return Ok(SupersedeOutcome::NoLiveOriginal);
         };
 
-        // The intersection check (gateway-enforced, not assumed): the replacement
-        // must re-spend at least one (tx_hash, index) the original spent, or it does
-        // not conflict and both could land. Abort the whole record-before-broadcast
-        // before any spend or broadcast.
-        if !inputs_intersect(replacement_spent, &original.spent_inputs) {
-            return Ok(SupersedeOutcome::DoesNotConflict {
-                detail: format!(
-                    "the replacement re-spends none of the {} input(s) of the original it cancels",
-                    original.spent_inputs.len()
-                ),
-            });
+        // The replacement must re-spend an input of every transaction of the record that can
+        // still land, or both could: one that conflicts with the original alone need not
+        // conflict with what the original itself replaced. Abort the whole
+        // record-before-broadcast before any spend or broadcast.
+        for live in attempt::load_record_attempts_in_tx(tx, record_id).await? {
+            if !inputs_intersect(replacement_spent, &live.spent_inputs) {
+                return Ok(SupersedeOutcome::DoesNotConflict {
+                    detail: format!(
+                        "the replacement re-spends none of the {} input(s) of {}",
+                        live.spent_inputs.len(),
+                        hex::encode(live.tx_hash)
+                    ),
+                });
+            }
         }
 
         // Mark the original superseded (guarded to an active broadcaster). Zero rows
@@ -1081,9 +984,10 @@ impl<G: crate::chain::gateway::ChainGateway> SubmitHandler<G> {
         Ok(SupersedeOutcome::Superseded)
     }
 
-    /// Claim the record's chain generation by setting `current_attempt_id` under the
-    /// generation guard, inside the caller's transaction. Returns whether the guard
-    /// matched (a zero-row update means another generation won the record).
+    /// Claim the record's chain generation by setting `current_attempt_id`, and the
+    /// wallet the attempt spends from, under the generation guard, inside the caller's
+    /// transaction. Returns whether the guard matched (a zero-row update means another
+    /// generation won the record).
     ///
     /// A first submit may act only on a `submitting` record with no current attempt;
     /// a cancelling replacement only on a `submitted` record with no current attempt
@@ -1094,21 +998,21 @@ impl<G: crate::chain::gateway::ChainGateway> SubmitHandler<G> {
         &self,
         tx: &mut sqlx::PgConnection,
         record: &PoeRecordRow,
-        attempt_id: Uuid,
-        is_replacement: bool,
+        attempt: &NewAttempt,
     ) -> Result<bool> {
-        let guard_status = if is_replacement {
+        let guard_status = if attempt.kind == AttemptKind::Replacement {
             "submitted"
         } else {
             "submitting"
         };
         let claimed = sqlx::query(
-            "UPDATE cw_core.poe_record SET current_attempt_id = $2 \
+            "UPDATE cw_core.poe_record SET current_attempt_id = $2, wallet_id = $4 \
              WHERE id = $1 AND status = $3 AND current_attempt_id IS NULL",
         )
         .bind(record.id)
-        .bind(attempt_id)
+        .bind(attempt.id)
         .bind(guard_status)
+        .bind(attempt.wallet_id)
         .execute(&mut *tx)
         .await?
         .rows_affected()
@@ -1132,35 +1036,29 @@ impl<G: crate::chain::gateway::ChainGateway> SubmitHandler<G> {
 
         use crate::chain::attempt::AttemptStatus;
         match attempt.status {
-            // An attempt that already reached the wire (`broadcast`/`stuck`): the
-            // transaction is in a mempool. This is the crash-window case — a crash
-            // between the broadcast and the `submitted` flip. Re-broadcast best-effort
-            // (the node dedupes by tx id; a `stuck` attempt returns to `broadcast`
-            // with a fresh mempool entry) and repair the projection REGARDLESS of the
-            // re-broadcast outcome, because the body is already on the wire. A
-            // re-broadcast failure here is never abandoned: the bytes may well still
-            // be in a mempool, so only a settlement-deep conflicting spend kills them.
+            // An attempt that already reached the wire: send the same bytes again, in case
+            // the nodes that had them dropped them. Whatever the answer, a transaction once
+            // taken stays the confirm authority's: a refusal most often means that the node
+            // still has it, and only a settlement-deep conflicting spend proves it dead.
             AttemptStatus::Broadcast | AttemptStatus::Stuck => {
-                if self.gateway.submit_tx(&attempt.signed_tx).await.is_ok() {
-                    let _ = attempt::refresh_broadcast(&self.pool, attempt_id).await?;
-                }
-                self.repair_projection(record, &attempt).await?;
+                let _ = self.send(attempt_id, &attempt.signed_tx).await?;
+                attempt::mark_sent(&self.pool, attempt_id).await?;
                 self.nudge_confirm().await?;
                 Ok(SubmitOutcome::AlreadyResolved)
             }
             // A `recorded` attempt never reached the wire (a crash between
             // record-before-broadcast and the broadcast, or a prior broadcast that
-            // failed transiently). It must be broadcast SUCCESSFULLY before the record
-            // can flip to `submitted` — the projection must never claim a transaction
-            // is on the wire when the broadcast failed. On success, mark broadcast and
-            // flip; on failure, classify it (cooldown defer / deterministic abandon /
-            // transient retry) exactly as a first broadcast would, leaving the record
-            // `submitting` for the next attempt or a terminal refund.
+            // failed transiently). The record flips to `submitted` once a node has the
+            // transaction: it takes it now, or refuses it, most likely for having it
+            // already. Any other failure leaves the record `submitting` for the next
+            // attempt.
             AttemptStatus::Recorded => {
-                match self.gateway.submit_tx(&attempt.signed_tx).await {
+                let Some(answer) = self.send(attempt_id, &attempt.signed_tx).await? else {
+                    return Ok(SubmitOutcome::AlreadyResolved);
+                };
+                match answer {
                     Ok(accepted) if accepted == attempt.tx_hash => {
-                        let _ = attempt::mark_broadcast(&self.pool, attempt_id).await?;
-                        let flipped = self.mark_broadcast_and_flip(record, attempt_id).await?;
+                        let flipped = attempt::mark_sent(&self.pool, attempt_id).await?;
                         if !flipped {
                             return Ok(SubmitOutcome::AlreadyResolved);
                         }
@@ -1180,14 +1078,8 @@ impl<G: crate::chain::gateway::ChainGateway> SubmitHandler<G> {
                     // in-flight for the confirm authority rather than refunding.
                     Ok(_) => Ok(SubmitOutcome::RecordedInFlight),
                     Err(e) => {
-                        // A resume RE-broadcast: the recorded bytes may have
-                        // reached the wire on an earlier delivery, so an
-                        // affirmative absence must be corroborated by the
-                        // attempt's age before it can drive a refund.
-                        self.classify_broadcast_failure(
-                            record, attempt_id, &e, /* require_absence_corroboration */ true,
-                        )
-                        .await
+                        self.classify_broadcast_failure(record, attempt_id, &e)
+                            .await
                     }
                 }
             }
@@ -1198,151 +1090,46 @@ impl<G: crate::chain::gateway::ChainGateway> SubmitHandler<G> {
         }
     }
 
-    /// Repair the record projection for an on-the-wire attempt: the guarded
-    /// `submitting -> submitted` flip from the attempt's coordinates, appending the
-    /// `submitted` event ONLY when the flip affects a row (so a record already
-    /// `submitted`, or one a racing generation moved, yields no duplicate event).
-    async fn repair_projection(
+    /// Hand the bytes of a recorded attempt to the gateway, and count it. `None` is that the
+    /// attempt is over and nothing was sent, and the outer error that it could not be counted.
+    async fn send(
         &self,
-        record: &PoeRecordRow,
-        attempt: &crate::chain::attempt::ChainAttempt,
-    ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        let flipped = self
-            .flip_to_submitted(
-                &mut tx, record.id, attempt, /* require_submitting */ true,
-            )
-            .await?;
-        if flipped {
-            tx.commit().await?;
-        } else {
-            tx.rollback().await?;
-        }
-        Ok(())
-    }
-
-    /// Flip the record to `submitted` from its broadcast attempt: the guarded
-    /// projection copy from the attempt, keyed on `current_attempt_id = $attempt`,
-    /// plus exactly one `submitted` event in the same transaction. Returns whether
-    /// the flip affected a row (a zero-row flip is a lost generation: no event, and
-    /// the outcome is AlreadyResolved).
-    async fn mark_broadcast_and_flip(
-        &self,
-        record: &PoeRecordRow,
         attempt_id: Uuid,
-    ) -> Result<bool> {
-        let Some(attempt) = attempt::load_attempt(&self.pool, attempt_id).await? else {
-            return Ok(false);
-        };
-        let mut tx = self.pool.begin().await?;
-        let flipped = self
-            .flip_to_submitted(
-                &mut tx, record.id, &attempt, /* require_submitting */ false,
-            )
-            .await?;
-        if flipped {
-            tx.commit().await?;
-        } else {
-            tx.rollback().await?;
+        signed_tx: &[u8],
+    ) -> Result<Option<std::result::Result<[u8; 32], Error>>> {
+        if !attempt::admit_send(&self.pool, attempt_id).await? {
+            return Ok(None);
         }
-        Ok(flipped)
+        let answer = self.gateway.submit_tx(signed_tx).await;
+        // Every provider was over its rate or not even asked, so no node has the bytes. Counted
+        // as a copy, they would keep a later refusal of the only one from ending the attempt.
+        if answer.as_ref().is_err_and(|e| cooldown_until(e).is_some()) {
+            attempt::take_back_send(&self.pool, attempt_id).await?;
+        }
+        Ok(Some(answer))
     }
 
-    /// The shared guarded `submitted` flip + conditional event over a record's
-    /// current attempt, used by both the live broadcast path and the crash-window
-    /// projection repair.
+    /// Classify a broadcast failure for a recorded attempt.
     ///
-    /// The flip is guarded on `current_attempt_id = $attempt` so a record whose
-    /// pointer a racing generation moved updates zero rows and appends no event.
-    /// `require_submitting` narrows the guard to `status = 'submitting'` for the
-    /// crash-window repair (so a record already `submitted` is a true no-op, not a
-    /// re-flip), while the live path admits `submitting`/`submitted` so a redelivery
-    /// that re-marks `submitted` is idempotent. The projection columns
-    /// (tx_hash / fee / spent_inputs) are copied from the attempt — the attempt
-    /// ledger is the source, the record carries the projection.
-    async fn flip_to_submitted(
-        &self,
-        tx: &mut sqlx::PgConnection,
-        record_id: Uuid,
-        attempt: &crate::chain::attempt::ChainAttempt,
-        require_submitting: bool,
-    ) -> Result<bool> {
-        let spent_json = serde_json::to_value(&attempt.spent_inputs)?;
-        let fee = i64::try_from(attempt.fee_lovelace).map_err(|_| {
-            Error::Config(format!("fee {} does not fit in i64", attempt.fee_lovelace))
-        })?;
-        // Two static queries, selected by the caller's contract, so no SQL string is
-        // ever built at runtime: the crash-window repair narrows the guard to
-        // `submitting` (a record already `submitted` is a true no-op, not a re-flip),
-        // while the live broadcast path admits `submitting`/`submitted` so a
-        // redelivery that re-marks `submitted` is idempotent.
-        let update = if require_submitting {
-            "UPDATE cw_core.poe_record \
-             SET status = 'submitted', tx_hash = $2, actual_fee_lovelace = $3, spent_inputs = $4 \
-             WHERE id = $1 AND current_attempt_id = $5 AND status = 'submitting'"
-        } else {
-            "UPDATE cw_core.poe_record \
-             SET status = 'submitted', tx_hash = $2, actual_fee_lovelace = $3, spent_inputs = $4 \
-             WHERE id = $1 AND current_attempt_id = $5 AND status IN ('submitting', 'submitted')"
-        };
-        let flipped = sqlx::query(update)
-            .bind(record_id)
-            .bind(attempt.tx_hash.as_slice())
-            .bind(fee)
-            .bind(spent_json)
-            .bind(attempt.id)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected()
-            == 1;
-
-        if flipped {
-            let detail = serde_json::json!({
-                "tx_hash": hex::encode(attempt.tx_hash),
-                "wallet_id": attempt.wallet_id,
-                "fee_lovelace": attempt.fee_lovelace,
-            });
-            crate::events::append_subject_event(
-                tx,
-                "poe_record",
-                &record_id.to_string(),
-                "submitted",
-                &detail,
-            )
-            .await?;
-        }
-        Ok(flipped)
-    }
-
-    /// Classify a broadcast failure for a recorded attempt: a provider cooldown is
-    /// a defer; a deterministic node reject abandons-with-restore, but ONLY once a
-    /// fresh chain lookup proves the attempt's own transaction absent (a reject of
-    /// a re-broadcast is exactly what a node answers when the same bytes already
-    /// landed and their inputs are now spent — by themselves); any other failure
-    /// leaves the recorded attempt in-flight for the confirm authority (the body
-    /// may have reached a node, so the inputs stay reserved — it is abandoned only
-    /// on a settlement-deep conflicting spend).
+    /// Bytes that were never on the wire cannot land, so a node that refuses the only copy
+    /// of a transaction ends it: the attempt is abandoned, its inputs are let go, and the
+    /// record is built again or refunded. That holds under the failover gateway too, which
+    /// downgrades a secondary's refusal that followed a failed (ambiguous) primary to a
+    /// transient class.
     ///
-    /// `require_absence_corroboration` says which entry classified the failure.
-    /// `false` is the genuine FIRST broadcast (submit_locked's own just-recorded
-    /// attempt, first wire contact): an affirmative absence there refunds
-    /// immediately — the bytes were never on the wire before, so self-landing is
-    /// impossible. The failover gateway preserves that premise inside a single
-    /// call: a secondary's deterministic reject that followed a failed
-    /// (ambiguous) primary attempt is downgraded to a transient class before it
-    /// ever reaches this classifier, so a reject classified here as
-    /// deterministic was provably the outcome of the bytes' only wire contact.
-    /// `true` is the RESUME re-broadcast, where an affirmative
-    /// absence must additionally be corroborated by the attempt outliving
-    /// [`INDEXER_ABSENCE_HORIZON`]: a young absence can be the provider's indexer
-    /// lagging its own node on a self-landed transaction, so it defers instead
-    /// of refunding.
+    /// A refusal proves nothing once there are more. An earlier send whose answer was lost may
+    /// have got through, and a node that has a transaction, in its mempool or in a block,
+    /// refuses it for the inputs it has taken itself. That copy may wait for a block for any
+    /// length of time, so the attempt counts as sent and is the confirm authority's.
+    ///
+    /// A provider cooldown is a defer. Any other failure leaves the attempt recorded, to be
+    /// sent again. Whether it has landed meanwhile is for the confirm authority to find out,
+    /// which asks the chain about every attempt.
     async fn classify_broadcast_failure(
         &self,
         record: &PoeRecordRow,
         attempt_id: Uuid,
         error: &Error,
-        require_absence_corroboration: bool,
     ) -> Result<SubmitOutcome> {
         if let Some(until) = cooldown_until(error) {
             // The recorded attempt stays `recorded`; a retry re-broadcasts it. A
@@ -1351,190 +1138,70 @@ impl<G: crate::chain::gateway::ChainGateway> SubmitHandler<G> {
                 error: SubmitError::OutboundCooldown { until },
             });
         }
-
-        if is_deterministic_node_reject(error) {
-            // The node refused the body: no node will ACCEPT this transaction from
-            // here on. That is NOT proof it never landed — a re-broadcast of bytes
-            // that already confirmed is rejected precisely because their inputs
-            // are now spent, by themselves. How to proceed depends on which
-            // attempt this is:
-            //
-            //   - A FIRST submit (no superseded sibling) abandons-and-refunds, but
-            //     ONLY once a fresh lookup proves the attempt's OWN transaction
-            //     absent from chain. An earlier broadcast that failed transiently
-            //     to OUR view may still have reached a relay and confirmed; the
-            //     retry's reject is then the transaction conflicting with itself,
-            //     and refunding would pay the customer back for a landed publish
-            //     while handing its on-chain-spent inputs back to the pool.
-            //   - A cancelling REPLACEMENT (replaces_tx_hash set) must NOT refund: the
-            //     superseded original it cancels is still a live, reconcilable
-            //     broadcaster that can confirm. A "body already spent / ledger-invalid"
-            //     reject of a replacement is in fact the EXPECTED signal when the
-            //     original is sitting in a mempool or has re-landed (the replacement
-            //     re-spends the original's input by construction). Refunding here would
-            //     refund the customer AND still let the original anchor the PoE: a
-            //     double-spend of money and a free publish. Instead, abandon the
-            //     replacement, restore only ITS exclusive inputs, and hand the record
-            //     back to the still-live original so the confirm authority can carry it
-            //     to confirmed or terminalise it through the real proof-gated path.
-            let attempt = attempt::load_attempt(&self.pool, attempt_id).await?;
-            if let Some(attempt) = attempt {
-                if let Some(original_tx_hash) = attempt.replaces_tx_hash {
-                    self.abandon_replacement_restore_original(
-                        record,
-                        &attempt,
-                        &original_tx_hash,
-                        error,
-                    )
-                    .await?;
-                    return Ok(SubmitOutcome::Failed {
-                        error: SubmitError::NodeRejected {
-                            detail: error.to_string(),
-                        },
-                    });
-                }
-
-                match self.attempt_tx_presence(&attempt.tx_hash).await {
-                    // Self-landed: the rejected re-broadcast is the transaction
-                    // conflicting with ITSELF. Treat it exactly like a broadcast
-                    // that succeeded — advance the attempt, repair the record
-                    // projection, and hand it to the confirm authority. No refund,
-                    // no input restore: the inputs are spent on chain by this very
-                    // transaction.
-                    Ok(TxPresence::OnChain) => {
-                        let _ = attempt::mark_broadcast(&self.pool, attempt.id).await?;
-                        self.repair_projection(record, &attempt).await?;
-                        self.nudge_confirm().await?;
-                        return Ok(SubmitOutcome::AlreadyResolved);
-                    }
-                    // AFFIRMATIVELY absent. On a RESUME that is still not enough:
-                    // the very indexer answering can lag the node that rejected
-                    // the re-broadcast (a self-landed transaction's block adopted
-                    // but not yet indexed), and that lag answers "no record" too.
-                    // A young attempt therefore defers exactly like an
-                    // inconclusive lookup and lets a later pass re-observe; only
-                    // an absence the attempt's age corroborates — or a genuine
-                    // FIRST broadcast, where self-landing is impossible — falls
-                    // through to the abandon-and-refund below.
-                    Ok(TxPresence::Absent) => {
-                        if require_absence_corroboration
-                            && !absence_horizon_elapsed(attempt.created_at)
-                        {
-                            return Ok(SubmitOutcome::RecordedInFlight);
-                        }
-                    }
-                    // A positive-but-incomplete observation (a status endpoint
-                    // counted the transaction while the detail endpoint lagged,
-                    // exactly the shape our own just-confirmed transaction
-                    // produces mid-hydration), or a failed lookup (provider down,
-                    // rate-limited): absence is unproven, and a refund must never
-                    // ride an inconclusive observation. Leave the attempt
-                    // recorded, exactly like a transient broadcast failure; a
-                    // later retry re-evaluates with a fresh lookup.
-                    Ok(TxPresence::Inconclusive) | Err(_) => {
-                        return Ok(SubmitOutcome::RecordedInFlight)
-                    }
-                }
+        if !is_deterministic_node_reject(error) {
+            return Ok(SubmitOutcome::RecordedInFlight);
+        }
+        let Some(attempt) = attempt::load_attempt(&self.pool, attempt_id).await? else {
+            return Ok(SubmitOutcome::AlreadyResolved);
+        };
+        // A dead REPLACEMENT must NOT refund: the superseded original it cancels is
+        // still a live, reconcilable broadcaster that can confirm, and an "input
+        // already spent" refusal is in fact the EXPECTED signal when the original is
+        // sitting in a mempool or has re-landed (the replacement re-spends the
+        // original's input by construction). Refunding here would pay the customer back
+        // AND still let the original anchor the PoE. Instead, abandon the replacement,
+        // let go of only ITS exclusive inputs, and hand the record back to the original
+        // so the confirm authority can carry it to confirmed or terminalise it through
+        // the real proof-gated path.
+        //
+        // A dead FIRST transaction takes nothing else with it: no superseded sibling can
+        // still land, so the record is built again, or refunded.
+        let refused = match attempt.replaces_tx_hash {
+            Some(_) => self.abandon_replacement(record, &attempt, error).await?,
+            None => {
+                self.abandon_recorded_attempt(record, &attempt, error)
+                    .await?
             }
-            // A proven-absent first submit (or an attempt that has since vanished):
-            // the abandon-and-refund, safe because no superseded sibling can still
-            // land and the attempt's own transaction is not on chain.
-            self.abandon_recorded_attempt(record, attempt_id, error)
-                .await?;
-            return Ok(SubmitOutcome::Failed {
+        };
+        match refused {
+            Refused::Dead { retry_at } => Ok(SubmitOutcome::Failed {
                 error: SubmitError::NodeRejected {
                     detail: error.to_string(),
+                    retry_at,
                 },
-            });
-        }
-
-        // Transient / ambiguous: leave the recorded attempt in-flight. The body may
-        // have reached a node, so the inputs stay reserved to the recorded attempt
-        // and it is NEVER refunded here — only a settlement-deep conflicting spend
-        // can abandon it. The job retries the re-broadcast; once its attempts are
-        // exhausted, the recorded attempt persists for the confirm authority and the
-        // operator-reconcile path.
-        Ok(SubmitOutcome::RecordedInFlight)
-    }
-
-    /// The presence verdict for an attempt's OWN transaction, from a fresh
-    /// gateway lookup.
-    ///
-    /// This is the gate in front of the only abandon-with-restore not driven by a
-    /// settlement-deep conflicting spend. A deterministic node reject proves the
-    /// body cannot be ACCEPTED now — not that it never landed: when an earlier
-    /// broadcast reached a relay despite failing to our view and the transaction
-    /// confirmed, a re-broadcast of the same bytes is rejected precisely because
-    /// its inputs are already spent, by itself. Abandoning on the reject alone
-    /// would refund a landed publish and hand on-chain-spent inputs back to the
-    /// pool as `available`.
-    ///
-    /// The verdict is three-way ([`TxPresence`]), and the caller must treat only
-    /// [`TxPresence::Absent`] — the provider's AFFIRMATIVE "no such
-    /// transaction" — as licence to abandon and refund.
-    /// [`TxPresence::Inconclusive`] covers exactly the shape a just-confirmed
-    /// transaction produces while the provider is mid-hydration (a status count
-    /// whose detail row lags): reading that window as absence would re-open the
-    /// self-landed refund. A provider answer that omits the requested hash
-    /// violates the batched-lookup contract (every requested hash appears in the
-    /// map), so it is an error the caller treats like an inconclusive lookup —
-    /// never as absence.
-    async fn attempt_tx_presence(&self, tx_hash: &[u8; 32]) -> Result<TxPresence> {
-        let observed = self
-            .gateway
-            .get_tx_confirmations(std::slice::from_ref(tx_hash))
-            .await?;
-        match observed.get(tx_hash) {
-            Some(obs) => Ok(obs.presence()),
-            None => Err(Error::ChainProvider(
-                "the confirmation lookup omitted the requested transaction".to_string(),
-            )),
+            }),
+            Refused::MayBeSent => {
+                attempt::mark_sent(&self.pool, attempt_id).await?;
+                self.nudge_confirm().await?;
+                Ok(SubmitOutcome::AlreadyResolved)
+            }
         }
     }
 
-    /// Abandon a recorded attempt the node rejected deterministically AND refund its
-    /// record, in ONE transaction under the wallet advisory lock the caller already
-    /// holds (lock order attempt -> record -> wallet): mark the attempt `abandoned`
-    /// with the reject evidence, clear the record's pointer to it, restore its inputs
-    /// to `available`, tombstone its (uncreated) change output, and terminalise the
-    /// record with its single refund.
+    /// Abandon a recorded attempt the node rejected deterministically, in ONE
+    /// transaction under the wallet advisory lock the caller already holds (lock order
+    /// attempt -> record -> wallet): mark the attempt `abandoned` with the reject
+    /// evidence, clear the record's pointer to it, quarantine its inputs, and tombstone
+    /// its (uncreated) change output.
     ///
-    /// Caller contract: the attempt's own transaction has been PROVEN absent from
-    /// chain by a fresh lookup (or the attempt row vanished before anything could
-    /// broadcast), and on a resume re-broadcast the attempt has additionally
-    /// outlived [`INDEXER_ABSENCE_HORIZON`]. A deterministic reject alone is not
-    /// that proof — the same reject answers a re-broadcast of bytes that already
-    /// landed — and restoring inputs a landed transaction spent would corrupt the
-    /// wallet accounting while refunding a delivered publish.
-    ///
-    /// The abandon and the refund are one atomic transaction precisely BECAUSE the
-    /// abandoned attempt's deterministic tx_hash stays in the ledger: a crash that
-    /// abandoned the attempt but left the record un-refunded could not be recovered
-    /// by a redelivery, because the rebuild would produce the identical tx_hash and
-    /// collide on the unique index. Committing both together closes that window.
+    /// The refusal kills the transaction, not the record: the record is built again on
+    /// other inputs, and only one refused as often as [`NODE_REJECT_RETRY_DELAYS`]
+    /// allows is terminalised with its single refund, in the same transaction.
     async fn abandon_recorded_attempt(
         &self,
         record: &PoeRecordRow,
-        attempt_id: Uuid,
+        attempt: &attempt::ChainAttempt,
         error: &Error,
-    ) -> Result<()> {
-        let Some(attempt) = attempt::load_attempt(&self.pool, attempt_id).await? else {
-            return Ok(());
-        };
-
+    ) -> Result<Refused> {
+        let attempt_id = attempt.id;
         let mut tx = self.pool.begin().await?;
 
-        // Only proceed when THIS call actually transitioned the attempt to
-        // abandoned: a zero-row abandon means a racing path already terminalised
-        // it (confirmed it, or abandoned it via a settlement-deep conflict), and
-        // the record pointer, the inputs, and any refund must follow that path's
-        // decision, not this stale one. The wallet advisory lock makes the race
-        // unlikely, but the guard makes the discipline explicit — the same one
-        // the split abandon applies.
-        let abandoned = attempt::mark_abandoned_in_tx(&mut tx, attempt_id).await?;
-        if !abandoned {
+        // Decided on the row itself. The wallet lock is a session's, and the session can be
+        // lost while this worker goes on: another one may have sent the transaction since,
+        // and then this refusal must not take it for dead.
+        if !attempt::mark_refused_in_tx(&mut tx, attempt_id).await? {
             tx.rollback().await?;
-            return Ok(());
+            return Ok(Refused::MayBeSent);
         }
         // Stamp the deterministic-reject evidence so the transition is auditable:
         // it rides the attempt's subject events so an operator can trace the
@@ -1553,114 +1220,87 @@ impl<G: crate::chain::gateway::ChainGateway> SubmitHandler<G> {
         )
         .await?;
 
-        // Clear the record's pointer to the dead attempt.
-        sqlx::query(
-            "UPDATE cw_core.poe_record SET current_attempt_id = NULL \
-             WHERE id = $1 AND current_attempt_id = $2",
+        // Clear the record's pointer to the dead attempt and count the refusal. Only a
+        // record still `submitting` is built again; one that had been on chain and was
+        // rolled back is past that, and is refunded.
+        let refused: Option<(i32, bool)> = sqlx::query_as(
+            "UPDATE cw_core.poe_record \
+             SET current_attempt_id = NULL, node_reject_count = node_reject_count + 1 \
+             WHERE id = $1 AND current_attempt_id = $2 \
+             RETURNING node_reject_count, status = 'submitting'",
         )
         .bind(record.id)
         .bind(attempt_id)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
 
-        // Restore the attempt's inputs — the caller proved this attempt's own
-        // transaction absent from chain, so nothing of it spent them — and
-        // tombstone its uncreated change output.
         let refs: Vec<UtxoRef> = attempt
             .spent_inputs
             .iter()
             .map(AttemptInput::utxo_ref)
             .collect::<Result<_>>()?;
-        utxo::restore_inputs_in_tx(&mut tx, attempt.wallet_id, &refs).await?;
+        utxo::quarantine_inputs_in_tx(&mut tx, attempt.wallet_id, &refs).await?;
         utxo::tombstone_outputs_in_tx(&mut tx, attempt.wallet_id, attempt.tx_hash).await?;
 
-        // Terminalise the record with its single refund in the SAME transaction (the
-        // deterministic reject is terminal: no node can ever accept the body).
-        let refund_detail = serde_json::json!({ "detail": error.to_string() });
-        crate::chain::confirm::record_permanent_failure_in_tx(
-            &mut tx,
-            record.id,
-            RefundReason::NodeRejected,
-            &refund_detail,
-        )
-        .await?;
+        // Check what a refusal puts in doubt: the wallet's outputs and the fee
+        // parameters.
+        crate::wallet::replenish::enqueue_groom(&mut tx, attempt.wallet_id).await?;
+        crate::runtime::enqueue::wake(&mut *tx, crate::chain::params::PARAMS_POPULATE_QUEUE)
+            .await?;
+
+        let retry_at = match refused {
+            Some((count, true)) => usize::try_from(count - 1)
+                .ok()
+                .and_then(|refusals| NODE_REJECT_RETRY_DELAYS.get(refusals))
+                .map(|delay| chrono::Utc::now() + *delay),
+            _ => None,
+        };
+        if retry_at.is_none() {
+            let refund_detail = serde_json::json!({ "detail": error.to_string() });
+            crate::chain::confirm::record_permanent_failure_in_tx(
+                &mut tx,
+                record.id,
+                RefundReason::NodeRejected,
+                &refund_detail,
+            )
+            .await?;
+        }
 
         tx.commit().await?;
-        Ok(())
+        Ok(Refused::Dead { retry_at })
     }
 
-    /// Terminalise a cancelling REPLACEMENT the node rejected deterministically
-    /// WITHOUT refunding, handing the record back to the still-live original it
-    /// superseded, in ONE transaction under the wallet advisory lock the caller holds.
+    /// Abandon a refused replacement and give its record back to the transaction it was to
+    /// cancel, in ONE transaction under the wallet advisory lock the caller holds.
     ///
-    /// A replacement re-spends an input of the original it cancels by construction,
-    /// so an "input already spent" / ledger-invalid reject is the EXPECTED outcome
-    /// when the original is sitting in a mempool or has re-landed: it is NOT proof the
-    /// record can never anchor. The original is still a live, reconcilable broadcaster
-    /// (the rollback handoff left it active precisely so it can confirm before the
-    /// replacement). Refunding here, like a first submit does, would refund the
-    /// customer while the original can still anchor the PoE on chain: a double-spend
-    /// of money and a free publish. So this arm, in one atomic transaction:
-    ///
-    ///   1. abandons the replacement (it leaves the active-broadcaster set FIRST, so
-    ///      the one-active-per-record index never sees two active brokers when the
-    ///      original re-enters it below),
-    ///   2. clears the record's pointer to the replacement,
-    ///   3. restores the replacement's EXCLUSIVE inputs (the inputs it spent that the
-    ///      original did not) to `available`; the SHARED inputs stay
-    ///      `pending_spent`/`confirmed_spent` as the original's reservation,
-    ///   4. tombstones the replacement's (uncreated) change output,
-    ///   5. un-supersedes the original back to the active-broadcaster set and points
-    ///      the record at it, leaving the record non-terminal (`submitted`) so the
-    ///      confirm authority carries the original to `confirmed` or terminalises it
-    ///      through the real settlement-deep proof.
-    ///
-    /// No refund is written: termination of the record stays gated on a real proof of
-    /// death, never on the replacement's reject alone. If the original has already
-    /// moved on (a racing confirm/abandon left it no longer `superseded` by this
-    /// replacement), the un-supersede affects zero rows: the replacement is still
-    /// abandoned and its exclusive inputs restored, but the record's pointer is
-    /// instead cleared (not pointed at a stale original), leaving it non-terminal for
-    /// the confirm authority to own. No money or PoE-anchoring decision is made here
-    /// in that case either.
-    async fn abandon_replacement_restore_original(
+    /// No refund is written: the original can still land, and the refusal is even what to
+    /// expect if it already has. The replacement's own inputs are quarantined, to be checked
+    /// against the chain; those it shares with the original stay the original's. If the
+    /// original has moved on meanwhile, the record is left without an attempt for the
+    /// confirm authority.
+    async fn abandon_replacement(
         &self,
         record: &PoeRecordRow,
-        replacement: &crate::chain::attempt::ChainAttempt,
-        original_tx_hash: &[u8; 32],
+        replacement: &attempt::ChainAttempt,
         error: &Error,
-    ) -> Result<()> {
-        let original = attempt::load_attempt_by_tx_hash(&self.pool, original_tx_hash).await?;
-
+    ) -> Result<Refused> {
         let mut tx = self.pool.begin().await?;
-
-        // (1) Abandon the replacement FIRST so it leaves the active-broadcaster set
-        //     before the original re-enters it, stamping the deterministic-reject
-        //     evidence so the transition is auditable.
-        let evidence = serde_json::json!({
-            "reason": "node_rejected_replacement",
-            "detail": error.to_string(),
-        });
-        sqlx::query(
-            "UPDATE cw_core.chain_attempt \
-             SET status = 'abandoned', block_height = NULL, block_time = NULL, \
-                 updated_at = now() \
-             WHERE id = $1 AND status NOT IN ('confirmed', 'abandoned')",
-        )
-        .bind(replacement.id)
-        .execute(&mut *tx)
-        .await?;
+        attempt::lock_record_attempts_in_tx(&mut tx, record.id).await?;
+        if !attempt::mark_refused_in_tx(&mut tx, replacement.id).await? {
+            tx.rollback().await?;
+            return Ok(Refused::MayBeSent);
+        }
         crate::events::append_subject_event(
             &mut tx,
             "chain_attempt",
             &replacement.id.to_string(),
             "attempt_abandoned",
-            &evidence,
+            &serde_json::json!({
+                "reason": "node_rejected_replacement",
+                "detail": error.to_string(),
+            }),
         )
         .await?;
-
-        // (2) Clear the record's pointer to the dead replacement so the generation
-        //     slot is free to re-point at the original below.
         sqlx::query(
             "UPDATE cw_core.poe_record SET current_attempt_id = NULL \
              WHERE id = $1 AND current_attempt_id = $2",
@@ -1669,44 +1309,28 @@ impl<G: crate::chain::gateway::ChainGateway> SubmitHandler<G> {
         .bind(replacement.id)
         .execute(&mut *tx)
         .await?;
-
-        // (3) Restore ONLY the replacement's exclusive inputs (those it spent that the
-        //     original did not). A shared input the original also spends stays in its
-        //     spent state as the original's reservation, so the still-live original
-        //     keeps exclusive hold of it and no fresh claim can double-spend it.
-        let exclusive = exclusive_inputs(replacement, original.as_ref())?;
-        utxo::restore_inputs_in_tx(&mut tx, replacement.wallet_id, &exclusive).await?;
-
-        // (4) Tombstone the replacement's (never-created) change output so no stale
-        //     `change`-sourced row lingers for a transaction that never landed.
-        utxo::tombstone_outputs_in_tx(&mut tx, replacement.wallet_id, replacement.tx_hash).await?;
-
-        // (5) Hand the record back to the still-live original, leaving it non-terminal.
-        //     Guarded so it only fires when the original is exactly the one this
-        //     replacement superseded; otherwise the original already moved on and the
-        //     record is left with a cleared pointer for the confirm authority.
-        if let Some(original) = original.as_ref() {
-            let restored = attempt::unsupersede_in_tx(&mut tx, original.id, replacement.id).await?;
-            if restored {
-                // Re-point the record at the original and keep it `submitted`. The
-                // generation slot was cleared in (2), so this re-claims it. Guarded on
-                // the record still being live and pointer-free so a racing generation
-                // never has its pointer overwritten.
-                sqlx::query(
-                    "UPDATE cw_core.poe_record \
-                     SET current_attempt_id = $2, status = 'submitted' \
-                     WHERE id = $1 AND current_attempt_id IS NULL \
-                       AND status IN ('submitting', 'submitted')",
-                )
-                .bind(record.id)
-                .bind(original.id)
-                .execute(&mut *tx)
-                .await?;
-            }
+        if !attempt::hand_back_in_tx(&mut tx, record.id).await? {
+            // Everything it replaced is dead as well, so this was the last transaction that
+            // could publish the record. Refunds nothing while one is not abandoned.
+            crate::chain::confirm::record_permanent_failure_in_tx(
+                &mut tx,
+                record.id,
+                RefundReason::NodeRejected,
+                &serde_json::json!({ "detail": error.to_string() }),
+            )
+            .await?;
         }
 
+        let inputs: Vec<UtxoRef> = replacement
+            .spent_inputs
+            .iter()
+            .map(AttemptInput::utxo_ref)
+            .collect::<Result<_>>()?;
+        utxo::quarantine_inputs_in_tx(&mut tx, replacement.wallet_id, &inputs).await?;
+        utxo::tombstone_outputs_in_tx(&mut tx, replacement.wallet_id, replacement.tx_hash).await?;
+        crate::wallet::replenish::enqueue_groom(&mut tx, replacement.wallet_id).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(Refused::Dead { retry_at: None })
     }
 
     /// Resume a stranded `kind='split'` attempt by re-broadcasting its durable
@@ -1715,19 +1339,17 @@ impl<G: crate::chain::gateway::ChainGateway> SubmitHandler<G> {
     ///
     /// A split records before broadcast exactly like a publish, so a broadcast that
     /// never reached the wire (a crash, a transport error, an ambiguous submit, an
-    /// echo mismatch) leaves it `recorded` with `mempool_entered_at` NULL. No confirm
-    /// loader sees such a row, and a split has no record and so no record-keyed
+    /// echo mismatch) leaves it `recorded` with `mempool_entered_at` NULL. A split has
+    /// no record and so no record-keyed
     /// recovery — its source would sit `pending_spent` forever, shrinking the wallet.
     /// The recovery sweep re-enqueues this resume, which re-sends the recorded bytes
     /// (the node dedupes by tx id): on a matching echo it marks the attempt
-    /// `broadcast` so the confirm authority owns it; on a deterministic reject it
-    /// abandons the attempt and restores its source, but only once a fresh lookup
-    /// proves the split's own transaction absent from chain (the same reject
-    /// answers a re-broadcast of bytes that already landed) AND the attempt has
-    /// outlived [`INDEXER_ABSENCE_HORIZON`] (a younger absence can be indexer lag
-    /// on a self-landed split); on a transient/ambiguous failure — or an
-    /// inconclusive lookup, or an uncorroborated young absence — it leaves the
-    /// attempt recorded for the next sweep.
+    /// `broadcast`; on a refusal it lets go of the sources, at once when the refused
+    /// copy was the only one, and otherwise once the split is
+    /// [`SPLIT_GIVE_UP_AFTER`] old, because the same refusal answers a re-broadcast of
+    /// bytes the node already has. After any other answer it leaves the attempt
+    /// recorded for the next sweep. One that lands all the same is found by the confirm
+    /// authority.
     async fn handle_split_resume(&self, job: &SplitResumeJob) -> JobOutcome {
         match self.resume_split_attempt(job.split_attempt_id).await {
             Ok(()) => JobOutcome::Complete,
@@ -1760,17 +1382,17 @@ impl<G: crate::chain::gateway::ChainGateway> SubmitHandler<G> {
             return Ok(());
         };
 
-        // Re-load UNDER the lock and re-validate: only a still-`recorded` split is
-        // resumable. A split a concurrent worker advanced to broadcast/abandoned/
-        // confirmed between the pre-load and the lock is owned by that worker or the
-        // confirm authority; acting on the stale snapshot would re-broadcast or abandon
-        // from a state that no longer holds.
+        // Re-load UNDER the lock and re-validate: a split a concurrent worker abandoned or
+        // the confirm authority settled between the pre-load and the lock is theirs, and
+        // acting on the stale snapshot would send or abandon from a state that no longer
+        // holds. One already on the wire is sent again and otherwise left as it is.
         let result = match attempt::load_attempt(&self.pool, attempt_id).await? {
-            Some(attempt)
-                if attempt.kind == AttemptKind::Split
-                    && attempt.status == AttemptStatus::Recorded =>
-            {
+            Some(attempt) if attempt.status == AttemptStatus::Recorded => {
                 self.resume_split_locked(&attempt).await
+            }
+            Some(attempt) if attempt.status.is_active_broadcaster() => {
+                let _ = self.send(attempt.id, &attempt.signed_tx).await?;
+                Ok(())
             }
             _ => Ok(()),
         };
@@ -1785,116 +1407,31 @@ impl<G: crate::chain::gateway::ChainGateway> SubmitHandler<G> {
         &self,
         attempt: &crate::chain::attempt::ChainAttempt,
     ) -> Result<()> {
-        match self.gateway.submit_tx(&attempt.signed_tx).await {
+        let Some(answer) = self.send(attempt.id, &attempt.signed_tx).await? else {
+            return Ok(());
+        };
+        match answer {
             // A matching echo: the body is on the wire. Mark it `broadcast` so the
             // confirm authority's mempool reconcile owns it from here.
             Ok(accepted) if accepted == attempt.tx_hash => {
-                let _ = attempt::mark_broadcast(&self.pool, attempt.id).await?;
+                attempt::mark_sent(&self.pool, attempt.id).await?;
                 self.nudge_confirm().await?;
-                Ok(())
             }
-            // A mismatched echoed id is a provider anomaly, not a body problem: leave
-            // the attempt recorded for the next sweep (the recorded bytes are correct).
-            Ok(_) => Ok(()),
-            Err(e) => {
-                if cooldown_until(&e).is_some() {
-                    // A provider cooldown: leave it recorded; the next sweep retries.
-                    return Ok(());
-                }
-                if is_deterministic_node_reject(&e) {
-                    // The node refused the body — but a reject of a RE-broadcast is
-                    // also what a node answers when these exact bytes already landed
-                    // and their inputs are now spent, by themselves. Only a fresh
-                    // lookup proving the split's own transaction absent makes the
-                    // abandon safe: restoring a source the split spent ON CHAIN
-                    // would hand a spent UTxO back to the pool.
-                    return match self.attempt_tx_presence(&attempt.tx_hash).await {
-                        // Self-landed: the split is on the wire after all. Mark it
-                        // broadcast so the confirm authority owns it; confirmation
-                        // promotes the minted outputs, and the source stays
-                        // `pending_spent` — never restored.
-                        Ok(TxPresence::OnChain) => {
-                            let _ = attempt::mark_broadcast(&self.pool, attempt.id).await?;
-                            self.nudge_confirm().await?;
-                            Ok(())
-                        }
-                        // AFFIRMATIVELY absent. A split resume is always a
-                        // RE-broadcast, so the absence still needs the attempt's
-                        // age as corroboration: a young "no record" can be the
-                        // provider's indexer lagging its own node on a
-                        // self-landed split. Only a corroborated absence abandons
-                        // the split and restores its source in one transaction (a
-                        // split has no record, so there is no refund — only the
-                        // source returns to the pool and the minted outputs are
-                        // tombstoned); a young absence leaves it recorded for the
-                        // next sweep to re-observe.
-                        Ok(TxPresence::Absent) => {
-                            if absence_horizon_elapsed(attempt.created_at) {
-                                self.abandon_split_attempt(attempt, &e).await?;
-                            }
-                            Ok(())
-                        }
-                        // A positive-but-incomplete observation (the provider is
-                        // mid-hydration on our own just-landed split) or a failed
-                        // lookup: absence is unproven, so leave the split recorded
-                        // (source reserved) for the next sweep to re-evaluate.
-                        // Never restore on an inconclusive observation.
-                        Ok(TxPresence::Inconclusive) | Err(_) => Ok(()),
-                    };
-                }
-                // Transient/ambiguous: the body may have reached a node, so the source
-                // stays reserved and the attempt stays recorded for the next sweep.
-                Ok(())
+            Err(e) if is_deterministic_node_reject(&e) => {
+                let given_up = attempt.created_at + SPLIT_GIVE_UP_AFTER < chrono::Utc::now();
+                crate::wallet::replenish::let_go_of_split(
+                    &self.pool,
+                    attempt.id,
+                    &e.to_string(),
+                    given_up,
+                )
+                .await?;
             }
+            // A mismatched echoed id is a provider anomaly, not a body problem, and after
+            // any other failure the body may have reached a node: leave the split
+            // recorded, its sources reserved, for the next sweep.
+            Ok(_) | Err(_) => {}
         }
-    }
-
-    /// Abandon a recorded split the node rejected deterministically, restoring its
-    /// source and tombstoning its (uncreated) minted outputs, in ONE transaction
-    /// under the wallet advisory lock the caller holds.
-    ///
-    /// Mirrors the replenish path's split abandon: a split has no record and no
-    /// refund, so the abandon restores the source input to `available` (the caller
-    /// proved the split's own transaction absent from chain, so nothing of it
-    /// spent the source) and deletes the minted `change`-sourced rows that never
-    /// existed on chain.
-    async fn abandon_split_attempt(
-        &self,
-        attempt: &crate::chain::attempt::ChainAttempt,
-        error: &Error,
-    ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        let evidence = serde_json::json!({
-            "reason": "node_rejected",
-            "detail": error.to_string(),
-        });
-        // Only restore the source if THIS call actually transitioned the attempt to
-        // abandoned: a zero-row abandon means a racing path already terminalised it
-        // (confirmed it, or abandoned it via a settlement-deep conflict), and its
-        // source must follow that path's decision, not this stale one. Restoring on a
-        // lost race could free a source another transaction now legitimately spends.
-        let abandoned = attempt::mark_abandoned_in_tx(&mut tx, attempt.id).await?;
-        if !abandoned {
-            tx.rollback().await?;
-            return Ok(());
-        }
-        crate::events::append_subject_event(
-            &mut tx,
-            "chain_attempt",
-            &attempt.id.to_string(),
-            "attempt_abandoned",
-            &evidence,
-        )
-        .await?;
-
-        let refs: Vec<UtxoRef> = attempt
-            .spent_inputs
-            .iter()
-            .map(AttemptInput::utxo_ref)
-            .collect::<Result<_>>()?;
-        utxo::restore_inputs_in_tx(&mut tx, attempt.wallet_id, &refs).await?;
-        utxo::tombstone_outputs_in_tx(&mut tx, attempt.wallet_id, attempt.tx_hash).await?;
-        tx.commit().await?;
         Ok(())
     }
 
@@ -1951,6 +1488,18 @@ enum RecordedAttempt {
     },
 }
 
+/// What a node's refusal of a transaction comes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refused {
+    /// The refused copy was the only one, so the attempt is abandoned.
+    Dead {
+        /// When to build the record again, or `None` when there is nothing left to build.
+        retry_at: Option<chrono::DateTime<chrono::Utc>>,
+    },
+    /// Another copy may have got through. Nothing has changed.
+    MayBeSent,
+}
+
 /// The outcome of the supersede half of the atomic replacement handoff.
 enum SupersedeOutcome {
     /// The original was superseded and the record pointer cleared; record the
@@ -1964,31 +1513,6 @@ enum SupersedeOutcome {
         /// What the intersection check found.
         detail: String,
     },
-}
-
-/// The references a replacement spent that the original it cancels did NOT, decoded
-/// to [`UtxoRef`]s.
-///
-/// When a cancelling replacement dies, only these exclusive inputs may return to
-/// `available`: a SHARED input (one the original also spends) must stay in its spent
-/// state as the still-live original's reservation, so the original keeps exclusive
-/// hold of it and no fresh claim can double-spend it. With no original (it already
-/// vanished), every replacement input is exclusive.
-fn exclusive_inputs(
-    replacement: &crate::chain::attempt::ChainAttempt,
-    original: Option<&crate::chain::attempt::ChainAttempt>,
-) -> Result<Vec<UtxoRef>> {
-    let shared = original.map(|o| o.spent_inputs.as_slice()).unwrap_or(&[]);
-    replacement
-        .spent_inputs
-        .iter()
-        .filter(|input| {
-            !shared
-                .iter()
-                .any(|s| s.index == input.index && s.tx_hash == input.tx_hash)
-        })
-        .map(AttemptInput::utxo_ref)
-        .collect()
 }
 
 /// Whether two attempt input sets intersect on at least one `(tx_hash, index)`
@@ -2018,17 +1542,12 @@ fn parse_replacement_tx_hash(job: &SubmitJob) -> Result<Option<[u8; 32]>> {
     Ok(Some(hash))
 }
 
-/// Whether a database error is a unique-violation on the one-active-broadcaster
-/// index (`chain_attempt_one_active_per_record`), i.e. a concurrent generation
-/// already holds the record's single active-broadcaster slot. Any OTHER
-/// unique-violation (the tx_hash key, a redelivery of the exact transaction)
-/// surfaces as the same lost-generation outcome at the caller, since either way
-/// this job must not broadcast a second transaction.
+/// Whether a database error means a concurrent generation already holds the record's
+/// single active-broadcaster slot.
 fn is_one_active_violation(err: &Error) -> bool {
     matches!(
         err,
-        Error::Database(sqlx::Error::Database(db))
-            if db.code().as_deref() == Some("23505")
+        Error::Database(e) if violates_constraint(e, "chain_attempt_one_active_per_record")
     )
 }
 
@@ -2045,8 +1564,8 @@ struct PoeRecordRow {
     account_id: Option<Uuid>,
     /// The canonical Label 309 record bytes.
     record_bytes: Vec<u8>,
-    /// The wallet the record is pinned to, if any.
-    pinned_wallet_id: Option<Uuid>,
+    /// The wallet the record last spent from, if any.
+    wallet_id: Option<Uuid>,
     /// The attempt the record is currently riding, if any. A non-NULL value means
     /// an attempt is already recorded for this record: the idempotent retry path
     /// re-broadcasts it rather than building a fresh transaction.
@@ -2270,14 +1789,15 @@ impl<G: crate::chain::gateway::ChainGateway + 'static> JobHandler for SubmitHand
                 .await
             }
 
-            // A deterministic node reject already abandoned the recorded attempt,
-            // restored its inputs, AND refunded the record in one atomic transaction
-            // (abandon-and-refund are committed together so the deterministic tx_hash
-            // can never strand a record). No node can accept the body, so the job is
-            // simply complete.
+            // A deterministic node reject already abandoned the recorded attempt and let
+            // go of its inputs, and either left the record to be built again at the given
+            // time (its own count bounds that, not this job's attempts) or refunded it.
             Ok(SubmitOutcome::Failed {
-                error: SubmitError::NodeRejected { .. },
-            }) => JobOutcome::Complete,
+                error: SubmitError::NodeRejected { retry_at, .. },
+            }) => match retry_at {
+                Some(until) => JobOutcome::Defer { until },
+                None => JobOutcome::Complete,
+            },
 
             // Build/gateway failures refund only at the final attempt; earlier
             // attempts retry via the queue policy.
@@ -2292,24 +1812,14 @@ impl<G: crate::chain::gateway::ChainGateway + 'static> JobHandler for SubmitHand
                 )
                 .await
             }
-            // Wallet contention is raised BEFORE any attempt is recorded (no wallet
-            // resolved, the wallet lock is held, a locked re-auth yielded none, or no
-            // canonical UTxO to claim), so nothing is durably recorded and nothing is
-            // on chain. On a non-final attempt it is a plain retry. On the FINAL
-            // attempt a first submit that has never recorded an attempt would
-            // otherwise be left stranded in `submitting` forever — charged, with no
-            // submit job, no recorded attempt for the recovery sweep to adopt, and no
-            // refund. So the final attempt terminalises it with a refund, exactly like
-            // the other pre-record retryable failure (TxBuildFailed). A REPLACEMENT
-            // never refunds on contention: its superseded original is a live
-            // reconcilable broadcaster, so exhausting a replacement's attempts must
-            // leave the record for the confirm authority, not refund it.
+            // Both are raised BEFORE any attempt is recorded, so nothing is on chain
+            // and the record can simply wait.
             Ok(SubmitOutcome::Failed {
-                error: SubmitError::WalletLockContention,
-            }) => {
-                self.contention_retry_or_terminate(&job, ctx.is_final_attempt)
-                    .await
-            }
+                error: SubmitError::WalletBusy,
+            }) => self.wait_for_wallet(&job, BUSY_WALLET_RETRY).await,
+            Ok(SubmitOutcome::Failed {
+                error: SubmitError::NoWalletReady,
+            }) => self.wait_for_wallet(&job, NO_WALLET_RETRY).await,
 
             Err(e) => JobOutcome::Fail {
                 error: crate::runtime::JobError::new("submit_error", e.to_string()),
@@ -2339,112 +1849,142 @@ impl<G: crate::chain::gateway::ChainGateway + 'static> SubmitHandler<G> {
         }
     }
 
-    /// Route a wallet-contention failure: a plain retry on a non-final attempt, and
-    /// on the FINAL attempt a guarded terminal refund so a charged first submit that
-    /// never recorded an attempt cannot strand in `submitting` forever.
-    ///
-    /// The terminal refund fires ONLY for a first submit (never a replacement, whose
-    /// superseded original is a live broadcaster the confirm authority must own)
-    /// whose record is still `submitting` with no current attempt — i.e. the exact
-    /// state a contention-stranded charged publish is left in, where no recorded
-    /// attempt exists for the recovery sweep to adopt and no transaction is on chain,
-    /// so a refund is safe. Any record that has since recorded an attempt or moved on
-    /// is left as a retry/no-op: the recorded-attempt and confirm paths own it, and
-    /// the single-refund-by-construction insert would not double-refund regardless.
-    async fn contention_retry_or_terminate(
-        &self,
-        job: &SubmitJob,
-        is_final_attempt: bool,
-    ) -> JobOutcome {
-        if !is_final_attempt {
-            return JobOutcome::Fail {
-                error: crate::runtime::JobError::new(
-                    "wallet_lock_contention",
-                    "every candidate wallet is locked; requeue",
-                ),
-            };
-        }
-
-        // A replacement never refunds on contention: its superseded original can still
-        // confirm, so leave the record for the confirm authority rather than refund.
-        if job.replacement_for.is_some() {
-            return JobOutcome::Complete;
-        }
-
-        match self.terminate_stranded_contention(job.record_id).await {
-            Ok(()) => JobOutcome::Complete,
+    /// Put a record no wallet can take right now back in the queue, without using up
+    /// an attempt of the job: a burst of publishes and an empty wallet are waits, not
+    /// failures. A first submit that has waited [`WALLET_WAIT_LIMIT`] is refunded; the
+    /// job of a replacement has that limit for its deadline.
+    async fn wait_for_wallet(&self, job: &SubmitJob, retry_in: chrono::Duration) -> JobOutcome {
+        match refund_if_waited_out(&self.pool, job.record_id).await {
+            Ok(true) => JobOutcome::Complete,
+            Ok(false) => JobOutcome::Defer {
+                until: chrono::Utc::now() + retry_in,
+            },
             Err(e) => JobOutcome::Fail {
                 error: crate::runtime::JobError::new("refund_write_failed", e.to_string()),
             },
         }
     }
 
-    /// Refund a first submit stranded pre-record by exhausted wallet contention, in
-    /// ONE transaction that holds the record row locked across the guard and the
-    /// refund, so a racing generation cannot record an attempt between the check and
-    /// the flip.
+    /// End a submit that cannot succeed, and complete the job (the outcome is recorded
+    /// durably, so the job itself is done).
     ///
-    /// The record is locked `FOR UPDATE`, then the refund fires only while it is still
-    /// `submitting` with no current attempt — the exact pre-record stranded state. A
-    /// concurrent submit's generation claim
-    /// (`UPDATE poe_record SET current_attempt_id = ... WHERE current_attempt_id IS
-    /// NULL`) blocks on this row lock, so it either runs BEFORE (the record then rides
-    /// an attempt and this refund is skipped) or AFTER (this tx committed the record
-    /// terminal, so the claim's guard fails and no second transaction is built). That
-    /// closes the check-then-act window that could otherwise refund a record a
-    /// duplicate job had just begun to anchor.
-    async fn terminate_stranded_contention(&self, record_id: Uuid) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        let stranded: Option<bool> = sqlx::query_scalar(
-            "SELECT (status = 'submitting' AND current_attempt_id IS NULL) \
-             FROM cw_core.poe_record WHERE id = $1 FOR UPDATE",
-        )
-        .bind(record_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-
-        if stranded != Some(true) {
-            // The record recorded an attempt or moved on; the recorded-attempt /
-            // confirm paths own it. Nothing to refund.
-            tx.rollback().await?;
-            return Ok(());
-        }
-
-        // No dedicated RefundReason exists for contention; this is the same pre-record
-        // "could not proceed to build a transaction" terminal as a build failure, so it
-        // shares TxBuildFailed with a contention cause in the detail.
-        let detail = serde_json::json!({
-            "detail": "every candidate wallet stayed locked across all submit attempts; \
-                       the publish could not be built",
-            "cause": "wallet_lock_contention",
-        });
-        crate::chain::confirm::record_permanent_failure_in_tx(
-            &mut tx,
-            record_id,
-            RefundReason::TxBuildFailed,
-            &detail,
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
-    /// Flip the record to `permanent_failure` with its refund intent, then
-    /// complete the job (the failure is recorded durably, so the job itself is
-    /// done).
+    /// The record is refunded, unless a transaction of it can still land. That is so when
+    /// a cancelling replacement could not be made: its original is as live as before, and
+    /// gets its record back.
     async fn terminate(
         &self,
         job: &SubmitJob,
         reason: RefundReason,
         detail: serde_json::Value,
     ) -> JobOutcome {
-        match self.fail_permanently(job.record_id, reason, &detail).await {
+        let ended = async {
+            if !record_permanent_failure(&self.pool, job.record_id, reason, &detail).await? {
+                self.hand_back_to_live_attempt(job.record_id, reason, &detail)
+                    .await?;
+            }
+            Ok::<_, Error>(())
+        };
+        match ended.await {
             Ok(()) => JobOutcome::Complete,
             Err(e) => JobOutcome::Fail {
                 error: crate::runtime::JobError::new("refund_write_failed", e.to_string()),
             },
         }
     }
+
+    /// Point a `submitted` record that rides no attempt at the one of its attempts that
+    /// is still live, and tell the operator that its replacement was not made. The record
+    /// can then be confirmed by that attempt, or have it replaced again.
+    async fn hand_back_to_live_attempt(
+        &self,
+        record_id: Uuid,
+        reason: RefundReason,
+        detail: &serde_json::Value,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        attempt::lock_record_attempts_in_tx(&mut tx, record_id).await?;
+        // At most one attempt of a record is in these states: a unique index sees to it.
+        let live: Option<Uuid> = sqlx::query_scalar(
+            "UPDATE cw_core.poe_record r SET current_attempt_id = a.id \
+             FROM cw_core.chain_attempt a \
+             WHERE r.id = $1 AND r.status = 'submitted' AND r.current_attempt_id IS NULL \
+               AND a.record_id = r.id AND a.status IN ('recorded', 'broadcast', 'stuck') \
+             RETURNING a.id",
+        )
+        .bind(record_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(attempt_id) = live else {
+            tx.rollback().await?;
+            return Ok(());
+        };
+        tracing::warn!(
+            attempt_id = %attempt_id,
+            record_id = %record_id,
+            reason = reason.as_str(),
+            detail = %detail,
+            "a transaction could not be replaced; it stays live"
+        );
+        crate::events::append_subject_event(
+            &mut *tx,
+            crate::chain::confirm::CHAIN_ATTEMPT_SUBJECT_KIND,
+            &attempt_id.to_string(),
+            crate::chain::confirm::REPLACEMENT_FAILED_EVENT,
+            &serde_json::json!({ "reason": reason.as_str(), "detail": detail }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+/// Refund a record that has waited [`WALLET_WAIT_LIMIT`] for a wallet, returning
+/// whether it was refunded.
+///
+/// Only a `submitting` record all of whose attempts are dead waits: nothing of it is on
+/// chain. The wait starts over when an attempt of it dies, since the record was riding
+/// that attempt until then. A cancelling replacement's record is `submitted`, so it is
+/// never refunded here: its original can still confirm.
+///
+/// The record row stays locked from the check to the refund. A concurrent submit's
+/// generation claim blocks on it, so it runs either BEFORE (the record then rides an
+/// attempt, and nothing is refunded) or AFTER (the claim's guard fails, and no
+/// transaction is recorded for a refunded record).
+pub(crate) async fn refund_if_waited_out(pool: &sqlx::PgPool, record_id: Uuid) -> Result<bool> {
+    let mut tx = pool.begin().await?;
+    let waited_out: Option<bool> = sqlx::query_scalar(
+        "SELECT r.status = 'submitting' AND r.current_attempt_id IS NULL \
+                AND greatest(r.created_at, (SELECT max(a.updated_at) FROM cw_core.chain_attempt a \
+                                            WHERE a.record_id = r.id)) \
+                    < now() - make_interval(secs => $2) \
+         FROM cw_core.poe_record r WHERE r.id = $1 FOR UPDATE OF r",
+    )
+    .bind(record_id)
+    .bind(WALLET_WAIT_LIMIT.as_secs_f64())
+    .fetch_optional(&mut *tx)
+    .await?;
+    if waited_out != Some(true) {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+
+    let detail = serde_json::json!({
+        "detail": "no wallet could take the publish in time",
+        "cause": "no_wallet_ready",
+    });
+    let refunded = crate::chain::confirm::record_permanent_failure_in_tx(
+        &mut tx,
+        record_id,
+        RefundReason::TxBuildFailed,
+        &detail,
+    )
+    .await?;
+    if refunded {
+        tx.commit().await?;
+    } else {
+        tx.rollback().await?;
+    }
+    Ok(refunded)
 }
 
 /// The refund-intent detail for an over-budget record.

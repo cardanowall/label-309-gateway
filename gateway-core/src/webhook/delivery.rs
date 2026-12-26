@@ -4,12 +4,11 @@
 //! The fan-out reader explodes one un-fanned `delivery_outbox` row into one
 //! [`webhook_delivery`] row per matching subscription, then stamps the outbox row,
 //! all in one transaction so a crash mid-explode self-heals. The delivery worker
-//! claims due rows with a frontier query that keeps per-subject ordering per
-//! subscription while never blocking one subject (or subscription) behind another,
-//! delivers them, and records the outcome — a success that resets the failure
-//! budget, a transient failure that re-schedules with capped+jittered backoff, or
-//! an exhaustion that drops the event (unblocking later seq) and may auto-disable a
-//! sustained-failing endpoint.
+//! leases an endpoint that has something due, sends it what is due one delivery after
+//! another, and records the outcome under the lease. The events of a subject reach a
+//! subscription in order; a delivery that is waiting for its next try holds up only its
+//! own subject. An endpoint that fails several sends in a row is left alone for a while,
+//! and one that has failed for long enough is disabled.
 //!
 //! [`webhook_delivery`]: crate::webhook
 
@@ -23,12 +22,10 @@ use crate::webhook::projection::{
 };
 use crate::{Error, Result};
 
-/// The thresholds the delivery path reads when recording a failure.
+/// The thresholds the delivery path reads.
 ///
 /// Carried as a value (not read from a config table per call) so the worker is
-/// driven by its constructed config and a test can drive a fast budget. `backoff`
-/// is the per-delivery retry envelope; `auto_disable` is the per-subscription
-/// failure budget.
+/// driven by its constructed config and a test can drive a fast budget.
 #[derive(Debug, Clone, Copy)]
 pub struct DeliveryPolicy {
     /// The first retry delay (doubles each attempt up to `backoff_cap`).
@@ -37,14 +34,18 @@ pub struct DeliveryPolicy {
     pub backoff_cap: Duration,
     /// Consecutive fully-exhausted deliveries that auto-disable the endpoint.
     pub auto_disable_consecutive: i32,
-    /// No successful delivery for this long (while attempts were made) auto-
-    /// disables the endpoint.
+    /// An endpoint that nothing has got through to for this long is disabled when a
+    /// delivery to it is exhausted.
     pub auto_disable_stale: Duration,
-    /// How long an exclusive POST claim-lease is held on a delivery row. It must
-    /// exceed the egress timeout (plus signing/scheduling overhead) so a healthy
-    /// worker always settles its delivery before the lease lapses; a worker that
-    /// crashes mid-POST lets the lease lapse and another worker reclaims the row
-    /// after this long.
+    /// Failed sends in a row after which an endpoint is paused. The first ones may be
+    /// about the events and not about the endpoint.
+    pub pause_after: i32,
+    /// The ceiling the pause is clamped to. It bounds how late an endpoint that is back
+    /// learns of what it missed.
+    pub pause_cap: Duration,
+    /// How long an endpoint is leased for each send. It must exceed the egress timeout, so
+    /// that a healthy worker always settles a send within the lease; after a crash another
+    /// worker takes the endpoint over this much later.
     pub claim_lease: Duration,
 }
 
@@ -55,27 +56,23 @@ impl Default for DeliveryPolicy {
             backoff_cap: Duration::hours(6),
             auto_disable_consecutive: 20,
             auto_disable_stale: Duration::hours(72),
-            // Comfortably above the 10s egress timeout so a live delivery never
-            // races its own lease lapse, yet short enough that a crashed worker's
-            // row is reclaimed promptly.
+            pause_after: 3,
+            pause_cap: Duration::minutes(5),
+            // Comfortably above the 10s egress timeout, and short enough that the
+            // endpoint of a crashed worker is served again soon.
             claim_lease: Duration::seconds(60),
         }
     }
 }
 
-/// A claimed delivery row plus the endpoint material the worker needs to sign and
-/// POST it.
+/// A delivery to make now, with what it takes to sign and POST it.
 ///
-/// Loaded after a claim wins the row: the frozen body, the active secret
-/// ciphertext(s) and the `wrap_key_id` that sealed them, the target URL, and the
-/// attempt accounting. The secrets are still encrypted here; the worker unwraps
-/// them through the keyring just before signing and never persists the plaintext.
+/// The secrets are still encrypted here; the worker unwraps them through the keyring just
+/// before signing and never persists the plaintext.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct ClaimedDelivery {
     /// The delivery row id.
     pub id: Uuid,
-    /// The owning endpoint.
-    pub endpoint_id: Uuid,
     /// The per-delivery `Webhook-Id`.
     pub dedupe_key: String,
     /// The frozen wire envelope bytes, signed verbatim on every attempt.
@@ -273,362 +270,323 @@ async fn insert_delivery(
     Ok(affected)
 }
 
-/// An exclusively claimed delivery: its row id and the lease token the worker must
-/// present on the terminal write so a lost-race worker performs no second POST and
-/// no second state write.
-#[derive(Debug, Clone, Copy)]
-pub struct ClaimedLease {
-    /// The delivery row id.
-    pub id: Uuid,
-    /// The lease token that fences this delivery's POST window. The terminal CAS
-    /// (`record_success`/`record_failure`) requires it to match the row's current
-    /// `claim_token`, so a worker whose lease lapsed (and was re-granted to another
-    /// worker) writes nothing.
-    pub claim_token: Uuid,
+/// SQL: whether a delivery `d` is the first one its subject still owes its endpoint. The
+/// events of a subject go out in order, so the later ones wait. One that has been delivered,
+/// or has used up its attempts, is waited for no longer.
+macro_rules! first_in_line {
+    () => {
+        "d.state = 'pending' AND NOT EXISTS ( \
+             SELECT 1 FROM cw_core.webhook_delivery b \
+              WHERE b.endpoint_id = d.endpoint_id AND b.subject_kind = d.subject_kind \
+                AND b.subject_id = d.subject_id AND b.state = 'pending' \
+                AND b.subject_seq < d.subject_seq)"
+    };
 }
 
-/// Claim up to `limit` due delivery rows, granting each an exclusive POST
-/// claim-lease, inside the caller's transaction.
+/// The right to send to an endpoint, which one worker has at a time.
 ///
-/// Three CTE stages in one statement. The `frontier` CTE is the lowest pending
-/// `subject_seq` per `(endpoint, subject)`: a `delivered` or `failed` predecessor
-/// is settled and does not block, so an exhausted delivery is transparent to
-/// ordering (skip-after-exhaustion). `eligible` filters that frontier to the rows
-/// that are due (`next_attempt_at <= now`), whose endpoint is active, and whose
-/// POST lease is unheld or lapsed (`claim_token IS NULL OR claim_expires_at <
-/// now()`), bounded by `LIMIT`.
-///
-/// The exclusion point is the `claimed` CTE: it ranges **directly over the base
-/// `webhook_delivery` rows** the frontier selected and takes the
-/// `FOR UPDATE SKIP LOCKED` row lock there. The lock must be taken over base-table
-/// rows: a locking clause attached to a CTE that reads from another CTE (such as
-/// `frontier`, which is grouped by `DISTINCT ON` and cannot itself be locked) does
-/// not propagate down to the base rows and silently locks nothing, so two workers
-/// could both compute the same unclaimed id from their own snapshots and both
-/// stamp it. Locking the base rows with `SKIP LOCKED` makes a concurrent claimer
-/// skip a row this transaction holds, and re-checking the due/live/unheld
-/// predicates against the freshly locked row (in both `claimed` and the final
-/// `UPDATE`) means a row whose eligibility changed while a claimer waited on the
-/// lock is no longer granted. Exactly one worker wins a delivery's POST window.
-///
-/// The outer `UPDATE` then stamps a fresh `claim_token` + `claim_expires_at` on
-/// the locked, still-eligible rows and returns the token. The row stays `pending`
-/// (the lease, not the state, is the exclusion), so a crashed owner's lease lapses
-/// by TTL and the row is reclaimable — at-least-once is preserved. Cross-subject
-/// and cross-endpoint rows are independent frontier groups, so one slow subject
-/// never blocks another and one slow endpoint never blocks another subscriber.
-pub async fn claim_due(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+/// It keeps the events of a subject in order, and it keeps an endpoint that does not answer
+/// from holding more than one sender. What a worker records counts only while it has the
+/// lease: after a pause longer than that another one may be sending the same delivery.
+#[derive(Debug, Clone, Copy)]
+pub struct EndpointLease {
+    /// The endpoint.
+    pub endpoint_id: Uuid,
+    token: Uuid,
+}
+
+/// How many endpoints of one account, or of an operator, are served at once. One owner may
+/// have more than a pass has room for, and if they all answer slowly, nobody else would get
+/// their events.
+const ENDPOINTS_PER_OWNER: i64 = 4;
+
+/// SQL: whether an endpoint `e` may be sent to now, and nobody has it.
+macro_rules! free_to_send {
+    () => {
+        "e.status = 'active' AND e.deleted_at IS NULL \
+         AND (e.next_send_at IS NULL OR e.next_send_at <= now()) \
+         AND (e.claim_expires_at IS NULL OR e.claim_expires_at <= now())"
+    };
+}
+
+/// Lease up to `limit` endpoints that have a delivery due, those served longest ago first, and
+/// no more than `ENDPOINTS_PER_OWNER` for each owner.
+pub async fn claim_endpoints(
+    pool: &sqlx::PgPool,
     limit: i64,
     lease: Duration,
-) -> Result<Vec<ClaimedLease>> {
-    let lease_secs = lease.num_seconds().max(1) as f64;
-    let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        r#"
-        WITH frontier AS (
-            SELECT DISTINCT ON (endpoint_id, subject_kind, subject_id)
-                id, endpoint_id, subject_seq, next_attempt_at,
-                claim_token, claim_expires_at
-            FROM cw_core.webhook_delivery
-            WHERE state = 'pending'
-            ORDER BY endpoint_id, subject_kind, subject_id, subject_seq
-        ),
-        eligible AS (
-            SELECT id
-            FROM frontier
-            WHERE next_attempt_at <= now()
-              AND (claim_token IS NULL OR claim_expires_at < now())
-              AND endpoint_id IN (
-                  SELECT id FROM cw_core.webhook_endpoint
-                  WHERE status = 'active' AND deleted_at IS NULL
-              )
-            ORDER BY subject_seq
-            LIMIT $1
-        ),
-        claimed AS (
-            SELECT d.id
-            FROM cw_core.webhook_delivery d
-            WHERE d.id IN (SELECT id FROM eligible)
-              AND d.state = 'pending'
-              AND d.next_attempt_at <= now()
-              AND (d.claim_token IS NULL OR d.claim_expires_at < now())
-            FOR UPDATE SKIP LOCKED
-        )
-        UPDATE cw_core.webhook_delivery d
-           SET claim_token = gen_random_uuid(),
-               claim_expires_at = now() + make_interval(secs => $2)
-          FROM claimed c
-         WHERE d.id = c.id
-           AND d.state = 'pending'
-           AND d.next_attempt_at <= now()
-           AND (d.claim_token IS NULL OR d.claim_expires_at < now())
-        RETURNING d.id, d.claim_token
-        "#,
-    )
+) -> Result<Vec<EndpointLease>> {
+    let mut tx = pool.begin().await?;
+    // One worker chooses at a time. Two at once would each count only what the other had
+    // before, and together give an owner more than their share.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('webhook_endpoint_claim')::bigint)")
+        .execute(&mut *tx)
+        .await?;
+    // The conditions stand twice: `due` is of the snapshot, and an endpoint that has been
+    // paused or moved since is recognised only on the row that is locked.
+    let claimed: Vec<(Uuid, Uuid)> = sqlx::query_as(concat!(
+        "WITH due AS ( \
+             SELECT e.id, \
+                    row_number() OVER (PARTITION BY e.account_id, e.operator_id \
+                                       ORDER BY e.claim_expires_at NULLS FIRST) \
+                    + (SELECT count(*) FROM cw_core.webhook_endpoint o \
+                        WHERE (o.account_id = e.account_id OR o.operator_id = e.operator_id) \
+                          AND o.claim_token IS NOT NULL AND o.claim_expires_at > now()) \
+                    AS place \
+               FROM cw_core.webhook_endpoint e \
+              WHERE ",
+        free_to_send!(),
+        "       AND EXISTS (SELECT 1 FROM cw_core.webhook_delivery d \
+                             WHERE d.endpoint_id = e.id AND d.next_attempt_at <= now() AND ",
+        first_in_line!(),
+        ")) \
+         UPDATE cw_core.webhook_endpoint \
+            SET claim_token = gen_random_uuid(), \
+                claim_expires_at = now() + make_interval(secs => $2) \
+          WHERE id IN ( \
+             SELECT e.id FROM cw_core.webhook_endpoint e JOIN due ON due.id = e.id \
+              WHERE due.place <= $3 AND ",
+        free_to_send!(),
+        "     ORDER BY e.claim_expires_at NULLS FIRST LIMIT $1 \
+                FOR UPDATE OF e SKIP LOCKED) \
+         RETURNING id, claim_token"
+    ))
     .bind(limit)
-    .bind(lease_secs)
-    .fetch_all(&mut **tx)
+    .bind(lease.as_seconds_f64())
+    .bind(ENDPOINTS_PER_OWNER)
+    .fetch_all(&mut *tx)
     .await?;
-    Ok(rows
+    tx.commit().await?;
+    Ok(claimed
         .into_iter()
-        .map(|(id, claim_token)| ClaimedLease { id, claim_token })
+        .map(|(endpoint_id, token)| EndpointLease { endpoint_id, token })
         .collect())
 }
 
-/// Load the endpoint material for a claimed delivery so the worker can sign and
-/// POST it. Returns `None` if the row vanished (a soft-delete cascade) between the
-/// claim and the load.
-pub async fn load_for_delivery(
-    pool: &sqlx::PgPool,
-    delivery_id: Uuid,
-) -> Result<Option<ClaimedDelivery>> {
-    let row = sqlx::query_as::<_, ClaimedDelivery>(
-        "SELECT d.id, d.endpoint_id, d.dedupe_key, d.body, d.attempts, d.max_attempts, \
-                e.url, e.secret_enc, e.secret_next_enc, e.wrap_key_id \
-         FROM cw_core.webhook_delivery d \
-         JOIN cw_core.webhook_endpoint e ON e.id = d.endpoint_id \
-         WHERE d.id = $1",
-    )
-    .bind(delivery_id)
-    .fetch_optional(pool)
+/// When a delivery becomes due that nobody is sending now, or `None` when none is waiting.
+pub async fn next_due(pool: &sqlx::PgPool) -> Result<Option<DateTime<Utc>>> {
+    let due = sqlx::query_scalar(concat!(
+        "SELECT min(greatest(d.next_attempt_at, e.next_send_at, \
+                    CASE WHEN e.claim_token IS NOT NULL THEN e.claim_expires_at END)) \
+           FROM cw_core.webhook_delivery d \
+           JOIN cw_core.webhook_endpoint e ON e.id = d.endpoint_id \
+          WHERE e.status = 'active' AND e.deleted_at IS NULL AND ",
+        first_in_line!()
+    ))
+    .fetch_one(pool)
     .await?;
-    Ok(row)
+    Ok(due)
 }
 
-/// Record a successful (`2xx`) delivery: mark it delivered, stamp the status, and
-/// reset the endpoint's failure budget (`consecutive_failures = 0`,
-/// `last_success_at = now()`), all in one transaction.
-///
-/// The terminal CAS is fenced on `claim_token`: only the worker that still holds
-/// the lease this delivery was POSTed under writes the outcome. A worker whose
-/// lease lapsed (so another worker re-claimed and is re-delivering the row) matches
-/// nothing and writes no second state, which is what makes a lost race a no-op
-/// rather than a double terminal write.
-pub async fn record_success(
-    pool: &sqlx::PgPool,
-    delivery_id: Uuid,
-    claim_token: Uuid,
-    status: u16,
-) -> Result<()> {
-    let mut tx = pool.begin().await?;
-    let endpoint_id: Option<Uuid> = sqlx::query_scalar(
-        "UPDATE cw_core.webhook_delivery \
-         SET state = 'delivered', delivered_at = now(), attempts = attempts + 1, \
-             last_status = $3, last_error = NULL, \
-             claim_token = NULL, claim_expires_at = NULL \
-         WHERE id = $1 AND state = 'pending' AND claim_token = $2 \
-         RETURNING endpoint_id",
-    )
-    .bind(delivery_id)
-    .bind(claim_token)
-    .bind(i32::from(status))
-    .fetch_optional(&mut *tx)
-    .await?;
+impl EndpointLease {
+    /// Renew the lease and get the oldest delivery that is due. `None` when there is none, when
+    /// the endpoint is not to be sent to any more, and when the lease is lost or has run out:
+    /// it does not count against the owner any more, who may have others served instead.
+    pub async fn next(
+        &self,
+        pool: &sqlx::PgPool,
+        lease: Duration,
+    ) -> Result<Option<ClaimedDelivery>> {
+        let delivery = sqlx::query_as(concat!(
+            "WITH endpoint AS ( \
+                 UPDATE cw_core.webhook_endpoint \
+                    SET claim_expires_at = now() + make_interval(secs => $3) \
+                  WHERE id = $1 AND claim_token = $2 AND claim_expires_at > now() \
+                    AND status = 'active' AND deleted_at IS NULL \
+                    AND (next_send_at IS NULL OR next_send_at <= now()) \
+                 RETURNING url, secret_enc, secret_next_enc, wrap_key_id) \
+             SELECT d.id, d.dedupe_key, d.body, d.attempts, d.max_attempts, \
+                    e.url, e.secret_enc, e.secret_next_enc, e.wrap_key_id \
+               FROM endpoint e CROSS JOIN cw_core.webhook_delivery d \
+              WHERE d.endpoint_id = $1 AND d.next_attempt_at <= now() AND ",
+            first_in_line!(),
+            " ORDER BY d.id LIMIT 1"
+        ))
+        .bind(self.endpoint_id)
+        .bind(self.token)
+        .bind(lease.as_seconds_f64())
+        .fetch_optional(pool)
+        .await?;
+        Ok(delivery)
+    }
 
-    if let Some(endpoint_id) = endpoint_id {
-        sqlx::query(
+    /// Record a delivery the endpoint has acknowledged. With that it is healthy.
+    pub async fn record_success(
+        &self,
+        pool: &sqlx::PgPool,
+        delivery: &ClaimedDelivery,
+        status: u16,
+    ) -> Result<()> {
+        let mut tx = pool.begin().await?;
+        let endpoint = sqlx::query(
             "UPDATE cw_core.webhook_endpoint \
-             SET consecutive_failures = 0, last_success_at = now(), updated_at = now() \
-             WHERE id = $1",
+                SET last_success_at = now(), consecutive_failures = 0, failed_sends = 0, \
+                    failing_since = NULL, unsigned_since = NULL, next_send_at = NULL, \
+                    updated_at = now() \
+              WHERE id = $1 AND claim_token = $2",
         )
-        .bind(endpoint_id)
+        .bind(self.endpoint_id)
+        .bind(self.token)
         .execute(&mut *tx)
         .await?;
-    }
-    tx.commit().await?;
-    Ok(())
-}
-
-/// The outcome the worker re-schedules a delivery on after a non-2xx attempt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FailureOutcome {
-    /// The delivery stays `pending`; retry at the carried instant.
-    Retry {
-        /// When the delivery becomes due again.
-        next_attempt_at: DateTime<Utc>,
-    },
-    /// The delivery exhausted its attempts and is now a terminal dead-letter; the
-    /// next seq for its `(endpoint, subject)` is unblocked.
-    Exhausted,
-}
-
-/// Record a failed attempt (a non-2xx status, a timeout, an egress refusal).
-///
-/// Bumps `attempts` and stamps the status/error. If attempts remain the delivery
-/// stays `pending` with `next_attempt_at` set to the capped+jittered backoff and a
-/// [`FailureOutcome::Retry`] is returned. If the attempt was the last the delivery
-/// flips to `failed` (the dead-letter), the endpoint's `consecutive_failures` is
-/// incremented, the endpoint is auto-disabled when the budget is exhausted, and
-/// [`FailureOutcome::Exhausted`] is returned. `status` is `None` for a transport
-/// error that produced no HTTP status (timeout, connection refused, egress refusal).
-pub async fn record_failure(
-    pool: &sqlx::PgPool,
-    delivery_id: Uuid,
-    claim_token: Uuid,
-    status: Option<u16>,
-    error: &str,
-    policy: &DeliveryPolicy,
-) -> Result<FailureOutcome> {
-    let mut tx = pool.begin().await?;
-
-    // Bump the attempt and read back the new count + the budget + the endpoint so
-    // the terminal decision is made from the freshly written state. Fenced on
-    // `claim_token`: only the worker still holding this delivery's lease records the
-    // failure, so a worker that lost the lease race writes nothing and double-counts
-    // no attempt.
-    let bumped: Option<(Uuid, i32, i32)> = sqlx::query_as(
-        "UPDATE cw_core.webhook_delivery \
-         SET attempts = attempts + 1, last_status = $3, last_error = $4 \
-         WHERE id = $1 AND state = 'pending' AND claim_token = $2 \
-         RETURNING endpoint_id, attempts, max_attempts",
-    )
-    .bind(delivery_id)
-    .bind(claim_token)
-    .bind(status.map(i32::from))
-    .bind(error)
-    .fetch_optional(&mut *tx)
-    .await?;
-
-    let Some((endpoint_id, attempts, max_attempts)) = bumped else {
-        // The row was no longer pending under this lease (a redrive, a delete, or a
-        // lapsed-lease takeover raced the attempt); nothing to re-schedule.
+        if endpoint.rows_affected() == 1 {
+            sqlx::query(
+                "UPDATE cw_core.webhook_delivery \
+                    SET state = 'delivered', delivered_at = now(), attempts = attempts + 1, \
+                        last_status = $2, last_error = NULL \
+                  WHERE id = $1 AND state = 'pending'",
+            )
+            .bind(delivery.id)
+            .bind(i32::from(status))
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
-        return Ok(FailureOutcome::Exhausted);
-    };
+        Ok(())
+    }
 
-    if attempts < max_attempts {
-        // Attempts remain: stay pending, schedule the next try with the application
-        // retry envelope (capped + jittered), and release the lease so the
-        // rescheduled row can be re-claimed when it next comes due.
-        let next_attempt_at = next_attempt_at(attempts, policy);
+    /// Record a send that failed: a status other than 2xx, or none at all when the request
+    /// did not get that far.
+    ///
+    /// The delivery is due again after a backoff of its own, or it is a dead letter when this
+    /// was its last attempt. The endpoint is paused when it keeps failing, and disabled when a
+    /// dead letter shows that it has for long enough.
+    pub async fn record_failure(
+        &self,
+        pool: &sqlx::PgPool,
+        delivery: &ClaimedDelivery,
+        status: Option<u16>,
+        error: &str,
+        policy: &DeliveryPolicy,
+    ) -> Result<()> {
+        let mut tx = pool.begin().await?;
+        let endpoint: Option<(i32, i32, bool)> = sqlx::query_as(
+            "SELECT failed_sends, consecutive_failures, \
+                    coalesce(failing_since <= now() - make_interval(secs => $3), false) \
+               FROM cw_core.webhook_endpoint \
+              WHERE id = $1 AND claim_token = $2 FOR UPDATE",
+        )
+        .bind(self.endpoint_id)
+        .bind(self.token)
+        .bind(policy.auto_disable_stale.as_seconds_f64())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((failed_sends, exhausted_before, stale)) = endpoint else {
+            return Ok(());
+        };
+
+        let attempts = delivery.attempts + 1;
+        let exhausted = attempts >= delivery.max_attempts;
         sqlx::query(
             "UPDATE cw_core.webhook_delivery \
-             SET next_attempt_at = $2, claim_token = NULL, claim_expires_at = NULL \
-             WHERE id = $1 AND state = 'pending'",
+                SET state = $2, attempts = $3, last_status = $4, last_error = $5, \
+                    next_attempt_at = $6 \
+              WHERE id = $1 AND state = 'pending'",
         )
-        .bind(delivery_id)
-        .bind(next_attempt_at)
+        .bind(delivery.id)
+        .bind(if exhausted { "failed" } else { "pending" })
+        .bind(attempts)
+        .bind(status.map(i32::from))
+        .bind(error)
+        .bind(next_attempt_at(attempts, policy))
         .execute(&mut *tx)
         .await?;
-        tx.commit().await?;
-        return Ok(FailureOutcome::Retry { next_attempt_at });
-    }
 
-    // Exhausted: the row is the terminal dead-letter. Skip-after-exhaustion means
-    // the next pending seq for this (endpoint, subject) is no longer blocked by it
-    // (the frontier excludes a failed row). The lease is released as the row leaves
-    // `pending`.
-    sqlx::query(
-        "UPDATE cw_core.webhook_delivery \
-         SET state = 'failed', claim_token = NULL, claim_expires_at = NULL \
-         WHERE id = $1 AND state = 'pending'",
-    )
-    .bind(delivery_id)
-    .execute(&mut *tx)
-    .await?;
+        let failed_sends = failed_sends.saturating_add(1);
+        let consecutive = exhausted_before + i32::from(exhausted);
+        let paused_until = (failed_sends >= policy.pause_after)
+            .then(|| Utc::now() + pause(failed_sends - policy.pause_after + 1, policy));
+        sqlx::query(
+            "UPDATE cw_core.webhook_endpoint \
+                SET failed_sends = $2, consecutive_failures = $3, next_send_at = $4, \
+                    failing_since = coalesce(failing_since, now()), unsigned_since = NULL, \
+                    updated_at = now() \
+              WHERE id = $1",
+        )
+        .bind(self.endpoint_id)
+        .bind(failed_sends)
+        .bind(consecutive)
+        .bind(paused_until)
+        .execute(&mut *tx)
+        .await?;
 
-    // The endpoint accrues one more consecutive exhaustion; read back the new
-    // accumulator and the last-success window so the auto-disable decision is made
-    // from the written state.
-    let (consecutive, last_success_at): (i32, Option<DateTime<Utc>>) = sqlx::query_as(
-        "UPDATE cw_core.webhook_endpoint \
-         SET consecutive_failures = consecutive_failures + 1, updated_at = now() \
-         WHERE id = $1 \
-         RETURNING consecutive_failures, last_success_at",
-    )
-    .bind(endpoint_id)
-    .fetch_one(&mut *tx)
-    .await?;
-
-    if let Some(reason) = auto_disable_reason(consecutive, last_success_at, policy) {
-        disable_endpoint(&mut tx, endpoint_id, reason).await?;
-    }
-
-    tx.commit().await?;
-    Ok(FailureOutcome::Exhausted)
-}
-
-/// Release a claimed delivery for a later retry WITHOUT recording a delivery
-/// failure, for a local custody gap (this replica does not hold the endpoint's wrap
-/// key, so it cannot sign here even though the endpoint and receiver are fine).
-///
-/// A custody gap is not a delivery failure: it must not consume the per-delivery
-/// attempt budget or feed the per-endpoint auto-disable accumulator, or a keyless
-/// replica repeatedly winning the row would dead-letter the delivery and auto-disable
-/// a perfectly live endpoint. This re-arms the row (`next_attempt_at` bounded by the
-/// first-retry backoff, lease cleared) so a key-holding replica can claim it, leaving
-/// `attempts`, `consecutive_failures`, and the endpoint status untouched. Fenced on
-/// `claim_token` so a lapsed-lease takeover by another worker is a no-op here too.
-pub async fn release_for_custody_retry(
-    pool: &sqlx::PgPool,
-    delivery_id: Uuid,
-    claim_token: Uuid,
-    policy: &DeliveryPolicy,
-) -> Result<()> {
-    // Re-arm at the first-retry backoff (jittered, capped) so a keyless replica does
-    // not hot-loop the row, but a key-holding replica picks it up promptly. `attempts`
-    // is the count consumed; passing 1 yields the base interval without bumping it.
-    let next_attempt_at = next_attempt_at(1, policy);
-    sqlx::query(
-        "UPDATE cw_core.webhook_delivery \
-         SET next_attempt_at = $2, claim_token = NULL, claim_expires_at = NULL, \
-             last_error = $3 \
-         WHERE id = $1 AND state = 'pending' AND claim_token = $4",
-    )
-    .bind(delivery_id)
-    .bind(next_attempt_at)
-    .bind("webhook secret wrap key unavailable on this instance; awaiting a key-holding replica")
-    .bind(claim_token)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-/// Whether a sustained-failing endpoint should now be auto-disabled, and why.
-///
-/// `consecutive` exhausted deliveries past the budget is the primary trigger; a
-/// stale window (no success for `auto_disable_stale` while attempts were made) is
-/// the secondary one. Returns the `disabled_reason` to record, or `None` to leave
-/// the endpoint active.
-fn auto_disable_reason(
-    consecutive: i32,
-    last_success_at: Option<DateTime<Utc>>,
-    policy: &DeliveryPolicy,
-) -> Option<&'static str> {
-    if consecutive >= policy.auto_disable_consecutive {
-        return Some("consecutive_failures");
-    }
-    // The stale window only fires once the endpoint has been attempted (this path
-    // runs after an exhaustion, so it has) and has gone too long without a success.
-    // An endpoint that has never succeeded is stale once it has been failing for
-    // the window relative to its first attempt; we anchor on last_success_at when
-    // present and treat its absence as "never succeeded", which the consecutive
-    // budget already bounds, so the stale arm only adds the time-based cutoff for an
-    // endpoint that DID succeed once and then went dark.
-    if let Some(last_success) = last_success_at {
-        if Utc::now() - last_success >= policy.auto_disable_stale {
-            return Some("stale");
+        if exhausted {
+            tracing::info!(delivery_id = %delivery.id, "a webhook delivery is a dead letter");
+            if consecutive >= policy.auto_disable_consecutive {
+                disable_endpoint(&mut tx, self.endpoint_id, "consecutive_failures").await?;
+            } else if stale {
+                disable_endpoint(&mut tx, self.endpoint_id, "stale").await?;
+            }
         }
+        tx.commit().await?;
+        Ok(())
     }
-    None
+
+    /// Leave the endpoint for a moment, because this instance cannot sign for it: another one
+    /// may hold the key. That says nothing about the receiver, so no attempt is counted.
+    ///
+    /// When none has signed for as long as an endpoint may keep failing, no instance can sign
+    /// for it, and it is disabled so that its owner hears of it.
+    pub async fn record_unsigned(
+        &self,
+        pool: &sqlx::PgPool,
+        delivery: &ClaimedDelivery,
+        policy: &DeliveryPolicy,
+    ) -> Result<()> {
+        let mut tx = pool.begin().await?;
+        let hopeless: Option<bool> = sqlx::query_scalar(
+            "UPDATE cw_core.webhook_endpoint \
+                SET next_send_at = now() + make_interval(secs => $3), \
+                    unsigned_since = coalesce(unsigned_since, now()) \
+              WHERE id = $1 AND claim_token = $2 \
+             RETURNING unsigned_since <= now() - make_interval(secs => $4)",
+        )
+        .bind(self.endpoint_id)
+        .bind(self.token)
+        .bind(policy.backoff_base.as_seconds_f64())
+        .bind(policy.auto_disable_stale.as_seconds_f64())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(hopeless) = hopeless else {
+            return Ok(());
+        };
+        sqlx::query(
+            "UPDATE cw_core.webhook_delivery SET last_error = 'signing-unavailable' \
+              WHERE id = $1 AND state = 'pending'",
+        )
+        .bind(delivery.id)
+        .execute(&mut *tx)
+        .await?;
+        if hopeless {
+            disable_endpoint(&mut tx, self.endpoint_id, "signing_unavailable").await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Give the endpoint back. `claim_expires_at` stays to say when it was last served.
+    pub async fn release(self, pool: &sqlx::PgPool) -> Result<()> {
+        sqlx::query(
+            "UPDATE cw_core.webhook_endpoint \
+                SET claim_token = NULL, claim_expires_at = now() \
+              WHERE id = $1 AND claim_token = $2",
+        )
+        .bind(self.endpoint_id)
+        .bind(self.token)
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
 }
 
 /// Flip an endpoint to `disabled`, recording the reason and emitting the
-/// `webhook.endpoint_disabled` event on its owner subject — exactly once per logical
-/// enabled→disabled transition.
+/// `webhook.endpoint_disabled` event on its owner subject.
 ///
 /// A disabled endpoint is excluded from fan-out matching (the active filter) and
 /// from the delivery claim, so it stops costing egress and outbox growth. The
 /// emitted event rides the endpoint owner's subject so an operator's own
-/// firehose/SSE consumer is told the moment an endpoint is auto-disabled.
-///
-/// The status flip and the alert event are gated together on the `rows_affected`
-/// of the flip: the `status <> 'disabled'` guard makes only the first caller's
-/// UPDATE touch a row, and only that caller appends the event. A concurrent
-/// exhaustion that finds the endpoint already disabled (another delivery worker
-/// flipped it first) updates zero rows and appends nothing, so two workers racing
-/// on the same exhausted endpoint emit a single disable event rather than a
-/// duplicate per worker.
+/// firehose/SSE consumer is told the moment an endpoint is auto-disabled. One that its
+/// owner has disabled in the meantime is left as it is.
 async fn disable_endpoint(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     endpoint_id: Uuid,
@@ -645,9 +603,6 @@ async fn disable_endpoint(
     .await?
     .rows_affected();
 
-    // Only the transition from enabled→disabled appends the alert. If the row was
-    // already disabled (a concurrent worker won the flip), this is a no-op so the
-    // disable event is emitted exactly once for the one logical transition.
     if flipped == 0 {
         return Ok(());
     }
@@ -715,44 +670,34 @@ async fn endpoint_owner(
     }
 }
 
-/// Compute the next retry instant: exponential `base * 2^(attempt-1)`, clamped to
-/// `cap`, with full jitter (a uniform draw in `[0, capped]`).
-///
-/// `attempts` is the count already consumed (so the first retry uses `base`). Full
-/// jitter spreads a thundering herd of receivers that all failed at once; the cap
-/// bounds the tail so the worst-case horizon stays the application envelope rather
-/// than the runtime's uncapped doubling.
+/// When a delivery is tried again after `attempts` of them: the doubled base, clamped to the
+/// cap, of which a random half is taken off. That spreads the retries of receivers that all
+/// failed at once, and leaves a receiver that is restarting the time to do so.
 fn next_attempt_at(attempts: i32, policy: &DeliveryPolicy) -> DateTime<Utc> {
-    let capped = backoff_interval(attempts, policy);
-    let capped_secs = capped.num_seconds().max(0);
-    // Full jitter: a uniform draw in [0, capped]. A zero ceiling (a sub-second
-    // base) degenerates to an immediate retry, which is correct.
-    let jittered = if capped_secs == 0 {
-        0
-    } else {
-        jitter_secs(capped_secs)
-    };
-    Utc::now() + Duration::seconds(jittered)
+    let interval = doubling(attempts, policy.backoff_base, policy.backoff_cap).num_seconds();
+    Utc::now() + Duration::seconds(interval - jitter_secs(interval / 2))
 }
 
-/// The capped (pre-jitter) backoff interval for `attempts` already consumed.
-fn backoff_interval(attempts: i32, policy: &DeliveryPolicy) -> Duration {
-    let base = policy.backoff_base.num_seconds().max(0);
-    // base * 2^(attempts-1), saturated so a large attempt count never overflows.
-    let shift = u32::try_from(attempts.max(1) - 1)
-        .unwrap_or(u32::MAX)
-        .min(62);
+/// How long an endpoint is left alone after `failures` sends that were each one too many.
+fn pause(failures: i32, policy: &DeliveryPolicy) -> Duration {
+    doubling(failures, policy.backoff_base, policy.pause_cap)
+}
+
+/// `base`, doubled for each of `times` after the first, and clamped to `cap`.
+fn doubling(times: i32, base: Duration, cap: Duration) -> Duration {
+    let base = base.num_seconds().max(0);
+    // Saturated so a large count never overflows.
+    let shift = u32::try_from(times.max(1) - 1).unwrap_or(u32::MAX).min(62);
     let raw = base.saturating_mul(1i64 << shift);
-    let cap = policy.backoff_cap.num_seconds().max(0);
-    Duration::seconds(raw.min(cap))
+    Duration::seconds(raw.min(cap.num_seconds().max(0)))
 }
 
-/// A uniform random integer in `[0, max]` (inclusive) for full-jitter backoff.
+/// A uniform random integer in `[0, max]` (inclusive).
 fn jitter_secs(max: i64) -> i64 {
     let mut buf = [0u8; 8];
     // A jitter draw need not be cryptographically strong, but the keyring already
     // depends on getrandom, so use it rather than pulling another RNG crate.
-    if getrandom::getrandom(&mut buf).is_err() {
+    if getrandom::fill(&mut buf).is_err() {
         // On the practically-impossible entropy failure, fall back to the full cap
         // (still a valid, bounded delay) rather than panicking in the worker loop.
         return max;
@@ -776,75 +721,25 @@ mod tests {
     fn backoff_doubles_then_caps() {
         let p = policy();
         // 10s, 20s, 40s, ... doubling.
-        assert_eq!(backoff_interval(1, &p), Duration::seconds(10));
-        assert_eq!(backoff_interval(2, &p), Duration::seconds(20));
-        assert_eq!(backoff_interval(3, &p), Duration::seconds(40));
+        let backoff_interval = |attempts| doubling(attempts, p.backoff_base, p.backoff_cap);
+        assert_eq!(backoff_interval(1), Duration::seconds(10));
+        assert_eq!(backoff_interval(2), Duration::seconds(20));
+        assert_eq!(backoff_interval(3), Duration::seconds(40));
         // The tail clamps at the 6h cap rather than growing unbounded.
-        assert_eq!(backoff_interval(30, &p), Duration::hours(6));
-        assert_eq!(backoff_interval(62, &p), Duration::hours(6));
+        assert_eq!(backoff_interval(30), Duration::hours(6));
+        assert_eq!(backoff_interval(62), Duration::hours(6));
     }
 
     #[test]
-    fn jitter_stays_within_the_capped_interval() {
+    fn a_retry_is_spread_over_the_later_half_of_its_interval() {
         let p = policy();
-        // The jittered next-attempt instant is never further out than the cap, and
-        // never in the past, across many draws.
-        for attempts in [1, 5, 30] {
-            let cap = backoff_interval(attempts, &p);
-            for _ in 0..200 {
-                let now = Utc::now();
-                let next = next_attempt_at(attempts, &p);
-                let delta = next - now;
-                assert!(delta >= Duration::zero(), "next attempt is not in the past");
-                // Allow a small slack for the now() taken inside next_attempt_at.
-                assert!(
-                    delta <= cap + Duration::seconds(1),
-                    "jittered delay {delta:?} exceeds the cap {cap:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn jitter_is_not_always_the_ceiling() {
-        // Full jitter must actually spread: over many draws at a wide interval the
-        // values are not all the ceiling (which a no-jitter schedule would be).
-        let cap = 1000i64;
-        let mut distinct = std::collections::BTreeSet::new();
-        for _ in 0..200 {
-            distinct.insert(jitter_secs(cap));
-        }
-        assert!(
-            distinct.len() > 10,
-            "full jitter must produce a spread of delays, got {} distinct",
-            distinct.len()
-        );
-    }
-
-    #[test]
-    fn auto_disable_on_the_consecutive_budget() {
-        let p = policy();
-        // Below the budget: stay active.
-        assert_eq!(
-            auto_disable_reason(p.auto_disable_consecutive - 1, None, &p),
-            None
-        );
-        // At the budget: disable for consecutive failures.
-        assert_eq!(
-            auto_disable_reason(p.auto_disable_consecutive, None, &p),
-            Some("consecutive_failures")
-        );
-    }
-
-    #[test]
-    fn auto_disable_on_a_stale_window() {
-        let p = policy();
-        // An endpoint that succeeded long ago and is now failing is stale even
-        // before the consecutive budget is reached.
-        let long_ago = Utc::now() - Duration::hours(100);
-        assert_eq!(auto_disable_reason(1, Some(long_ago), &p), Some("stale"));
-        // A recent success keeps it active.
-        let recent = Utc::now() - Duration::minutes(5);
-        assert_eq!(auto_disable_reason(1, Some(recent), &p), None);
+        let delays: std::collections::BTreeSet<i64> = (0..200)
+            .map(|_| (next_attempt_at(10, &p) - Utc::now()).num_seconds())
+            .collect();
+        // 10 s doubled nine times.
+        let interval = 5120;
+        assert!(delays.first().unwrap() >= &(interval / 2 - 1), "{delays:?}");
+        assert!(delays.last().unwrap() <= &interval, "{delays:?}");
+        assert!(delays.len() > 100, "the retries do not come all at once");
     }
 }

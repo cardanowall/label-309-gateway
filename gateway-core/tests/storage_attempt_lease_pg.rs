@@ -3,10 +3,9 @@
 //!
 //! Two contracts are pinned here:
 //!
-//!   - The POST-window lease release is TOKEN-FENCED: a handler whose lease lapsed
-//!     and was re-granted to a recovery sweep cannot wipe the sweep's fresh lease by
-//!     releasing under its own stale token. The release matches no row and is a
-//!     benign no-op.
+//!   - The lease on sending belongs to one holder at a time. It lasts as long as the
+//!     send, however long that is; a holder that lost it stops sending and cannot touch
+//!     its successor's.
 //!   - The lost-then-vanished reserve race CONVERGES: when a reserve loses the
 //!     live-slot race to a contender that has already committed the bytes, the
 //!     reservation returns a dedup success carrying the committed receipt, never an
@@ -16,14 +15,19 @@
 
 #![cfg(feature = "pg-tests")]
 
+use std::time::Duration;
+
 use age::secrecy::SecretString;
 use ans104::{Ans104Signer, ArweaveJwkSigner, Tag};
+use gateway_core::ledger::charge::Charge;
+use gateway_core::page::Page;
 use gateway_core::storage::{
-    claim_post_lease, commit_attempt, insert_credit_entry, promote_to_durable, race_window,
-    release_post_lease, reserve_attempt, stage_stream, AuthorizedFunding, CreditEntry, CreditKind,
-    ReserveOutcome, ReserveSpec, SettleOutcome, StorageReceipt,
+    commit_attempt, insert_credit_entry, list_all_sources, list_unsettled, load_attempt,
+    race_window, reserve_attempt, AttemptState, AuthorizedFunding, CreditCost, CreditEntry,
+    CreditKind, PostLease, ReleaseReason, ReserveOutcome, ReserveSpec, StorageError,
+    StorageReceipt,
 };
-use gateway_core::testsupport::TestDb;
+use gateway_core::testsupport::{stage, staging_area, TestDb};
 use gateway_core::wallet::config::Network;
 use gateway_core::wallet::keyring::{arweave_address, unlock, UnlockedKeyring};
 use rust_decimal::Decimal;
@@ -144,14 +148,12 @@ async fn fund_balance(pool: &sqlx::PgPool, account_id: Uuid, micros: i64) {
     .expect("seed balance");
 }
 
-/// A reserved attempt plus the temp dirs keeping its durable staged file alive.
+/// A reserved attempt plus the temp dir keeping its durable staged file alive.
 struct Reserved {
     attempt_id: Uuid,
     sha256: [u8; 32],
     #[allow(dead_code)]
     durable: tempfile::TempDir,
-    #[allow(dead_code)]
-    scratch: tempfile::TempDir,
 }
 
 /// Sign, stage, and `reserve_attempt` real bytes for `content`, returning the
@@ -164,17 +166,9 @@ async fn reserve(
     source: Uuid,
     content: &[u8],
 ) -> Reserved {
-    let scratch = tempfile::tempdir().expect("scratch dir");
     let durable = tempfile::tempdir().expect("durable dir");
-
-    let chunk = content.to_vec();
-    let staged = stage_stream(
-        scratch.path(),
-        1 << 20,
-        futures_util::stream::iter(vec![Ok::<Vec<u8>, std::convert::Infallible>(chunk)]),
-    )
-    .await
-    .expect("stage the content");
+    let area = staging_area(durable.path());
+    let staged = stage(&area, content).await;
     let sha256 = staged.sha256;
     let bytes = staged.bytes;
 
@@ -192,9 +186,12 @@ async fn reserve(
         .expect("sign the data item once");
 
     let attempt_id = Uuid::now_v7();
-    let staged_path = promote_to_durable(staged, durable.path(), attempt_id)
+    let staged_path = area
+        .promote(staged, attempt_id)
         .await
-        .expect("promote staged to durable");
+        .expect("promote staged to durable")
+        .path()
+        .to_path_buf();
     let staged_path_str = staged_path.to_string_lossy().into_owned();
 
     let charged_usd_micros = i64::try_from(bytes).expect("bytes fit i64");
@@ -207,18 +204,28 @@ async fn reserve(
         sha256,
         bytes,
         chargeable_bytes: bytes,
-        charged_usd_micros,
-        estimated_winc: Decimal::from(bytes.max(1)),
+        charge: Charge {
+            cost_usd_micros: charged_usd_micros,
+            service_usd_micros: 0,
+        },
+        margin_pct: Decimal::ZERO,
+        credit_cost: CreditCost {
+            winc: Decimal::from(bytes.max(1)),
+            floor: None,
+        },
         data_item_id: &envelope.id_b64url,
         data_item_signature: &envelope.signature,
         data_item_anchor: envelope.anchor.as_ref().map(|a| a.as_slice()),
         data_item_tag_bytes: &envelope.tag_bytes,
         staged_path: &staged_path_str,
         request_id: None,
+        session: None,
+        // The test takes the lease itself.
+        lease_ttl: Duration::ZERO,
     };
 
     match reserve_attempt(pool, &spec).await.expect("reserve") {
-        ReserveOutcome::Claimed(attempt) => assert_eq!(attempt.id, attempt_id),
+        ReserveOutcome::Claimed(lease) => assert_eq!(lease.attempt_id(), attempt_id),
         other => panic!("a fresh reservation must claim, got {other:?}"),
     };
 
@@ -226,7 +233,6 @@ async fn reserve(
         attempt_id,
         sha256,
         durable,
-        scratch,
     }
 }
 
@@ -256,84 +262,230 @@ async fn expire_lease(pool: &sqlx::PgPool, attempt_id: Uuid) {
 }
 
 // ---------------------------------------------------------------------------
-// FENCE: a stale-token release after a lapse-takeover is a no-op.
+// The lease on sending.
 // ---------------------------------------------------------------------------
 
-/// Handler A claims the POST window (token A). Its lease then lapses and a recovery
-/// sweep re-claims the window (token B). A, resuming under its stale token, releases
-/// the lease — which must be a NO-OP: the row still carries token B, so the sweep's
-/// fresh ownership of the POST window is preserved.
-#[tokio::test]
-async fn a_stale_token_release_after_lapse_takeover_is_a_noop() {
-    let db = TestDb::fresh().await.expect("fresh db");
+const LEASE: Duration = Duration::from_secs(60);
+
+/// A reserved attempt over a fresh database, with the handles that keep it alive.
+async fn reserved_attempt(db: &TestDb) -> Reserved {
     let (op, account) = seed_account(&db.pool).await;
     let source = seed_funded_source(&db.pool, op).await;
     fund_credit(&db.pool, source, 1_000_000).await;
     fund_balance(&db.pool, account, 1_000_000).await;
-    let keyring = unlocked_keyring();
-
-    let reserved = reserve(&db.pool, &keyring, op, account, source, b"fenced payload").await;
-
-    // Handler A claims the POST window.
-    let token_a = claim_post_lease(&db.pool, reserved.attempt_id, 60)
-        .await
-        .expect("claim succeeds")
-        .expect("the unheld lease is granted");
-
-    // A's lease lapses (A stalled past its lease lifetime).
-    expire_lease(&db.pool, reserved.attempt_id).await;
-
-    // A recovery sweep re-claims the lapsed window with a fresh token.
-    let token_b = claim_post_lease(&db.pool, reserved.attempt_id, 60)
-        .await
-        .expect("re-claim succeeds")
-        .expect("the lapsed lease is re-granted");
-    assert_ne!(token_a, token_b, "the takeover minted a distinct token");
-    assert_eq!(
-        lease_token(&db.pool, reserved.attempt_id).await,
-        Some(token_b),
-        "the sweep now owns the POST window"
-    );
-
-    // A resumes and releases under its STALE token. This must not clear token B.
-    release_post_lease(&db.pool, reserved.attempt_id, token_a)
-        .await
-        .expect("the stale release returns Ok");
-
-    assert_eq!(
-        lease_token(&db.pool, reserved.attempt_id).await,
-        Some(token_b),
-        "the stale-token release was a no-op: the new owner's lease is intact"
-    );
+    reserve(
+        &db.pool,
+        &unlocked_keyring(),
+        op,
+        account,
+        source,
+        b"leased payload",
+    )
+    .await
 }
 
-/// The current owner releasing under its OWN token does clear the lease (the
-/// forward-looking, idempotent path the ambiguous-POST arm relies on).
+async fn claim(pool: &sqlx::PgPool, reserved: &Reserved, ttl: Duration) -> Option<PostLease> {
+    PostLease::claim(pool, reserved.attempt_id, ttl)
+        .await
+        .expect("claim")
+}
+
+/// Whoever makes a reservation holds the lease on it from the start: a sweep that comes by
+/// before the content is in its place must not take it for lost.
 #[tokio::test]
-async fn a_release_under_the_current_token_clears_the_lease() {
+async fn a_reservation_comes_with_its_lease() {
     let db = TestDb::fresh().await.expect("fresh db");
     let (op, account) = seed_account(&db.pool).await;
     let source = seed_funded_source(&db.pool, op).await;
     fund_credit(&db.pool, source, 1_000_000).await;
     fund_balance(&db.pool, account, 1_000_000).await;
-    let keyring = unlocked_keyring();
+    let (spec, _, _durable) = make_spec(&unlocked_keyring(), op, account, source, b"content").await;
+    let spec = ReserveSpec {
+        lease_ttl: LEASE,
+        ..spec.borrow()
+    };
+    let outcome = reserve_attempt(&db.pool, &spec).await.expect("reserve");
+    let ReserveOutcome::Claimed(lease) = outcome else {
+        panic!("a fresh reservation must claim, got {outcome:?}");
+    };
 
-    let reserved = reserve(&db.pool, &keyring, op, account, source, b"owner release").await;
+    let second = PostLease::claim(&db.pool, spec.id, LEASE).await;
+    assert!(second.expect("claim").is_none(), "it is held");
+    lease.release().await.expect("release");
+    let second = PostLease::claim(&db.pool, spec.id, LEASE).await;
+    assert!(second.expect("claim").is_some());
+}
 
-    let token = claim_post_lease(&db.pool, reserved.attempt_id, 60)
+/// Whoever found an attempt due may come to it after another send has been put off. The wait
+/// after that one is kept.
+#[tokio::test]
+async fn an_attempt_that_was_put_off_is_not_taken_before_it_is_due() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let reserved = reserved_attempt(&db).await;
+    let lease = claim(&db.pool, &reserved, LEASE).await.expect("granted");
+    let unclear = StorageError::Unavailable("no answer".into());
+    lease.put_off(&unclear).await.expect("put off");
+
+    assert!(claim(&db.pool, &reserved, LEASE).await.is_none());
+    sqlx::query("UPDATE cw_core.storage_upload_attempt SET next_send_at = now()")
+        .execute(&db.pool)
         .await
-        .expect("claim succeeds")
+        .expect("let the wait pass");
+    assert!(claim(&db.pool, &reserved, LEASE).await.is_some());
+}
+
+/// A handler whose lease lapsed and was taken over can neither send nor free the lease of
+/// its successor; the successor's own release frees it.
+#[tokio::test]
+async fn a_lease_that_was_taken_over_is_out_of_its_old_holders_hands() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let reserved = reserved_attempt(&db).await;
+
+    let stalled = claim(&db.pool, &reserved, LEASE).await.expect("granted");
+    assert!(claim(&db.pool, &reserved, LEASE).await.is_none());
+    expire_lease(&db.pool, reserved.attempt_id).await;
+    let successor = claim(&db.pool, &reserved, LEASE).await.expect("lapsed");
+    let held = lease_token(&db.pool, reserved.attempt_id).await;
+
+    let sent = stalled
+        .hold(async { panic!("nothing is sent without the lease") })
+        .await
+        .expect("hold");
+    assert_eq!(sent, None::<()>);
+    stalled
+        .release()
+        .await
+        .expect("a stale release is no error");
+    assert_eq!(lease_token(&db.pool, reserved.attempt_id).await, held);
+
+    successor.release().await.expect("release");
+    assert_eq!(lease_token(&db.pool, reserved.attempt_id).await, None);
+}
+
+/// A handler that finds out late that its send failed must not return the money for content
+/// somebody else is sending by then.
+#[tokio::test]
+async fn only_the_holder_of_the_lease_can_give_an_attempt_up() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let reserved = reserved_attempt(&db).await;
+    let stalled = claim(&db.pool, &reserved, LEASE).await.expect("granted");
+    expire_lease(&db.pool, reserved.attempt_id).await;
+    let successor = claim(&db.pool, &reserved, LEASE).await.expect("lapsed");
+
+    let refused = ReleaseReason::ProviderRejected;
+    assert!(!stalled.give_up(refused).await.expect("give up"));
+    let state = || async {
+        let attempt = load_attempt(&db.pool, reserved.attempt_id).await;
+        attempt.expect("load").expect("exists").state
+    };
+    assert_eq!(state().await, AttemptState::Reserved);
+
+    assert!(successor.give_up(refused).await.expect("give up"));
+    assert_eq!(state().await, AttemptState::Released);
+}
+
+/// A large file takes longer than any lease. Nobody else may start sending it meanwhile.
+#[tokio::test]
+async fn a_send_keeps_its_lease_however_long_it_takes() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let reserved = reserved_attempt(&db).await;
+    let lease = claim(&db.pool, &reserved, Duration::from_secs(1))
+        .await
         .expect("granted");
 
-    release_post_lease(&db.pool, reserved.attempt_id, token)
-        .await
-        .expect("release Ok");
+    let send = async {
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(claim(&db.pool, &reserved, LEASE).await.is_none());
+        }
+        "sent"
+    };
+    assert_eq!(lease.hold(send).await.expect("hold"), Some("sent"));
+}
 
-    assert_eq!(
-        lease_token(&db.pool, reserved.attempt_id).await,
-        None,
-        "the holder's own release frees the lease"
+/// Once the lease is someone else's, going on would send the content twice.
+#[tokio::test]
+async fn a_send_stops_when_its_lease_is_lost() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let reserved = reserved_attempt(&db).await;
+    let ttl = Duration::from_secs(1);
+    let lease = claim(&db.pool, &reserved, ttl).await.expect("granted");
+
+    let send = async {
+        expire_lease(&db.pool, reserved.attempt_id).await;
+        assert!(claim(&db.pool, &reserved, LEASE).await.is_some());
+        std::future::pending::<()>().await;
+    };
+    let sent = tokio::time::timeout(Duration::from_secs(10), lease.hold(send)).await;
+    assert_eq!(sent.expect("the send is stopped").expect("hold"), None);
+}
+
+/// A holder that cannot reach the database cannot tell whether it still has the lease, so
+/// it stops by the time the lease runs out.
+#[tokio::test]
+async fn a_send_stops_when_its_lease_cannot_be_renewed() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let reserved = reserved_attempt(&db).await;
+    let ttl = Duration::from_secs(2);
+    let lease = claim(&db.pool, &reserved, ttl).await.expect("granted");
+
+    let started = std::time::Instant::now();
+    let send = async {
+        db.pool.close().await;
+        std::future::pending::<()>().await;
+    };
+    let sent = tokio::time::timeout(Duration::from_secs(10), lease.hold(send)).await;
+    assert_eq!(sent.expect("the send is stopped").expect("hold"), None);
+    let took = started.elapsed();
+    assert!(
+        took >= ttl / 2,
+        "a passing fault is ridden out, took {took:?}"
     );
+    assert!(took < ttl * 2, "it stops with the lease, took {took:?}");
+}
+
+// ---------------------------------------------------------------------------
+// THE OPERATOR'S CREDIT: uploads at once do not spend the same credit.
+// ---------------------------------------------------------------------------
+
+/// Uploads that all found the credit sufficient when they asked for the price share what
+/// there is when they reserve it. One that finds too little left holds nothing.
+#[tokio::test]
+async fn uploads_at_once_do_not_overdraw_the_credit() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (op, account) = seed_account(&db.pool).await;
+    let source = seed_funded_source(&db.pool, op).await;
+    fund_credit(&db.pool, source, 100).await;
+    fund_balance(&db.pool, account, 1_000_000).await;
+    let keyring = unlocked_keyring();
+
+    let uploads = (0..5_u8).map(|content| {
+        let (pool, keyring) = (&db.pool, &keyring);
+        async move {
+            let (upload, _, _durable) = make_spec(keyring, op, account, source, &[content]).await;
+            let spec = ReserveSpec {
+                credit_cost: CreditCost {
+                    winc: Decimal::from(30),
+                    floor: Some(Decimal::from(35)),
+                },
+                ..upload.borrow()
+            };
+            reserve_attempt(pool, &spec).await.expect("reserve")
+        }
+    });
+    let outcomes = futures_util::future::join_all(uploads).await;
+    let refused = |outcome: &&ReserveOutcome| matches!(outcome, ReserveOutcome::InsufficientCredit);
+    assert_eq!(outcomes.iter().filter(refused).count(), 3, "{outcomes:?}");
+
+    let held: (i64, Decimal, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM cw_core.storage_upload_attempt), \
+                (SELECT winc_balance FROM cw_core.storage_credit), \
+                (SELECT balance_micros FROM cw_core.balance)",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("what is held");
+    assert_eq!(held, (2, Decimal::from(40), 1_000_000 - 2 * 2));
 }
 
 // ---------------------------------------------------------------------------
@@ -368,14 +520,24 @@ impl OwnedSpec {
             sha256: self.sha256,
             bytes: self.bytes,
             chargeable_bytes: self.bytes,
-            charged_usd_micros: self.charged_usd_micros,
-            estimated_winc: Decimal::from(self.bytes.max(1)),
+            charge: Charge {
+                cost_usd_micros: self.charged_usd_micros,
+                service_usd_micros: 0,
+            },
+            margin_pct: Decimal::ZERO,
+            credit_cost: CreditCost {
+                winc: Decimal::from(self.bytes.max(1)),
+                floor: None,
+            },
             data_item_id: &self.data_item_id,
             data_item_signature: &self.data_item_signature,
             data_item_anchor: self.data_item_anchor.as_deref(),
             data_item_tag_bytes: &self.data_item_tag_bytes,
             staged_path: &self.staged_path,
             request_id: None,
+            session: None,
+            // The test takes the lease itself.
+            lease_ttl: Duration::ZERO,
         }
     }
 }
@@ -389,18 +551,10 @@ async fn make_spec(
     account: Uuid,
     source: Uuid,
     content: &[u8],
-) -> (OwnedSpec, [u8; 32], tempfile::TempDir, tempfile::TempDir) {
-    let scratch = tempfile::tempdir().expect("scratch");
+) -> (OwnedSpec, [u8; 32], tempfile::TempDir) {
     let durable = tempfile::tempdir().expect("durable");
-    let staged = stage_stream(
-        scratch.path(),
-        1 << 20,
-        futures_util::stream::iter(vec![Ok::<Vec<u8>, std::convert::Infallible>(
-            content.to_vec(),
-        )]),
-    )
-    .await
-    .expect("stage");
+    let area = staging_area(durable.path());
+    let staged = stage(&area, content).await;
     let sha256 = staged.sha256;
     let bytes = staged.bytes;
 
@@ -416,9 +570,12 @@ async fn make_spec(
         .expect("sign");
 
     let id = Uuid::now_v7();
-    let staged_path = promote_to_durable(staged, durable.path(), id)
+    let staged_path = area
+        .promote(staged, id)
         .await
-        .expect("promote");
+        .expect("promote")
+        .path()
+        .to_path_buf();
     let owned = OwnedSpec {
         id,
         account_id: account,
@@ -433,7 +590,7 @@ async fn make_spec(
         data_item_tag_bytes: envelope.tag_bytes,
         staged_path: staged_path.to_string_lossy().into_owned(),
     };
-    (owned, sha256, durable, scratch)
+    (owned, sha256, durable)
 }
 
 /// Two reservers race the same logical upload: the winner commits the receipt while
@@ -446,9 +603,8 @@ async fn make_spec(
 ///      `race_window` test gate; the winner then commits, and the released loser
 ///      must return the winner's receipt (the prior behaviour was a hard
 ///      `internal-error` from exactly this interleaving).
-///   2. Under an unconstrained race the loser must NEVER error: whatever the
-///      scheduler does, it converges to a dedup, an attach to the still-live
-///      winner, or its own claim.
+///   2. Under an unconstrained race the loser must NEVER error or claim: whatever the
+///      scheduler does, it converges to a dedup or an attach to the still-live winner.
 #[tokio::test]
 async fn a_reserve_racing_a_committing_winner_never_errors_and_can_dedup() {
     let db = TestDb::fresh().await.expect("fresh db");
@@ -464,7 +620,7 @@ async fn a_reserve_racing_a_committing_winner_never_errors_and_can_dedup() {
     {
         let content = b"converge payload deterministic".to_vec();
         let winner = reserve(&db.pool, &keyring, op, account, source, &content).await;
-        let (loser_spec, loser_sha, _durable, _scratch) =
+        let (loser_spec, loser_sha, _durable) =
             make_spec(&keyring, op, account, source, &content).await;
         assert_eq!(loser_sha, winner.sha256, "same logical upload");
 
@@ -479,6 +635,7 @@ async fn a_reserve_racing_a_committing_winner_never_errors_and_can_dedup() {
             data_item_id: "winner-deterministic".to_string(),
             raw_receipt: serde_json::json!({ "by": "winner" }),
             root_tx_id: None,
+            winc: None,
         };
         commit_attempt(&db.pool, winner.attempt_id, &receipt, None)
             .await
@@ -511,7 +668,7 @@ async fn a_reserve_racing_a_committing_winner_never_errors_and_can_dedup() {
         let winner = reserve(&db.pool, &keyring, op, account, source, &content).await;
 
         // The loser's spec for the SAME content (same logical upload).
-        let (loser_spec, loser_sha, _durable, _scratch) =
+        let (loser_spec, loser_sha, _durable) =
             make_spec(&keyring, op, account, source, &content).await;
         assert_eq!(loser_sha, winner.sha256, "same logical upload");
         let loser_id = loser_spec.id;
@@ -521,6 +678,7 @@ async fn a_reserve_racing_a_committing_winner_never_errors_and_can_dedup() {
             data_item_id: format!("winner-{trial}"),
             raw_receipt: serde_json::json!({ "by": "winner" }),
             root_tx_id: None,
+            winc: None,
         };
 
         // Concurrently: the winner commits its receipt (leaving 'reserved'), while
@@ -548,33 +706,16 @@ async fn a_reserve_racing_a_committing_winner_never_errors_and_can_dedup() {
             ReserveOutcome::Attached(att) => {
                 assert_ne!(att.id, loser_id, "attached to the winner, not itself");
             }
-            // The loser's insert ran after the slot freed: it legitimately claimed.
-            // Settle it (a commit dedups against the winner's receipt) so the next
-            // trial starts clean.
-            ReserveOutcome::Claimed(att) => {
-                assert_eq!(att.id, loser_id);
-                let r = StorageReceipt {
-                    uri: format!("ar://loser-{trial}"),
-                    data_item_id: format!("loser-{trial}"),
-                    raw_receipt: serde_json::json!({ "by": "loser" }),
-                    root_tx_id: None,
-                };
-                commit_attempt(&db.pool, loser_id, &r, None)
-                    .await
-                    .expect("settle the loser's own claim");
-            }
-            ReserveOutcome::InsufficientFunds => panic!("the account is funded"),
+            other => panic!("the winner has the slot or a receipt, got {other:?}"),
         }
     }
 }
 
-/// The lost-slot resolution never surfaces an error: when the live slot is gone and
-/// a committed receipt already exists for the logical upload, a fresh reserve
-/// converges (it claims the freed slot here; the commit then dedups against the
-/// winner's receipt for zero second charge). The prior code returned an opaque
-/// `Error::Config` on this path.
+/// An upload that wins the slot after the same bytes have been stored reserves nothing. Were
+/// there an attempt for a moment, a crash in it would leave it to the recovery pass, and that
+/// one would pay the provider for the bytes again.
 #[tokio::test]
-async fn a_reserve_against_an_already_committed_upload_never_errors() {
+async fn a_reserve_against_an_already_committed_upload_answers_with_its_receipt() {
     let db = TestDb::fresh().await.expect("fresh db");
     let (op, account) = seed_account(&db.pool).await;
     let source = seed_funded_source(&db.pool, op).await;
@@ -584,59 +725,98 @@ async fn a_reserve_against_an_already_committed_upload_never_errors() {
 
     let content = b"focused convergence";
     let winner = reserve(&db.pool, &keyring, op, account, source, content).await;
-
-    // The winner commits, freeing the live slot and leaving a committed receipt.
     let receipt = StorageReceipt {
         uri: "ar://focused-winner".into(),
         data_item_id: "focused-winner".into(),
         raw_receipt: serde_json::json!({ "by": "winner" }),
         root_tx_id: None,
+        winc: None,
     };
-    assert!(matches!(
-        commit_attempt(&db.pool, winner.attempt_id, &receipt, None)
-            .await
-            .expect("winner commit"),
-        SettleOutcome::Settled { .. }
-    ));
-
-    // A fresh reserve for the same logical upload converges without erroring.
-    let (loser_spec, loser_sha, _durable, _scratch) =
-        make_spec(&keyring, op, account, source, content).await;
-    assert_eq!(loser_sha, winner.sha256);
-    let loser_id = loser_spec.id;
-    let outcome = reserve_attempt(&db.pool, &loser_spec.borrow())
+    commit_attempt(&db.pool, winner.attempt_id, &receipt, None)
         .await
-        .expect("the reserve never errors");
-    match outcome {
-        ReserveOutcome::Claimed(att) => {
-            assert_eq!(att.id, loser_id, "claimed the freed slot");
-            let r = StorageReceipt {
-                uri: "ar://focused-loser".into(),
-                data_item_id: "focused-loser".into(),
-                raw_receipt: serde_json::json!({ "by": "loser" }),
-                root_tx_id: None,
-            };
-            assert_eq!(
-                commit_attempt(&db.pool, loser_id, &r, None)
-                    .await
-                    .expect("loser commit"),
-                SettleOutcome::Settled {
-                    charged_usd_micros: 0
-                },
-                "the commit deduped against the winner's receipt: no second charge"
-            );
-        }
-        ReserveOutcome::Deduplicated(existing) => {
-            assert_eq!(existing.uri, "ar://focused-winner");
-        }
-        other => panic!("expected a settled convergence, got {other:?}"),
-    }
+        .expect("winner commit");
 
-    let receipts: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM cw_core.storage_upload WHERE account_id = $1")
-            .bind(account)
-            .fetch_one(&db.pool)
-            .await
-            .expect("count receipts");
-    assert_eq!(receipts, 1, "exactly one receipt survives the dedup");
+    let (late, _, _durable) = make_spec(&keyring, op, account, source, content).await;
+    match reserve_attempt(&db.pool, &late.borrow())
+        .await
+        .expect("reserve")
+    {
+        ReserveOutcome::Deduplicated(existing) => assert_eq!(existing.uri, "ar://focused-winner"),
+        other => panic!("the bytes are stored already, got {other:?}"),
+    }
+    let attempt = load_attempt(&db.pool, late.id).await.expect("read");
+    assert!(attempt.is_none(), "nothing for a recovery pass to send");
+}
+
+/// A drained source is charged nothing new, also by an upload that was entitled to it a
+/// moment earlier: the operator is about to take its key away.
+#[tokio::test]
+async fn a_reservation_and_a_drain_at_the_same_time_leave_no_charge_behind() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (op, account) = seed_account(&db.pool).await;
+    let source = seed_funded_source(&db.pool, op).await;
+    fund_credit(&db.pool, source, 1_000_000).await;
+    fund_balance(&db.pool, account, 1_000_000).await;
+    let (spec, _sha, _durable) =
+        make_spec(&unlocked_keyring(), op, account, source, b"too late").await;
+
+    let mut drain = db.pool.begin().await.expect("begin");
+    sqlx::query("UPDATE cw_core.storage_funding_source SET status = 'draining'")
+        .execute(&mut *drain)
+        .await
+        .expect("drain");
+    let pool = db.pool.clone();
+    let reserving = tokio::spawn(async move { reserve_attempt(&pool, &spec.borrow()).await });
+    db.until_a_query_waits().await;
+    drain.commit().await.expect("commit");
+
+    let outcome = reserving.await.expect("join").expect("reserve");
+    assert!(
+        matches!(outcome, ReserveOutcome::SourceNotActive),
+        "got {outcome:?}"
+    );
+    let held: i64 = sqlx::query_scalar("SELECT count(*) FROM cw_core.storage_upload_attempt")
+        .fetch_one(&db.pool)
+        .await
+        .expect("count attempts");
+    assert_eq!(held, 0);
+}
+
+/// The owner of a source learns from the source itself whether its key is still needed. The
+/// uploads may be of another operator's accounts, whom only that operator can list.
+#[tokio::test]
+async fn a_source_counts_the_unsettled_uploads_of_every_operator() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (owner, _) = seed_account(&db.pool).await;
+    let (guest, account) = seed_account(&db.pool).await;
+    let source = seed_funded_source(&db.pool, owner).await;
+    fund_credit(&db.pool, source, 1_000_000).await;
+    fund_balance(&db.pool, account, 1_000_000).await;
+    let unsettled = || async {
+        let sources = list_all_sources(&db.pool, owner).await.expect("sources");
+        sources[0].unsettled_uploads
+    };
+    assert_eq!(unsettled().await, 0);
+    let reserved = reserve(
+        &db.pool,
+        &unlocked_keyring(),
+        guest,
+        account,
+        source,
+        b"a guest's upload",
+    )
+    .await;
+    assert_eq!(unsettled().await, 1);
+    let own = list_unsettled(&db.pool, owner, Page::first(10))
+        .await
+        .expect("list")
+        .rows;
+    assert!(own.is_empty(), "it is not the owner's to look at");
+
+    let lease = claim(&db.pool, &reserved, LEASE).await.expect("a lease");
+    lease
+        .give_up(ReleaseReason::ProviderRejected)
+        .await
+        .expect("give up");
+    assert_eq!(unsettled().await, 0);
 }

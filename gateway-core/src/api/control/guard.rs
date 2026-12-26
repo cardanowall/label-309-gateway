@@ -26,6 +26,7 @@ use uuid::Uuid;
 use crate::api::control::principal::{resolve_principal, AuthOutcome, Principal};
 use crate::api::control::state::ControlState;
 use crate::api::middleware::auth::bearer_token;
+use crate::api::middleware::scope::authorizes;
 use crate::api::problem::Problem;
 use crate::api::routes::guard::DEFAULT_RATE_LIMIT_PER_MIN;
 
@@ -61,8 +62,9 @@ async fn resolve(
         Ok(AuthOutcome::Resolved(p)) => Ok(p),
         Ok(AuthOutcome::Unknown) => Err(Problem::of("unauthorized", "invalid Bearer credential")
             .into_response_with(base, trace_id)),
-        Err(_) => Err(
+        Err(e) => Err(
             Problem::of("service-unavailable", "credential lookup failed")
+                .caused_by(&e)
                 .into_response_with(base, trace_id),
         ),
     }
@@ -91,26 +93,36 @@ pub async fn authorize_operator(
 
 /// Authorize an account-scoped control route acting on `account_id`.
 ///
-/// Accepts an operator principal (acting on any account under it) or an account
-/// token bound to exactly `account_id` (self-service). An account token aimed at a
-/// different account is rejected with a 403. Returns the resolved principal so the
-/// route can record the correct actor on its audit row.
+/// Accepts an operator principal (acting on any account under it) or a credential of exactly
+/// `account_id` that carries `scope` (self-service). Any other account credential is rejected
+/// with a 403. Returns the resolved principal so the route can record the correct actor on
+/// its audit row.
 pub async fn authorize_account_scope(
     state: &ControlState,
     headers: &HeaderMap,
     trace_id: Uuid,
     account_id: Uuid,
+    scope: &str,
 ) -> std::result::Result<Principal, Response> {
     let principal = resolve(state, headers, trace_id).await?;
-    let permitted = principal.is_operator() || principal.account_id() == Some(account_id);
-    if permitted {
-        Ok(principal)
-    } else {
-        Err(Problem::of(
-            "insufficient-scope",
-            "this credential may not act on the requested account",
-        )
-        .into_response_with(&state.config.problem_type_base, trace_id))
+    let missing = match &principal {
+        Principal::OperatorToken { .. } | Principal::OperatorRoot { .. } => None,
+        Principal::AccountToken {
+            account_id: own, ..
+        }
+        | Principal::ApiKey {
+            account_id: own, ..
+        } if *own != account_id => {
+            Some("this credential may not act on the requested account".to_string())
+        }
+        Principal::AccountToken { scopes, .. } | Principal::ApiKey { scopes, .. } => {
+            (!authorizes(scopes, scope)).then(|| format!("this action requires the {scope} scope"))
+        }
+    };
+    match missing {
+        None => Ok(principal),
+        Some(detail) => Err(Problem::of("insufficient-scope", detail)
+            .into_response_with(&state.config.problem_type_base, trace_id)),
     }
 }
 

@@ -12,7 +12,10 @@
 
 use std::sync::{Arc, Mutex};
 
-use gateway_core::chain::gateway::{ChainGateway, KoiosGateway};
+use gateway_core::chain::egress::{ChainEgress, EgressLimits, ProviderEgress};
+use gateway_core::chain::gateway::{
+    classify_chain_error, ChainErrorClass, ChainGateway, KoiosGateway, ProviderKind,
+};
 use gateway_core::chain::params::{KoiosConfig, KoiosParamsSource, Network, ProtocolParamsSource};
 use gateway_core::wallet::utxo::{KoiosUtxoSource, UtxoSource};
 
@@ -140,11 +143,18 @@ fn all_seam_routes() -> Vec<(&'static str, String)> {
     vec![
         (
             "/tip",
-            r#"[{"block_height": 1000, "epoch_no": 213}]"#.to_string(),
+            serde_json::json!([{
+                "block_height": 1000, "epoch_no": 213, "block_time": chrono::Utc::now().timestamp()
+            }])
+            .to_string(),
         ),
         ("/tx_by_metalabel", "[]".to_string()),
         ("/tx_status", "[]".to_string()),
-        ("/blocks", "[]".to_string()),
+        (
+            "/blocks",
+            serde_json::json!([{ "hash": "bb".repeat(32), "block_time": 1_700_000_000_u64 }])
+                .to_string(),
+        ),
         ("/submittx", format!("\"{}\"", "11".repeat(32))),
     ]
 }
@@ -152,17 +162,13 @@ fn all_seam_routes() -> Vec<(&'static str, String)> {
 /// Drive one call through each transport seam of the gateway.
 async fn exercise_every_seam(gateway: &KoiosGateway) {
     gateway.get_tip().await.expect("tip");
-    gateway
-        .get_block_info(999)
-        .await
-        .expect("block info (empty rows resolve to None)");
     gateway.submit_tx(&[0x84, 0xa0]).await.expect("submit");
     gateway
         .get_tx_confirmations(&[[0x11; 32]])
         .await
         .expect("confirmations");
     gateway
-        .fetch_label309_records_since(0, &[], 1000, 10)
+        .fetch_label309_page(0, 1000, 10)
         .await
         .expect("forward scan list");
 }
@@ -246,7 +252,9 @@ async fn the_params_source_uses_the_override_url_and_the_bearer_key() {
     )
     .await;
     let client = reqwest::Client::builder().build().expect("reqwest client");
-    let source = KoiosParamsSource::with_client(client, keyed_config(server.base_url.clone()));
+    let egress = ChainEgress::unlimited(Network::Preprod).provider(ProviderKind::Koios);
+    let config = keyed_config(server.base_url.clone());
+    let source = KoiosParamsSource::with_client(client, config, egress);
 
     // The call answering from the loopback fake proves the override replaced
     // the per-network public URL; the recorded head proves the key rode along.
@@ -267,34 +275,83 @@ async fn the_params_source_uses_the_override_url_and_the_bearer_key() {
 
 #[tokio::test]
 async fn the_utxo_source_sends_the_bearer_key_and_a_keyless_one_does_not() {
-    let server = spawn_recording_router(vec![("/address_utxos", "[]".to_string())], 2).await;
+    let server = spawn_recording_router(vec![("/address_utxos", "[]".to_string())], 4).await;
     let client = reqwest::Client::builder().build().expect("reqwest client");
 
+    let egress = ChainEgress::unlimited(Network::Preprod).provider(ProviderKind::Koios);
     let keyed = KoiosUtxoSource::with_client(
         client.clone(),
         server.base_url.clone(),
         Some("test-koios-jwt".to_string().into()),
+        egress.clone(),
     );
     keyed
         .address_utxos("addr_test1vqexample")
         .await
         .expect("keyed utxo read");
 
-    let keyless = KoiosUtxoSource::with_client(client, server.base_url.clone(), None);
+    let keyless = KoiosUtxoSource::with_client(client, server.base_url.clone(), None, egress);
     keyless
         .address_utxos("addr_test1vqexample")
         .await
         .expect("keyless utxo read");
 
     let seen = server.requests_with_prefix("/address_utxos");
-    assert_eq!(seen.len(), 2);
-    assert_eq!(
-        seen[0].authorization().as_deref(),
-        Some("Bearer test-koios-jwt"),
-        "the keyed source authenticates its POST"
+    let authorizations: Vec<Option<String>> = seen.iter().map(|r| r.authorization()).collect();
+    let key = Some("Bearer test-koios-jwt".to_string());
+    assert_eq!(authorizations, [key.clone(), key, None, None]);
+}
+
+/// The budget of a provider is one for everything that asks it. A request outside it could use
+/// up the quota that publishing needs, and nobody would see what had.
+#[tokio::test]
+async fn every_source_takes_its_requests_from_the_shared_budget() {
+    let server = spawn_recording_router(
+        vec![
+            (
+                "/tip",
+                r#"[{"block_height": 1000, "epoch_no": 213}]"#.into(),
+            ),
+            ("/address_utxos", "[]".into()),
+        ],
+        8,
+    )
+    .await;
+    let limits = EgressLimits {
+        requests_per_minute: 1,
+        burst: 3,
+    };
+    let koios = Network::Preprod;
+    let egress = Arc::new(ProviderEgress::budgeted_in_memory(
+        ProviderKind::Koios,
+        koios,
+        limits,
+    ));
+    let client = reqwest::Client::new();
+    let params = KoiosParamsSource::with_client(
+        client.clone(),
+        keyed_config(server.base_url.clone()),
+        egress.clone(),
     );
-    assert!(
-        seen[1].authorization().is_none(),
-        "the keyless source sends no Authorization header"
-    );
+    let utxos = KoiosUtxoSource::with_client(client, server.base_url.clone(), None, egress.clone());
+
+    params.current_epoch(koios).await.expect("one request");
+    utxos.address_utxos("addr_test1").await.expect("two more");
+    let denied = [
+        params.current_epoch(koios).await.expect_err("used up"),
+        utxos
+            .address_utxos("addr_test1")
+            .await
+            .expect_err("used up"),
+    ];
+    for error in denied {
+        assert!(
+            matches!(
+                classify_chain_error(&error),
+                Some(ChainErrorClass::Http { status: 429 })
+            ),
+            "{error}"
+        );
+    }
+    assert_eq!(server.seen().len(), 3, "nothing is sent past the budget");
 }

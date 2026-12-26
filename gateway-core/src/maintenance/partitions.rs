@@ -30,15 +30,28 @@
 //! partition, creates the months its rows span, moves them, and re-attaches,
 //! all in one transaction under the parent's lock — so DEFAULT rows are a
 //! self-healing transient and the steady state keeps DEFAULT empty.
+//!
+//! # Nobody is held up for long
+//!
+//! Attaching and dropping a partition take a lock on the table that conflicts with every
+//! other. While it is waited for, say behind a `pg_dump` that is reading the table, every
+//! insert queues up behind it. So it is waited for only briefly, and what could not be done
+//! is left to the next pass.
+
+use std::time::Duration;
 
 use chrono::{DateTime, Datelike, TimeZone, Utc};
 
 use crate::runtime::locks::AdvisoryLock;
-use crate::Result;
+use crate::{Error, Result};
 
 /// The advisory-lock name the maintenance pass serializes on. One pass at a
 /// time across all replicas so two never race to create or drop a partition.
 const MAINTENANCE_LOCK: &str = "cw_core:partition_maintenance";
+
+/// How long the exclusive lock on a table is waited for, and so the longest that the inserts
+/// into it are held up by somebody else's reading.
+const LOCK_PATIENCE: Duration = Duration::from_secs(2);
 
 /// A range-partitioned table under maintenance.
 #[derive(Debug, Clone)]
@@ -284,14 +297,7 @@ async fn provision_locked(
     table: &PartitionedTable,
     window: PartitionWindow,
 ) -> Result<Vec<String>> {
-    let mut tx = pool.begin().await?;
-
-    // Identifiers below are engine-controlled, never user input (see
-    // create_partition); AssertSqlSafe records each splice as deliberate.
-    let lock_sql = format!("LOCK TABLE {} IN ACCESS EXCLUSIVE MODE", table.table);
-    sqlx::query(sqlx::AssertSqlSafe(lock_sql))
-        .execute(&mut *tx)
-        .await?;
+    let mut tx = locked(pool, table).await?;
 
     // Re-derive the world under the lock: the lock-free probe that got us here
     // may be stale (another replica may have provisioned in between).
@@ -415,7 +421,14 @@ pub async fn drop_old(
         if !existing.iter().any(|e| e == &name) {
             continue;
         }
-        drop_partition(pool, &name).await?;
+        // Concurrent and repeated drops are no-ops. The name is engine-generated (see
+        // create_partition); never user input.
+        let sql = format!("DROP TABLE IF EXISTS cw_core.\"{name}\"");
+        let mut tx = locked(pool, table).await?;
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         dropped.push(name);
     }
 
@@ -427,12 +440,25 @@ pub async fn drop_old(
 /// keeping the scan bounded.
 const MAX_DROP_LOOKBACK: i32 = 120;
 
-/// Drop one partition. `IF EXISTS` makes a concurrent or repeated drop a no-op.
-async fn drop_partition(pool: &sqlx::PgPool, name: &str) -> Result<()> {
-    // `name` is engine-generated (see create_partition); never user input.
-    let sql = format!("DROP TABLE IF EXISTS cw_core.\"{name}\"");
-    sqlx::query(sqlx::AssertSqlSafe(sql)).execute(pool).await?;
-    Ok(())
+/// Begin a transaction that has `table` to itself.
+///
+/// Fails when somebody else is at the table for longer than [`LOCK_PATIENCE`].
+async fn locked(
+    pool: &sqlx::PgPool,
+    table: &PartitionedTable,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+    let mut tx = pool.begin().await?;
+    // Identifiers are engine-controlled, never user input (see create_partition);
+    // AssertSqlSafe records each splice as deliberate.
+    let sql = format!(
+        "SET LOCAL lock_timeout = {}; LOCK TABLE {} IN ACCESS EXCLUSIVE MODE",
+        LOCK_PATIENCE.as_millis(),
+        table.table
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
 }
 
 /// Synchronously provision every registered table's partition working set:
@@ -446,6 +472,9 @@ async fn drop_partition(pool: &sqlx::PgPool, name: &str) -> Result<()> {
 /// provisioned working set is a startup postcondition, not best-effort work,
 /// so a replica boots behind a sibling's in-flight pass rather than skipping.
 ///
+/// A table that somebody else is reading all the while keeps the partitions it has. The boot
+/// goes on: a month that is missing has its rows in DEFAULT until the next pass.
+///
 /// Returns the partitions created per table (empty on an already-provisioned
 /// database).
 pub async fn provision(
@@ -457,7 +486,13 @@ pub async fn provision(
 
     let mut reports = Vec::with_capacity(tables.len());
     for table in tables {
-        let created = ensure_ahead(pool, table, window).await?;
+        let created = match ensure_ahead(pool, table, window).await {
+            Err(Error::Database(e)) if crate::error::is_lock_timeout(&e) => {
+                tracing::warn!(table = %table.table, "partitions are missing and somebody is reading the table; leaving them to the next pass");
+                Vec::new()
+            }
+            created => created?,
+        };
         reports.push((table.table.clone(), created));
     }
 
@@ -465,7 +500,7 @@ pub async fn provision(
     Ok(reports)
 }
 
-/// Run a full maintenance pass over all registered tables under a session
+/// Run a full maintenance pass over a registered table under a session
 /// advisory lock so replicas never race.
 ///
 /// The advisory lock is taken without blocking: if another replica already
@@ -473,22 +508,16 @@ pub async fn provision(
 /// because the holder is already doing the same idempotent work.
 pub async fn maintain(
     pool: &sqlx::PgPool,
-    tables: &[PartitionedTable],
+    table: &PartitionedTable,
     window: PartitionWindow,
-) -> Result<Vec<(String, PartitionReport)>> {
+) -> Result<PartitionReport> {
     let Some(guard) = AdvisoryLock::try_acquire(pool, MAINTENANCE_LOCK).await? else {
-        return Ok(Vec::new());
+        return Ok(PartitionReport::default());
     };
-
-    let mut reports = Vec::with_capacity(tables.len());
-    for table in tables {
-        let created = ensure_ahead(pool, table, window).await?;
-        let dropped = drop_old(pool, table, window).await?;
-        reports.push((table.table.clone(), PartitionReport { created, dropped }));
-    }
-
+    let created = ensure_ahead(pool, table, window).await?;
+    let dropped = drop_old(pool, table, window).await?;
     guard.release().await?;
-    Ok(reports)
+    Ok(PartitionReport { created, dropped })
 }
 
 #[cfg(test)]

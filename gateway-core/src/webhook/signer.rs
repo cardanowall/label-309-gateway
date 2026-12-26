@@ -28,7 +28,7 @@
 //! the resulting headers to the egress. Keeping the signer pure lets it be pinned
 //! to a committed worked vector and reused identically by the conformance receiver.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -169,6 +169,16 @@ mod tests {
             VECTOR_BODY.as_bytes(),
         );
         assert_eq!(v1, VECTOR_V1);
+    }
+
+    /// The example the operator guide gives to whoever writes a verifier.
+    #[test]
+    fn the_documented_example_is_true() {
+        let body = br#"{"type":"balance_changed"}"#;
+        assert_eq!(
+            sign_v1("evt-1", b"whsec_example", 1_733_600_000, body),
+            "5c278bd40c23593f9bfa8b4000e599b3099fd5ce6a5e05005faa6539ead58553"
+        );
     }
 
     #[test]

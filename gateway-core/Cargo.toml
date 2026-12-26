@@ -44,7 +44,7 @@ rust_decimal.workspace = true
 # streamed body (`Body::wrap_stream`) so the content is never read into a single
 # buffer; the upload reconstructs the small signed envelope in memory and folds
 # the staged file in as the trailing payload.
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "stream"] }
 # The deterministic Proof-of-Existence transaction builder, now a regular
 # dependency: the quote prices a canonical transaction shape with it, and the
 # replenisher reuses its linear-fee and minimum-ADA helpers for the split tx.
@@ -67,7 +67,7 @@ pallas-codec = { workspace = true }
 # `Webhook`-purpose egress (`assert_webhook_url_safe` + the DNS-pinning,
 # redirect-refusing, proxy-disabled `ReqwestTransport::pinned`), reusing the SDK's
 # audited SSRF chokepoint rather than building a weaker one here.
-cardanowall = "=0.12.0"
+cardanowall = "=0.13.0"
 # Operator keyring: an age-encrypted JSON envelope (scrypt passphrase recipient)
 # decrypted in process, plus bech32 decode/encode for the wallets' ed25519
 # signing keys and their derived Cardano payment addresses.
@@ -103,24 +103,30 @@ subtle = { workspace = true }
 data-encoding = { workspace = true }
 # ANS-104 data-item signing for the Turbo / direct-Arweave storage backends.
 ans104 = { path = "../ans104" }
-# Tmpfs-backed staging for content uploads: each multipart part streams into a
-# named temporary file, rolling-hashed as it lands, so a multi-gigabyte blob is
-# never buffered in memory. The file is removed when its guard drops.
+# Staging for content uploads: each multipart part streams into a named temporary
+# file, rolling-hashed as it lands, so a multi-gigabyte blob is never buffered in
+# memory. The file is removed when its guard drops.
 tempfile = { workspace = true }
 # SHA-256 for the API-key hash, the idempotency request hash, and the record
-# dedup hash. Held at the 0.10 line the workspace resolves.
+# dedup hash.
 sha2 = { workspace = true }
 # Base64 for the record metadata projection (canonical-CBOR bytes -> base64).
 base64 = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+# The free space of the disk uploads are staged on.
+rustix = { workspace = true }
+
 [dev-dependencies]
+# To read what an operator finds in the log.
+tracing-subscriber.workspace = true
 # Integration tests spin up the multi-threaded runtime and drive the engine
 # end to end; the smoke test additionally needs the timer.
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "test-util"] }
 # BLAKE2b-224 for building the CIP-19 stake-address claims that wallet-path
 # record-signature tests bind their signer keys under (the SDK verifies the
 # claim but does not expose the hash). Same version the SDK already resolves.
-blake2 = "0.10.6"
+blake2 = "0.11.0"
 # Self-dependency that turns on `testsupport` for this crate's own test/example
 # targets. Integration tests live in separate crates, so an in-crate `#[cfg(test)]`
 # would not reach them; enabling the feature here exposes the test-only seams

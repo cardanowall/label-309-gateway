@@ -22,10 +22,10 @@
 #![cfg(feature = "pg-tests")]
 
 use gateway_core::ledger::account::create_account;
-use gateway_core::ledger::account::ScopedTransition;
 use gateway_core::storage::{
     authorize_charge, begin_draining_source, issue_grant, resolve_committed_upload, revoke_grant,
-    IssueOutcome, RevokeOutcome, SourceStatus, StorageChargePrincipal, StorageGrantScope,
+    transfer_grants, DrainOutcome, IssueOutcome, RevokeOutcome, SourceStatus,
+    StorageChargePrincipal, StorageGrantScope, TransferOutcome,
 };
 use gateway_core::testsupport::TestDb;
 use gateway_core::wallet::operator::create_operator;
@@ -387,7 +387,10 @@ async fn an_operator_scoped_source_is_drawable_only_by_its_grantee() {
 async fn selection_resolves_account_before_operator_before_service() {
     let db = TestDb::fresh().await.expect("fresh db");
     let owner = create_operator(&db.pool, "owner").await.expect("operator");
-    let account = create_account(&db.pool, owner).await.expect("account");
+    let account = create_account(&db.pool, owner, None)
+        .await
+        .expect("account")
+        .account_id;
 
     // Three grant scopes targeting one backend cannot coexist on three sources at
     // the same backend only if they collide on the per-(backend, subject) unique;
@@ -443,7 +446,10 @@ async fn selection_resolves_account_before_operator_before_service() {
 
     // An operator principal (a different account, no account grant) resolves to the
     // OPERATOR source over the service source.
-    let other_account = create_account(&db.pool, owner).await.expect("account");
+    let other_account = create_account(&db.pool, owner, None)
+        .await
+        .expect("account")
+        .account_id;
     let op_cap = authorize_charge(
         &db.pool,
         BACKEND,
@@ -493,7 +499,10 @@ async fn a_mismatched_operator_account_pair_is_refused() {
     let op_a = create_operator(&db.pool, "a").await.expect("operator a");
     let op_b = create_operator(&db.pool, "b").await.expect("operator b");
     // The account belongs to operator B.
-    let account_b = create_account(&db.pool, op_b).await.expect("account b");
+    let account_b = create_account(&db.pool, op_b, None)
+        .await
+        .expect("account b")
+        .account_id;
 
     // A live SERVICE grant exists, which entitles ANY operator on its own. So if the
     // pairing were not verified, pairing B's account with operator A would resolve.
@@ -541,10 +550,9 @@ async fn a_mismatched_operator_account_pair_is_refused() {
 // (d) The single-source per-backend service guard, idempotency, and revocation.
 // ---------------------------------------------------------------------------
 
-/// Issuing a second SERVICE grant for the same backend (even on a different source)
-/// is rejected by the per-backend live-service unique: the call reports
-/// `AlreadyGranted` pointing at the existing live service grant, never a second
-/// row. This is the single-source rule enforced in the database: one live service
+/// Issuing a second SERVICE grant for the same backend on a different source inserts
+/// nothing, and says so: the outcome names the source that holds the grant, never a
+/// success. This is the single-source rule enforced in the database: one live service
 /// grant per backend, never two, even across distinct sources.
 #[tokio::test]
 async fn a_second_live_service_grant_for_a_backend_is_unrepresentable() {
@@ -557,21 +565,17 @@ async fn a_second_live_service_grant_for_a_backend_is_unrepresentable() {
         .await
         .expect("issue")
         .expect("granted");
-    let first_id = match first {
-        IssueOutcome::Issued { grant_id } => grant_id,
-        other => unreachable!("the first issue inserts, got {other:?}"),
-    };
+    assert!(matches!(first, IssueOutcome::Issued { .. }));
 
-    // A service grant on a DIFFERENT source for the same backend cannot create a
-    // second live service grant: it converges on the existing one.
     let second = issue_grant(&db.pool, owner, source_two, StorageGrantScope::Service)
         .await
         .expect("issue")
         .expect("granted");
     assert_eq!(
         second,
-        IssueOutcome::AlreadyGranted { grant_id: first_id },
-        "a backend holds exactly one live service grant; the second issue converges on it"
+        IssueOutcome::HeldByOwnSource {
+            source_id: source_one
+        }
     );
 
     // Exactly one live service grant exists for the backend.
@@ -835,9 +839,10 @@ async fn issue_grant_engine_refuses_an_account_the_operator_does_not_own() {
     let source = register_source(&db.pool, owner, BACKEND, 0x35).await;
 
     // An account owned by a DIFFERENT operator.
-    let foreign_account = create_account(&db.pool, other_operator)
+    let foreign_account = create_account(&db.pool, other_operator, None)
         .await
-        .expect("create foreign account");
+        .expect("create foreign account")
+        .account_id;
 
     let outcome = issue_grant(
         &db.pool,
@@ -865,9 +870,10 @@ async fn issue_grant_engine_refuses_an_account_the_operator_does_not_own() {
     assert_eq!(written, 0, "the refused account grant wrote no row");
 
     // An account the owner DOES own is granted normally.
-    let own_account = create_account(&db.pool, owner)
+    let own_account = create_account(&db.pool, owner, None)
         .await
-        .expect("create own account");
+        .expect("create own account")
+        .account_id;
     assert!(
         matches!(
             issue_grant(
@@ -1041,9 +1047,7 @@ async fn resolve_committed_upload_rejects_an_unknown_or_mismatched_source() {
 /// A DRAINING source takes no NEW charge (`authorize_charge` admits only `active`)
 /// but still settles an in-flight upload by id (`resolve_committed_upload` has no
 /// status gate), so an owner winding a source down stops new spend while never
-/// stranding an upload it was already paying for. This pins the only
-/// operator-reachable wind-down state, mirroring the wallet `pick_wallet`
-/// active-only discipline.
+/// stranding an upload it was already paying for.
 #[tokio::test]
 async fn a_draining_source_takes_no_new_charge_but_settles_inflight() {
     let db = TestDb::fresh().await.expect("fresh db");
@@ -1067,17 +1071,12 @@ async fn a_draining_source_takes_no_new_charge_but_settles_inflight() {
         "an active granted source draws a new charge"
     );
 
-    // The owner drains the source through the real lifecycle transition.
-    assert_eq!(
-        begin_draining_source(&db.pool, owner, source)
-            .await
-            .expect("drain"),
-        ScopedTransition::Changed {
-            from: SourceStatus::Active,
-            to: SourceStatus::Draining,
-        },
-        "the active source transitions to draining"
-    );
+    // Draining refuses a source with a live grant, but the row may say so all the same.
+    sqlx::query("UPDATE cw_core.storage_funding_source SET status = 'draining' WHERE id = $1")
+        .bind(source)
+        .execute(&db.pool)
+        .await
+        .expect("drain");
 
     // A NEW charge is refused: the draining source is excluded from selection even
     // though its service grant is still live.
@@ -1100,6 +1099,207 @@ async fn a_draining_source_takes_no_new_charge_but_settles_inflight() {
         .expect("a draining source still settles an in-flight upload by id");
     assert_eq!(settled.funding_source_id(), source);
     assert_eq!(settled.arweave_address(), source_address(BACKEND, 0x43));
+}
+
+/// The source `operator_id` draws a new charge from.
+async fn drawn_source(pool: &sqlx::PgPool, operator_id: Uuid) -> Option<Uuid> {
+    authorize_charge(
+        pool,
+        BACKEND,
+        StorageChargePrincipal::Operator { operator_id },
+    )
+    .await
+    .expect("authorize")
+    .map(|funding| funding.funding_source_id())
+}
+
+/// A key is rotated without a moment in which uploads have no source: the source in use
+/// cannot be drained, its grants move at once, and then it can.
+#[tokio::test]
+async fn a_source_in_use_is_drained_only_after_its_grants_moved() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let owner = create_operator(&db.pool, "owner").await.expect("operator");
+    let anyone = create_operator(&db.pool, "anyone").await.expect("operator");
+    let old = register_source(&db.pool, owner, BACKEND, 0x50).await;
+    let new = register_source(&db.pool, owner, BACKEND, 0x51).await;
+    for scope in [
+        StorageGrantScope::Service,
+        StorageGrantScope::Operator { operator_id: owner },
+    ] {
+        issue_grant(&db.pool, owner, old, scope)
+            .await
+            .expect("issue");
+    }
+    let drain = |source| begin_draining_source(&db.pool, owner, source);
+    let transfer = |from, to| transfer_grants(&db.pool, owner, from, to);
+
+    assert_eq!(drain(old).await.expect("drain"), DrainOutcome::InUse);
+    assert_eq!(drawn_source(&db.pool, anyone).await, Some(old));
+
+    let moved = Some(TransferOutcome::Transferred { grants: 2 });
+    assert_eq!(transfer(old, new).await.expect("transfer"), moved);
+    for operator in [owner, anyone] {
+        assert_eq!(drawn_source(&db.pool, operator).await, Some(new));
+    }
+    // The new key turns out not to work: back, and over again.
+    assert_eq!(transfer(new, old).await.expect("transfer"), moved);
+    assert_eq!(drawn_source(&db.pool, anyone).await, Some(old));
+    assert_eq!(transfer(old, new).await.expect("transfer"), moved);
+
+    assert_eq!(drain(old).await.expect("drain"), DrainOutcome::Drained);
+    assert_eq!(
+        drain(old).await.expect("drain"),
+        DrainOutcome::Unchanged {
+            status: SourceStatus::Draining
+        }
+    );
+    assert_eq!(drawn_source(&db.pool, anyone).await, Some(new));
+
+    // Nothing hands the uploads to a source that takes none.
+    assert_eq!(
+        transfer(new, old).await.expect("transfer"),
+        Some(TransferOutcome::TargetNotActive)
+    );
+    let scope = StorageGrantScope::Operator {
+        operator_id: anyone,
+    };
+    assert_eq!(
+        issue_grant(&db.pool, owner, old, scope)
+            .await
+            .expect("issue"),
+        Some(IssueOutcome::SourceNotActive)
+    );
+}
+
+/// A source drained while it had a grant keeps the grant, and every upload is refused. The
+/// way out is the same transfer.
+#[tokio::test]
+async fn the_grants_of_a_drained_source_can_still_be_moved() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let owner = create_operator(&db.pool, "owner").await.expect("operator");
+    let old = register_source(&db.pool, owner, BACKEND, 0x52).await;
+    let new = register_source(&db.pool, owner, BACKEND, 0x53).await;
+    issue_grant(&db.pool, owner, old, StorageGrantScope::Service)
+        .await
+        .expect("issue");
+    sqlx::query("UPDATE cw_core.storage_funding_source SET status = 'draining' WHERE id = $1")
+        .bind(old)
+        .execute(&db.pool)
+        .await
+        .expect("drain");
+    assert_eq!(drawn_source(&db.pool, owner).await, None);
+    assert_eq!(
+        issue_grant(&db.pool, owner, old, StorageGrantScope::Service)
+            .await
+            .expect("issue"),
+        Some(IssueOutcome::SourceNotActive),
+        "the grant it has serves nobody"
+    );
+
+    transfer_grants(&db.pool, owner, old, new)
+        .await
+        .expect("transfer");
+    assert_eq!(drawn_source(&db.pool, owner).await, Some(new));
+}
+
+/// A revocation that has to wait for a transfer ends the grant all the same, and the id the
+/// operator was given when it was issued stays the one to revoke.
+#[tokio::test]
+async fn a_grant_is_revoked_while_and_after_it_moves() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let owner = create_operator(&db.pool, "owner").await.expect("operator");
+    let old = register_source(&db.pool, owner, BACKEND, 0x57).await;
+    let new = register_source(&db.pool, owner, BACKEND, 0x58).await;
+    let issue = || async {
+        match issue_grant(&db.pool, owner, old, StorageGrantScope::Service).await {
+            Ok(Some(IssueOutcome::Issued { grant_id })) => grant_id,
+            other => panic!("not issued: {other:?}"),
+        }
+    };
+
+    let grant_id = issue().await;
+    let mut txn = db.pool.begin().await.expect("begin");
+    transfer_grants(&mut *txn, owner, old, new)
+        .await
+        .expect("transfer");
+    let waiting = tokio::spawn({
+        let pool = db.pool.clone();
+        async move { revoke_grant(&pool, owner, old, grant_id).await }
+    });
+    db.until_a_query_waits().await;
+    txn.commit().await.expect("commit");
+    let revoked = waiting.await.expect("join").expect("revoke");
+    assert_eq!(revoked, Some(RevokeOutcome::Revoked));
+    assert_eq!(drawn_source(&db.pool, owner).await, None);
+
+    let grant_id = issue().await;
+    transfer_grants(&db.pool, owner, old, new)
+        .await
+        .expect("transfer");
+    assert_eq!(
+        revoke_grant(&db.pool, owner, new, grant_id)
+            .await
+            .expect("revoke"),
+        Some(RevokeOutcome::Revoked)
+    );
+    assert_eq!(drawn_source(&db.pool, owner).await, None);
+}
+
+/// The grants of a source go only to another source of the same operator and backend.
+#[tokio::test]
+async fn grants_move_only_between_sources_that_can_stand_in_for_each_other() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let owner = create_operator(&db.pool, "owner").await.expect("operator");
+    let other = create_operator(&db.pool, "other").await.expect("operator");
+    let source = register_source(&db.pool, owner, BACKEND, 0x54).await;
+    let elsewhere = register_source(&db.pool, owner, "direct-arweave", 0x55).await;
+    let foreign = register_source(&db.pool, other, BACKEND, 0x56).await;
+    issue_grant(&db.pool, owner, source, StorageGrantScope::Service)
+        .await
+        .expect("issue");
+
+    for (operator, from, to, outcome) in [
+        (owner, source, source, Some(TransferOutcome::Incompatible)),
+        (
+            owner,
+            source,
+            elsewhere,
+            Some(TransferOutcome::Incompatible),
+        ),
+        (owner, source, foreign, None),
+        (owner, foreign, source, None),
+        (other, source, foreign, None),
+        (owner, source, Uuid::now_v7(), None),
+    ] {
+        let got = transfer_grants(&db.pool, operator, from, to)
+            .await
+            .expect("transfer");
+        assert_eq!(got, outcome);
+    }
+    assert_eq!(drawn_source(&db.pool, owner).await, Some(source));
+}
+
+/// Whichever of a drain and a grant comes first, no source is left draining with a grant.
+#[tokio::test]
+async fn a_drain_and_a_grant_at_the_same_time_leave_no_dead_source_in_charge() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let owner = create_operator(&db.pool, "owner").await.expect("operator");
+    for seed in 0x60..0x74 {
+        let source = register_source(&db.pool, owner, BACKEND, seed).await;
+        let (drained, granted) = tokio::join!(
+            begin_draining_source(&db.pool, owner, source),
+            issue_grant(&db.pool, owner, source, StorageGrantScope::Service),
+        );
+        match (drained.expect("drain"), granted.expect("issue")) {
+            (DrainOutcome::Drained, Some(IssueOutcome::SourceNotActive)) => {}
+            (DrainOutcome::InUse, Some(IssueOutcome::Issued { grant_id })) => {
+                revoke_grant(&db.pool, owner, source, grant_id)
+                    .await
+                    .expect("revoke");
+            }
+            other => panic!("both went through: {other:?}"),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

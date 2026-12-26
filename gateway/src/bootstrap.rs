@@ -7,10 +7,9 @@
 //!
 //! The root credential's plaintext secret is printed EXACTLY ONCE, here, to
 //! stdout. It is never stored (only its hash is) and never logged: the operator
-//! copies it from this single print and keeps it safe. Rotation is
-//! `POST /control/v1/operator/root/rotate` (CLI: `gateway admin credential
-//! rotate-root`): one transaction revokes the presented root and mints its
-//! successor, and every token minted under the old root stops authenticating.
+//! copies it from this single print and keeps it safe. A root is replaced with
+//! `gateway admin credential rotate-root`, and `gateway operator reset-root`
+//! ([`reset_root`]) is for an operator who holds none any more.
 //!
 //! Bootstrap is not silently idempotent: a re-run against a database that already
 //! has an operator refuses by default rather than minting a fresh root credential
@@ -18,10 +17,13 @@
 //! is a deliberate act that the caller opts into with an explicit flag; the typed
 //! [`Provisioning`] mode makes that choice un-ambiguous.
 
-use anyhow::{Context, Result};
-use gateway_core::api::control::credential::mint_root_credential;
+use anyhow::{bail, Context, Result};
+use gateway_core::api::control::audit::{self, AuditEntry};
+use gateway_core::api::control::credential::{mint_root_credential, reset_root_credentials};
 use gateway_core::api::control::ledger_adjust::register_manual_adjustment_kind;
 use gateway_core::wallet::operator::create_operator;
+use serde_json::json;
+use uuid::Uuid;
 
 use crate::config::GatewayConfig;
 
@@ -70,6 +72,12 @@ pub async fn run(
     // database is refused unless the caller explicitly asked for an additional
     // operator, so an accidental re-deploy cannot quietly mint a second root.
     if mode == Provisioning::FreshOnly {
+        // Two runs at once would both find the table empty. The second waits here and then
+        // finds the operator of the first.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('gateway_operator_bootstrap')::bigint)")
+            .execute(&mut *txn)
+            .await
+            .context("taking the bootstrap lock")?;
         let existing = existing_operator_count(&mut txn)
             .await
             .context("checking for an existing operator")?;
@@ -110,9 +118,61 @@ pub async fn run(
     // The single print of the secret, only after the commit made the credential
     // real. Deliberately on stdout (not the tracing subscriber), framed so an
     // operator cannot miss that it is shown only once.
-    print_root_secret(operator_id, &minted.id.to_string(), &minted.secret);
+    println!("operator bootstrap complete");
+    print_root_secret(operator_id, minted.id, &minted.secret);
 
     Ok(())
+}
+
+/// Give the operator a new root credential, print its secret exactly once, and revoke every
+/// root they had, with all the tokens minted from those.
+///
+/// This is for an operator who lost the root secret or can no longer trust it. It asks for no
+/// credential: whoever can write to the database of the engine could do the same by hand. It
+/// can be run again when the secret it printed is lost as well.
+pub async fn reset_root(
+    pool: &sqlx::PgPool,
+    config: &GatewayConfig,
+    operator_id: Option<Uuid>,
+    label: Option<&str>,
+) -> Result<()> {
+    let operator_id = the_operator(pool, operator_id).await?;
+    let mut txn = pool.begin().await.context("opening the transaction")?;
+    let prefix = &config.control.secret_prefix;
+    let (minted, revoked) = reset_root_credentials(&mut txn, operator_id, prefix, label)
+        .await
+        .context("replacing the operator root credentials")?;
+    audit::record(
+        &mut *txn,
+        &AuditEntry::by_system("root_credential.reset", "control_credential", minted.id)
+            .before(json!({ "revoked_credential_ids": revoked }))
+            .after(json!({ "credential_id": minted.id })),
+    )
+    .await
+    .context("recording the reset")?;
+    txn.commit().await.context("committing the reset")?;
+
+    println!("operator root reset; {} root(s) revoked", revoked.len());
+    print_root_secret(operator_id, minted.id, &minted.secret);
+    Ok(())
+}
+
+/// The operator that a command acts for: the one named, or the only one there is.
+pub(crate) async fn the_operator(pool: &sqlx::PgPool, named: Option<Uuid>) -> Result<Uuid> {
+    let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM cw_core.operator ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .context("listing the operators")?;
+    match (named, ids.as_slice()) {
+        (_, []) => bail!("this database has no operator; run `gateway operator bootstrap` first"),
+        (Some(id), ids) if ids.contains(&id) => Ok(id),
+        (Some(id), _) => bail!("this database has no operator with id {id}"),
+        (None, [only]) => Ok(*only),
+        (None, many) => bail!(
+            "this database has {} operators; pass --operator-id to choose one",
+            many.len()
+        ),
+    }
 }
 
 /// Count the operator rows already present, so the fresh-only guard can refuse a
@@ -129,12 +189,11 @@ async fn existing_operator_count(txn: &mut sqlx::Transaction<'_, sqlx::Postgres>
     Ok(count)
 }
 
-/// Print the bootstrap result to stdout, framing the once-only root secret.
+/// Print a new root credential to stdout, framing its once-only secret.
 ///
 /// Kept as its own function with no `tracing` call so the secret cannot leak into
 /// a structured log line: it is written to stdout and nowhere else.
-fn print_root_secret(operator_id: uuid::Uuid, credential_id: &str, secret: &str) {
-    println!("operator bootstrap complete");
+fn print_root_secret(operator_id: Uuid, credential_id: Uuid, secret: &str) {
     println!("  operator_id    {operator_id}");
     println!("  credential_id  {credential_id}");
     println!();
@@ -144,6 +203,6 @@ fn print_root_secret(operator_id: uuid::Uuid, credential_id: &str, secret: &str)
     println!();
     println!("  This secret is not stored and cannot be recovered. Use it to mint");
     println!("  short-lived operator tokens through POST /control/v1/operator/token.");
-    println!("  If it ever leaks, rotate it: `gateway admin credential rotate-root`");
-    println!("  revokes it and every token minted under it, and prints a successor.");
+    println!("  If it ever leaks, rotate it: `gateway admin credential rotate-root`. If it");
+    println!("  is lost, `gateway operator reset-root` mints another one.");
 }

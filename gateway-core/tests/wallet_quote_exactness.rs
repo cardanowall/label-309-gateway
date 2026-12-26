@@ -192,6 +192,21 @@ fn quote_fee_grows_monotonically_with_record_size() {
 }
 
 #[test]
+fn quote_fee_refuses_an_impossible_length_without_allocating_it() {
+    // No allocator can serve this length, so an error (rather than a panic) proves
+    // the length was judged before a record of it was created.
+    let config = config_for(bands()[1]);
+    quote_fee(
+        usize::MAX,
+        &params(),
+        CHANGE_ADDRESS,
+        VERIFICATION_KEY,
+        &config,
+    )
+    .expect_err("no transaction can carry this record");
+}
+
+#[test]
 fn fee_shape_validation_accepts_a_stable_band_for_every_band() {
     let params = params();
     for band in bands() {

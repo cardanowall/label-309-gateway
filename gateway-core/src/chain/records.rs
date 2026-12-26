@@ -3,29 +3,12 @@
 //! `chain_records` is the issuer-agnostic on-chain PoE index, and it has exactly
 //! one mutation path: this module. Every statement that writes the table — and
 //! its `cw_core.chain_record_signer` verified-signer set — lives here, behind one
-//! column-derivation function ([`derive_chain_record_columns`]), and two
-//! producers feed it:
-//!
-//! - The **confirm loop's threshold-flip** enqueues an [`INDEX_TX_QUEUE`] job
-//!   carrying the transaction's hash, its block coordinates, and the metadata
-//!   source; the single-writer loop ([`IndexTxHandler`]) drains the queue,
-//!   derives the columns, and inserts `ON CONFLICT (tx_hash) DO UPDATE` that
-//!   re-pins the block coordinates when the same transaction is re-observed at a
-//!   new height, and is a no-op at the same height.
-//! - The **forward scan** calls this module's [`insert_chain_record_in_tx`]
-//!   helper directly inside its own atomic iteration transaction, so the reorg
-//!   delete, the record insert, and the cursor advance all commit in lockstep
-//!   (a job hop would split that atomicity). That path inserts `ON CONFLICT
-//!   (tx_hash) DO UPDATE` that re-pins the block coordinates on a new-height
-//!   re-observation and backfills the nullable `tx_cbor` enrichment, never the
-//!   identity columns.
-//!
-//! Routing every statement through this one module is what keeps the derived
-//! columns consistent regardless of which producer observed the transaction
-//! first: the derivation is one function, and the conflict clauses make a second
-//! observation of the same transaction converge (re-pinning a re-included
-//! transaction to its new height) rather than fork or serve a stale height. An
-//! architecture test asserts no other module references `chain_records` (or its
+//! column-derivation function ([`derive_chain_record_columns`]). The forward scan
+//! calls [`insert_chain_record_in_tx`] inside the transaction that moves its
+//! cursor, so the index always holds exactly the records of the blocks the
+//! cursor has passed; the confirm loop only takes out a record whose transaction
+//! it has found dead ([`delete_chain_record_by_tx_hash`]). An architecture test
+//! asserts no other module references `chain_records` (or its
 //! `chain_record_signer` set) in SQL.
 //!
 //! # The verified-signer set
@@ -65,62 +48,9 @@
 //! recipients.
 
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
 
-use crate::runtime::{JobContext, JobHandler, JobOutcome};
+use crate::chain::gateway::TxCborMap;
 use crate::Result;
-
-/// The queue the single chain-records writer consumes.
-pub const INDEX_TX_QUEUE: &str = "index_tx";
-
-/// The standard policy for the index-tx queue: a worker-pool queue with a small
-/// attempt budget and a fixed backoff. The insert converges on conflict (a
-/// same-height redelivery is a no-op, a new-height re-inclusion re-pins the
-/// coordinates), so a redelivery is harmless, and the work is a single
-/// derive-and-insert, so a short lease reclaims promptly.
-#[must_use]
-pub fn index_tx_policy() -> crate::runtime::policy::QueuePolicy {
-    crate::runtime::policy::QueuePolicy::standard(
-        INDEX_TX_QUEUE,
-        5,
-        crate::runtime::Backoff::Fixed { base_secs: 20 },
-        120,
-        1,
-    )
-}
-
-/// Where the writer obtains the record's metadata CBOR for a job.
-///
-/// The threshold-flip already holds the record bytes it submitted, so it passes
-/// them inline; the forward scan passes the bytes it decoded from the block. A
-/// future source that knows only the hash can ask the writer to fetch the CBOR
-/// from chain, kept as a distinct variant so the inline fast path never makes a
-/// network call.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum MetadataSource {
-    /// The Label 309 metadata CBOR is carried inline in the job payload.
-    Inline {
-        /// The verbatim metadata CBOR bytes.
-        #[serde(with = "crate::chain::records::hex_bytes")]
-        metadata_cbor: Vec<u8>,
-    },
-    /// The writer must fetch the transaction's CBOR from chain by its hash.
-    FetchByHash,
-}
-
-/// The payload of an [`INDEX_TX_QUEUE`] job: one transaction to index.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IndexTxJob {
-    /// 32-byte transaction id, hex-encoded.
-    pub tx_hash: String,
-    /// The block height the transaction landed in.
-    pub block_height: u64,
-    /// The block time the transaction landed in.
-    pub block_time: DateTime<Utc>,
-    /// Where to obtain the metadata CBOR.
-    pub metadata: MetadataSource,
-}
 
 /// The indexed columns derived from a validated Label 309 record.
 ///
@@ -292,21 +222,8 @@ fn verified_signers_ed25519(
     signers
 }
 
-/// Insert one indexed record (with its verified-signer set and thin
-/// `cw_api.records` anchor), re-pinning its block coordinates when a re-fired
-/// index job reports the transaction at a new height.
-///
-/// One of the two entry points into the sole write path; the confirm
-/// threshold-flip's writer loop and the conformance harness use it (the forward
-/// scan uses [`insert_chain_record_in_tx`] so its insert rides the scan's own
-/// transaction). It opens its own transaction and delegates to
-/// [`insert_chain_record_in_tx`] so the rich row, its anchor, and its signer-set
-/// rows all commit together; there is no separate SQL here to keep in sync.
-///
-/// Returns `true` when this call inserted a new rich row or re-pinned an existing
-/// one's coordinates, and `false` when a same-height re-observation folded into a
-/// no-op. (The signer-set fan-out is idempotent and does not affect this flag,
-/// which tracks the rich row exactly as before.)
+/// Insert one indexed record in a transaction of its own, for a caller that has nothing to
+/// commit with it. See [`insert_chain_record_in_tx`].
 pub async fn insert_chain_record(
     pool: &sqlx::PgPool,
     tx_hash: [u8; 32],
@@ -316,9 +233,6 @@ pub async fn insert_chain_record(
     columns: &ChainRecordColumns,
 ) -> Result<bool> {
     let mut tx = pool.begin().await?;
-    // The pool-less entry point carries no full transaction CBOR (the confirm
-    // threshold-flip and the conformance stub both have only the record bytes);
-    // the backfill pass fills `tx_cbor` later.
     let inserted = insert_chain_record_in_tx(
         &mut tx,
         tx_hash,
@@ -333,52 +247,21 @@ pub async fn insert_chain_record(
     Ok(inserted)
 }
 
-/// Insert one scanned record inside a caller-supplied transaction, re-pinning its
-/// block coordinates on a new-height re-observation and preserving any transaction
-/// CBOR already on the row.
+/// Insert one indexed record inside the caller's transaction, or make the row that is there
+/// say the same.
 ///
-/// The forward scan's single write transaction calls this for every record it
-/// promotes, and [`insert_chain_record`] calls it inside a transaction it opens.
-/// It takes the caller's connection by mutable reference (so it can issue more
-/// than one statement on it) and rides that connection's transaction, keeping the
-/// rich row, its anchor, the signer-set rows, the reorg delete, the pool
-/// mutations, and the cursor advance all in one atomic commit.
+/// The row, its block and its verified signers all come from this one observation, whatever an
+/// earlier one has left: a rollback can have moved the transaction to another block, and a
+/// provider's listing can have shown another record for it than the one it carries.
 ///
-/// It issues two statements on the connection:
+/// It issues these statements on the connection, the rich row first so that the foreign key of
+/// the side rows resolves:
 ///
 /// 1. The rich `chain_records` row and its `cw_api.records` anchor, in one CTE.
-/// 2. The verified-signer fan-out into `chain_record_signer`, one row per key in
-///    `columns.verified_signers`. An unsigned record has an empty set and writes
-///    no signer rows. The fan-out's height is re-pinned on a re-inclusion exactly
-///    as the rich row's coordinates are, so the denormalized height never drifts.
-///    The rich row is written first so the side rows' foreign key resolves.
+/// 2. The verified-signer set in `chain_record_signer`, one row per key in
+///    `columns.verified_signers` and no other, each with the height of the rich row.
 ///
-/// On conflict the rich-row statement does two independent things:
-///
-/// - **Re-pin the coordinates:** set `block_height`/`block_time` from the new
-///   observation. A reorg that crosses the scan's rewind boundary deletes the
-///   stale row first, so the fresh insert records the new height; but a re-scan
-///   that re-discovers a transaction re-included at a new height *without*
-///   crossing the rewind boundary would otherwise leave the row pinned to the old
-///   height. Updating the coordinates on conflict closes that same-tx, new-height
-///   gap so the index never serves a stale height.
-/// - **Backfill `tx_cbor`:** the forward scan may insert a record with a NULL
-///   `tx_cbor` (the heavier full-transaction fetch had not resolved yet) that a
-///   later backfill fills in; a second observation that arrives with the bytes
-///   adds them only when the row is still missing them
-///   (`COALESCE(existing, excluded)`), never clobbering bytes already stored.
-///
-/// The identity columns (`metadata_cbor`, `signer_ed25519`, `item_count`,
-/// `scheme`) are derived from the transaction's own bytes and are never touched
-/// on conflict. Returns `true` when this call inserted a new rich row or updated
-/// an existing one (a coordinate re-pin or a CBOR backfill), `false` when the
-/// rich-row conflict folded into a no-op (same height, CBOR already present); the
-/// idempotent signer-set fan-out does not affect this flag.
-///
-/// The rich row's leading CTE inserts the thin `cw_api.records` anchor (`ON
-/// CONFLICT DO NOTHING`) in the same statement, so the rich row's foreign key
-/// resolves and the anchor rides the same write transaction as the signer-set
-/// fan-out, the reorg delete, and the cursor advance.
+/// Returns `true` when the rich row was inserted or changed.
 pub async fn insert_chain_record_in_tx(
     conn: &mut sqlx::PgConnection,
     tx_hash: [u8; 32],
@@ -396,15 +279,22 @@ pub async fn insert_chain_record_in_tx(
         "WITH anchor AS ( \
            INSERT INTO cw_api.records (tx_hash) VALUES ($1) ON CONFLICT (tx_hash) DO NOTHING \
          ) \
-         INSERT INTO cw_core.chain_records \
+         INSERT INTO cw_core.chain_records AS indexed \
            (tx_hash, block_height, block_time, metadata_cbor, tx_cbor, signer_ed25519, item_count, scheme) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
          ON CONFLICT (tx_hash) DO UPDATE SET \
            block_height = EXCLUDED.block_height, \
            block_time = EXCLUDED.block_time, \
-           tx_cbor = COALESCE(cw_core.chain_records.tx_cbor, EXCLUDED.tx_cbor) \
-         WHERE EXCLUDED.block_height IS DISTINCT FROM cw_core.chain_records.block_height \
-            OR (cw_core.chain_records.tx_cbor IS NULL AND EXCLUDED.tx_cbor IS NOT NULL)",
+           metadata_cbor = EXCLUDED.metadata_cbor, \
+           tx_cbor = EXCLUDED.tx_cbor, \
+           signer_ed25519 = EXCLUDED.signer_ed25519, \
+           item_count = EXCLUDED.item_count, \
+           scheme = EXCLUDED.scheme \
+         WHERE (indexed.block_height, indexed.block_time, indexed.metadata_cbor, indexed.tx_cbor, \
+                indexed.signer_ed25519, indexed.item_count, indexed.scheme) \
+               IS DISTINCT FROM \
+               (EXCLUDED.block_height, EXCLUDED.block_time, EXCLUDED.metadata_cbor, EXCLUDED.tx_cbor, \
+                EXCLUDED.signer_ed25519, EXCLUDED.item_count, EXCLUDED.scheme)",
     )
     .bind(tx_hash.as_slice())
     .bind(block_height)
@@ -418,39 +308,36 @@ pub async fn insert_chain_record_in_tx(
     .await?
     .rows_affected();
 
-    upsert_signer_set_in_tx(conn, tx_hash, block_height, &columns.verified_signers).await?;
+    replace_signer_set_in_tx(conn, tx_hash, block_height, &columns.verified_signers).await?;
 
     Ok(affected == 1)
 }
 
-/// Fan the record's verified-signer set into `cw_core.chain_record_signer`, one
-/// row per key, re-pinning the denormalized height on a re-inclusion exactly as
-/// the rich row's coordinates are re-pinned.
+/// Make `cw_core.chain_record_signer` hold exactly the record's verified signers, one row per
+/// key, at the height of the rich row.
 ///
-/// Runs on the same connection (and therefore the same transaction) as the rich
-/// row, immediately after it, so the side rows' foreign key to
-/// `chain_records(tx_hash)` always resolves. An empty set (an unsigned record, or
-/// one whose every signature failed verification) writes no rows: `unnest` over
-/// an empty array yields no rows, so the statement is a clean no-op.
-///
-/// `ON CONFLICT (signer_ed25519, tx_hash) DO UPDATE ... WHERE block_height IS
-/// DISTINCT FROM` mirrors the rich row: the membership identity is immutable, and
-/// only the denormalized height moves, and only on an actual change, so a
-/// same-height re-observation is a true no-op. Membership rows are never deleted
-/// here; a reorg that removes the rich row cascades its signer rows away through
-/// the foreign key.
-async fn upsert_signer_set_in_tx(
+/// Runs on the same connection (and therefore the same transaction) as the rich row,
+/// immediately after it, so that the set, the primary signer column and the height never
+/// disagree with it. A key that the record does not verify under is taken out: the public
+/// `?signer=` filter must not name somebody who did not sign. Finding the set as it should be
+/// writes nothing.
+async fn replace_signer_set_in_tx(
     conn: &mut sqlx::PgConnection,
     tx_hash: [u8; 32],
     block_height: i64,
     verified_signers: &[[u8; 32]],
 ) -> Result<()> {
-    if verified_signers.is_empty() {
-        return Ok(());
-    }
-    // Bind the set as a bytea[] and fan it out with unnest, so the whole set is
-    // one round trip regardless of how many keys co-signed.
-    let signer_bytes: Vec<&[u8]> = verified_signers.iter().map(<[u8; 32]>::as_slice).collect();
+    // The set as one bytea[], so that it takes the same two statements however many keys
+    // co-signed.
+    let signers: Vec<&[u8]> = verified_signers.iter().map(<[u8; 32]>::as_slice).collect();
+    sqlx::query(
+        "DELETE FROM cw_core.chain_record_signer \
+         WHERE tx_hash = $1 AND signer_ed25519 <> ALL($2::bytea[])",
+    )
+    .bind(tx_hash.as_slice())
+    .bind(signers.as_slice())
+    .execute(&mut *conn)
+    .await?;
     sqlx::query(
         "INSERT INTO cw_core.chain_record_signer (signer_ed25519, tx_hash, block_height) \
          SELECT sig, $2, $3 FROM unnest($1::bytea[]) AS u(sig) \
@@ -458,7 +345,7 @@ async fn upsert_signer_set_in_tx(
            block_height = EXCLUDED.block_height \
          WHERE EXCLUDED.block_height IS DISTINCT FROM cw_core.chain_record_signer.block_height",
     )
-    .bind(signer_bytes.as_slice())
+    .bind(signers.as_slice())
     .bind(tx_hash.as_slice())
     .bind(block_height)
     .execute(&mut *conn)
@@ -466,42 +353,31 @@ async fn upsert_signer_set_in_tx(
     Ok(())
 }
 
-/// Delete every scanned record above a reorg rewind boundary inside a
-/// caller-supplied transaction.
-///
-/// When the forward scan detects a reorg it rewinds the cursor and discards every
-/// `chain_records` row strictly above the rewind height, because those rows sat
-/// on the now-invalidated branch. The re-scan from the rewound cursor re-discovers
-/// whatever survived on the valid branch and re-inserts it at its true height.
-/// Runs in the scan's write transaction so the delete, the cursor rewind, and the
-/// pool purge commit together. Returns how many rows were deleted.
-pub async fn reorg_delete_above_in_tx<'e, E>(executor: E, rewind_from: u64) -> Result<u64>
-where
-    E: sqlx::PgExecutor<'e>,
-{
-    let rewind_from = i64::try_from(rewind_from)
-        .map_err(|_| crate::Error::Config("rewind height overflow".into()))?;
-    let affected = sqlx::query("DELETE FROM cw_core.chain_records WHERE block_height > $1")
-        .bind(rewind_from)
-        .execute(executor)
-        .await?
-        .rows_affected();
-    Ok(affected)
+/// The transactions the index holds in the blocks above `after`, up to and including
+/// `through`.
+pub async fn indexed_between(
+    pool: &sqlx::PgPool,
+    after: u64,
+    through: u64,
+) -> Result<Vec<[u8; 32]>> {
+    let height = |height: u64| {
+        i64::try_from(height).map_err(|_| crate::Error::Config("block height overflow".into()))
+    };
+    let rows: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT tx_hash FROM cw_core.chain_records WHERE block_height > $1 AND block_height <= $2",
+    )
+    .bind(height(after)?)
+    .bind(height(through)?)
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter().map(tx_hash_from_db).collect()
 }
 
-/// Delete the single indexed record for a reorged-out transaction, by its hash,
-/// inside a caller-supplied transaction.
+/// Take one record out of the index, by its transaction: one the scan no longer finds in its
+/// block.
 ///
-/// When the confirm authority abandons an attempt whose transaction was already
-/// indexed (a confirmed transaction lost to a settlement-deep conflicting spend),
-/// the index must stop serving a transaction that no longer exists on the
-/// canonical chain. This is the targeted, single-transaction counterpart to the
-/// scan's height-bounded [`reorg_delete_above_in_tx`]: it removes exactly the one
-/// row a known-dead transaction hash carries, so the abandon and the index purge
-/// commit together. The thin `cw_api.records` anchor is left as the historical
-/// reference. Returns how many rows were deleted (zero when the transaction was
-/// never indexed). Stays in this module so `chain_records` is named in SQL only
-/// here, preserving the single-writer invariant.
+/// Its verified-signer rows go with it (`ON DELETE CASCADE`), and the thin `cw_api.records`
+/// anchor stays, as the historical reference. Returns the number of rows deleted, 0 or 1.
 pub async fn delete_chain_record_by_tx_hash<'e, E>(executor: E, tx_hash: [u8; 32]) -> Result<u64>
 where
     E: sqlx::PgExecutor<'e>,
@@ -514,44 +390,58 @@ where
     Ok(affected)
 }
 
-/// Backfill the full transaction CBOR onto a scanned record, only when the row
-/// still has none.
+/// Give a record that was indexed without the full bytes of its transaction those bytes, and
+/// with them the record that the transaction itself carries.
 ///
-/// The bounded backfill pass repairs rows the forward scan inserted with a NULL
-/// `tx_cbor`. The `tx_cbor IS NULL` guard makes the update lose any race against a
-/// concurrent forward-scan insert that already filled the column, so the bytes a
-/// row carries are never overwritten. Returns `true` when this call wrote the
-/// bytes, `false` when the row was already filled or no longer exists.
-pub async fn update_tx_cbor_backfill(
+/// The row keeps the block it is in now. Returns `false`, and changes nothing, when it is gone
+/// or has its bytes already: the scan of another replica can have been there first.
+pub async fn fill_tx_cbor(
     pool: &sqlx::PgPool,
     tx_hash: [u8; 32],
+    metadata_cbor: &[u8],
     tx_cbor: &[u8],
+    columns: &ChainRecordColumns,
 ) -> Result<bool> {
-    let affected = sqlx::query(
-        "UPDATE cw_core.chain_records SET tx_cbor = $2 WHERE tx_hash = $1 AND tx_cbor IS NULL",
+    let mut tx = pool.begin().await?;
+    let place: Option<(i64, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT block_height, block_time FROM cw_core.chain_records \
+         WHERE tx_hash = $1 AND tx_cbor IS NULL FOR UPDATE",
     )
     .bind(tx_hash.as_slice())
-    .bind(tx_cbor)
-    .execute(pool)
-    .await?
-    .rows_affected();
-    Ok(affected == 1)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((block_height, block_time)) = place else {
+        return Ok(false);
+    };
+    let block_height = u64::try_from(block_height)
+        .map_err(|_| crate::Error::Config("an indexed block height is negative".into()))?;
+    insert_chain_record_in_tx(
+        &mut tx,
+        tx_hash,
+        block_height,
+        block_time,
+        metadata_cbor,
+        Some(tx_cbor),
+        columns,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
-/// Whether `chain_records` holds at least one row.
-///
-/// A read against the index, kept here so this module remains the sole place that
-/// names `chain_records` in SQL (the single-path invariant the architecture test
-/// enforces). The forward scan's startup self-heal uses it to detect a dropped
-/// index left behind an advanced cursor.
-pub async fn any_chain_record_exists(pool: &sqlx::PgPool) -> Result<bool> {
-    // EXISTS yields a single boolean row, so the result type is unambiguous: a
-    // bare `SELECT 1` returns an INT4 literal that a wider integer decode would
-    // reject when a row is present.
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM cw_core.chain_records)")
-        .fetch_one(pool)
-        .await?;
-    Ok(exists)
+/// The full transaction bytes the index holds for any of these transactions.
+pub async fn stored_tx_cbor(pool: &sqlx::PgPool, tx_hashes: &[[u8; 32]]) -> Result<TxCborMap> {
+    let hashes: Vec<&[u8]> = tx_hashes.iter().map(<[u8; 32]>::as_slice).collect();
+    let rows: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+        "SELECT tx_hash, tx_cbor FROM cw_core.chain_records \
+         WHERE tx_hash = ANY($1) AND tx_cbor IS NOT NULL",
+    )
+    .bind(hashes.as_slice())
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter()
+        .map(|(tx_hash, tx_cbor)| Ok((tx_hash_from_db(tx_hash)?, tx_cbor)))
+        .collect()
 }
 
 /// One anchored record from the index: the public, issuer-agnostic columns only.
@@ -619,201 +509,23 @@ pub struct RecordFilter {
 /// milliseconds.
 ///
 /// Every read on the anonymous surface (list page, count, single-record get)
-/// runs under it via [`begin_records_read_txn`]. A healthy indexed read returns
+/// runs under it, through [`RecordsRead`]. A healthy indexed read returns
 /// in milliseconds, so five seconds only ever trips on a pathological plan (a
 /// filter the planner could not drive from an index degrading to a wide scan)
 /// or a degraded database — both cases where killing the statement and freeing
 /// the backend beats letting an anonymous caller pin it.
 const RECORDS_READ_STATEMENT_TIMEOUT_MS: u32 = 5_000;
 
-/// Open the bounded read transaction every public records read runs in.
+/// One reading of the index, and of what is told next to it.
 ///
-/// `SET LOCAL statement_timeout` scopes the cap to this transaction alone: the
-/// connection's default is restored when the transaction ends (commit, or the
-/// rollback a timeout forces), so the pool never leaks a lowered timeout into an
-/// unrelated query. A timeout surfaces as a query error the API layer maps to a
-/// 503 — never a wrong (partial) result. This is the anonymous surface's
-/// backstop: the read is reachable with no credential, so its worst-case cost
-/// must be bounded by the server, not by the caller's goodwill.
-pub async fn begin_records_read_txn(
-    pool: &sqlx::PgPool,
-) -> Result<sqlx::Transaction<'_, sqlx::Postgres>> {
-    let mut tx = pool.begin().await?;
-    // `SET` takes no bind parameters, so the cap is interpolated; it is a
-    // compile-time integer constant, which is what the safety assertion states.
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SET LOCAL statement_timeout = {RECORDS_READ_STATEMENT_TIMEOUT_MS}"
-    )))
-    .execute(&mut *tx)
-    .await?;
-    Ok(tx)
-}
-
-/// Fetch a page of anchored records, newest-first, after an optional cursor.
+/// Everything read through it is of the same moment. A record on its way into the index is
+/// thus either there already or still among its owner's own: not in both, and not in neither.
 ///
-/// Walks `(block_height DESC, tx_hash DESC)`. `after` is the last row of the
-/// previous page; the next page is everything strictly before it. `filter` applies
-/// the additive narrowing predicates ([`RecordFilter`]); a default filter selects
-/// the whole anchored set. The page is the public anchored set regardless of who
-/// reads it; the index reveals no tenancy. The read names `chain_records`, so it
-/// lives in the index's single SQL owner. It runs in the bounded read
-/// transaction ([`begin_records_read_txn`]), so a filter whose plan degrades to
-/// a wide scan is killed at the statement timeout instead of pinning a backend
-/// for an anonymous caller.
-///
-/// Two driving shapes, chosen by whether a `signer` is set, so each rides the
-/// access path that bounds its cost:
-///
-/// - **Unfiltered (no signer):** drive from `chain_records cr`, ordered by
-///   `(cr.block_height DESC, cr.tx_hash DESC)`, served by the block-coordinate
-///   index. The scheme / sealed / block / time predicates are each `($n IS NULL OR
-///   ...)`, so an unset field binds NULL and disables its clause.
-/// - **Signer-filtered:** DRIVE FROM `chain_record_signer s` with a hard
-///   `s.signer_ed25519 = $n` equality and order by `(s.block_height DESC,
-///   s.tx_hash DESC)`, so both the membership lookup AND the newest-first ordering
-///   ride `chain_record_signer_signer_idx` and read only that one key's slice —
-///   never a `chain_records` scan with a membership filter, which would be
-///   O(table). This is why `block_height` is denormalized onto the set. The join
-///   back to `chain_records` (by its primary key) supplies the projection columns
-///   and carries the same optional scheme / sealed / block / time narrowing. A
-///   record is matched by ANY of its verified signers, not just the first.
-///
-/// The opaque keyset cursor is byte-identical across both shapes: `s.block_height`
-/// equals `cr.block_height` (denormalized and re-pinned together) and the tx_hash
-/// is the same row id, so a cursor minted on one shape decodes and applies on the
-/// other unchanged.
-pub async fn fetch_record_page(
-    pool: &sqlx::PgPool,
-    after: Option<(i64, &[u8])>,
-    limit: i64,
-    filter: &RecordFilter,
-) -> Result<Vec<IndexedRecordRow>> {
-    // The coarse `sealed_only` and the precise `scheme` are independent: both must
-    // hold when both are set. Both driving shapes carry the identical narrowing
-    // predicates; they differ only in the driving table, the keyset column source,
-    // and the ORDER BY — but the keyset tuple `(block_height, tx_hash)` is the same
-    // values either way, so the cursor stays byte-identical.
-    let mut tx = begin_records_read_txn(pool).await?;
-    let rows = match (filter.signer.as_deref(), after) {
-        // -------------------------------------------------------------------
-        // Signer-filtered: drive from the verified-signer set so the membership
-        // lookup and the newest-first ordering both ride chain_record_signer_signer_idx.
-        // -------------------------------------------------------------------
-        // Cursored page: $1 signer, $2/$3 keyset boundary, $4..$9 narrowing, $10 limit.
-        (Some(signer), Some((block_height, tx_hash))) => {
-            sqlx::query_as::<_, IndexedRecordRow>(
-                "SELECT cr.tx_hash, cr.block_height, cr.block_time, cr.metadata_cbor, \
-                        cr.signer_ed25519, cr.item_count, cr.scheme \
-                 FROM cw_core.chain_record_signer s \
-                 JOIN cw_core.chain_records cr ON cr.tx_hash = s.tx_hash \
-                 WHERE s.signer_ed25519 = $1 \
-                   AND (s.block_height, s.tx_hash) < ($2, $3) \
-                   AND ($4 = false OR cr.scheme <> 0) \
-                   AND ($5::smallint IS NULL OR cr.scheme = $5) \
-                   AND ($6::bigint IS NULL OR cr.block_height >= $6) \
-                   AND ($7::bigint IS NULL OR cr.block_height <= $7) \
-                   AND ($8::timestamptz IS NULL OR cr.block_time >= $8) \
-                   AND ($9::timestamptz IS NULL OR cr.block_time <= $9) \
-                 ORDER BY s.block_height DESC, s.tx_hash DESC LIMIT $10",
-            )
-            .bind(signer)
-            .bind(block_height)
-            .bind(tx_hash)
-            .bind(filter.sealed_only)
-            .bind(filter.scheme)
-            .bind(filter.from_block)
-            .bind(filter.to_block)
-            .bind(filter.from_time)
-            .bind(filter.to_time)
-            .bind(limit)
-            .fetch_all(&mut *tx)
-            .await?
-        }
-        // First page: $1 signer, $2..$7 narrowing, $8 limit.
-        (Some(signer), None) => {
-            sqlx::query_as::<_, IndexedRecordRow>(
-                "SELECT cr.tx_hash, cr.block_height, cr.block_time, cr.metadata_cbor, \
-                        cr.signer_ed25519, cr.item_count, cr.scheme \
-                 FROM cw_core.chain_record_signer s \
-                 JOIN cw_core.chain_records cr ON cr.tx_hash = s.tx_hash \
-                 WHERE s.signer_ed25519 = $1 \
-                   AND ($2 = false OR cr.scheme <> 0) \
-                   AND ($3::smallint IS NULL OR cr.scheme = $3) \
-                   AND ($4::bigint IS NULL OR cr.block_height >= $4) \
-                   AND ($5::bigint IS NULL OR cr.block_height <= $5) \
-                   AND ($6::timestamptz IS NULL OR cr.block_time >= $6) \
-                   AND ($7::timestamptz IS NULL OR cr.block_time <= $7) \
-                 ORDER BY s.block_height DESC, s.tx_hash DESC LIMIT $8",
-            )
-            .bind(signer)
-            .bind(filter.sealed_only)
-            .bind(filter.scheme)
-            .bind(filter.from_block)
-            .bind(filter.to_block)
-            .bind(filter.from_time)
-            .bind(filter.to_time)
-            .bind(limit)
-            .fetch_all(&mut *tx)
-            .await?
-        }
-        // -------------------------------------------------------------------
-        // Unfiltered: drive from chain_records on the block-coordinate index.
-        // -------------------------------------------------------------------
-        // Cursored page: $1/$2 keyset boundary, $3..$8 narrowing, $9 limit.
-        (None, Some((block_height, tx_hash))) => {
-            sqlx::query_as::<_, IndexedRecordRow>(
-                "SELECT cr.tx_hash, cr.block_height, cr.block_time, cr.metadata_cbor, \
-                        cr.signer_ed25519, cr.item_count, cr.scheme \
-                 FROM cw_core.chain_records cr \
-                 WHERE (cr.block_height, cr.tx_hash) < ($1, $2) \
-                   AND ($3 = false OR cr.scheme <> 0) \
-                   AND ($4::smallint IS NULL OR cr.scheme = $4) \
-                   AND ($5::bigint IS NULL OR cr.block_height >= $5) \
-                   AND ($6::bigint IS NULL OR cr.block_height <= $6) \
-                   AND ($7::timestamptz IS NULL OR cr.block_time >= $7) \
-                   AND ($8::timestamptz IS NULL OR cr.block_time <= $8) \
-                 ORDER BY cr.block_height DESC, cr.tx_hash DESC LIMIT $9",
-            )
-            .bind(block_height)
-            .bind(tx_hash)
-            .bind(filter.sealed_only)
-            .bind(filter.scheme)
-            .bind(filter.from_block)
-            .bind(filter.to_block)
-            .bind(filter.from_time)
-            .bind(filter.to_time)
-            .bind(limit)
-            .fetch_all(&mut *tx)
-            .await?
-        }
-        // First page: $1..$6 narrowing, $7 limit.
-        (None, None) => {
-            sqlx::query_as::<_, IndexedRecordRow>(
-                "SELECT cr.tx_hash, cr.block_height, cr.block_time, cr.metadata_cbor, \
-                        cr.signer_ed25519, cr.item_count, cr.scheme \
-                 FROM cw_core.chain_records cr \
-                 WHERE ($1 = false OR cr.scheme <> 0) \
-                   AND ($2::smallint IS NULL OR cr.scheme = $2) \
-                   AND ($3::bigint IS NULL OR cr.block_height >= $3) \
-                   AND ($4::bigint IS NULL OR cr.block_height <= $4) \
-                   AND ($5::timestamptz IS NULL OR cr.block_time >= $5) \
-                   AND ($6::timestamptz IS NULL OR cr.block_time <= $6) \
-                 ORDER BY cr.block_height DESC, cr.tx_hash DESC LIMIT $7",
-            )
-            .bind(filter.sealed_only)
-            .bind(filter.scheme)
-            .bind(filter.from_block)
-            .bind(filter.to_block)
-            .bind(filter.from_time)
-            .bind(filter.to_time)
-            .bind(limit)
-            .fetch_all(&mut *tx)
-            .await?
-        }
-    };
-    tx.commit().await?;
-    Ok(rows)
-}
+/// Every statement runs under `RECORDS_READ_STATEMENT_TIMEOUT_MS`. The records are read
+/// with no credential, so what a read may cost is bounded by the server and not by the
+/// caller's goodwill. One that takes longer is an error the API layer maps to a 503, never a
+/// partial result. The cap ends with the reading, so no other use of the connection has it.
+pub struct RecordsRead<'c>(sqlx::Transaction<'c, sqlx::Postgres>);
 
 /// A records count is ALWAYS scoped to one publisher's key, plus optional
 /// additional narrowing.
@@ -845,271 +557,320 @@ pub struct CountFilter {
     pub to_time: Option<DateTime<Utc>>,
 }
 
-/// Count the anchored records a publisher signed (optionally narrowed further).
-///
-/// The counting counterpart to [`fetch_record_page`]: the cursor-paginated page
-/// never returns a total, so a caller that needs "how many records did this
-/// publisher anchor" (a public profile's proof count, an explorer's facet) asks
-/// here. The count is over the verified-signer set, so it counts every record
-/// this key signed — first or not — matching the list route's `?signer=` filter.
-/// The signer is a REQUIRED equality predicate (`s.signer_ed25519 = $1`) against
-/// `chain_record_signer`, not an optional NULL-guarded clause: that guarantees
-/// the planner always derives a selective `Index Cond` on
-/// `chain_record_signer_signer_idx` and reads only that one key's slice, under any
-/// plan (generic or custom). The set's `(signer_ed25519, tx_hash)` primary key
-/// means each matching record is counted exactly once even when the key co-signed
-/// with others. The join back to `chain_records` (by primary key) carries the
-/// optional scheme / sealed / block / time narrowing; each is `($n IS NULL OR
-/// ...)`, so an unset one binds `NULL` and disables its clause.
-///
-/// Defense in depth: the count runs in the bounded read transaction
-/// ([`begin_records_read_txn`]), so even a pathological scope (or a missing
-/// index after a schema mistake) cannot tie up a connection indefinitely. A
-/// timeout surfaces as a query error the caller maps to a 503, never a wrong
-/// (partial) count.
-pub async fn count_records(pool: &sqlx::PgPool, filter: &CountFilter) -> Result<u64> {
-    let mut tx = begin_records_read_txn(pool).await?;
-    let count: i64 = sqlx::query_scalar(
-        // The signer is a hard equality ($1) against the verified-signer set, so the
-        // planner always gets a selective Index Cond on chain_record_signer_signer_idx
-        // and reads only that one key's slice; the join back to chain_records (by its
-        // primary key) carries the rest as optional NULL-guards. The set's
-        // (signer_ed25519, tx_hash) primary key counts each record once even when the
-        // key co-signed.
-        "SELECT count(*) \
-         FROM cw_core.chain_record_signer s \
-         JOIN cw_core.chain_records cr ON cr.tx_hash = s.tx_hash \
-         WHERE s.signer_ed25519 = $1 \
-           AND ($2 = false OR cr.scheme <> 0) \
-           AND ($3::smallint IS NULL OR cr.scheme = $3) \
-           AND ($4::bigint IS NULL OR cr.block_height >= $4) \
-           AND ($5::bigint IS NULL OR cr.block_height <= $5) \
-           AND ($6::timestamptz IS NULL OR cr.block_time >= $6) \
-           AND ($7::timestamptz IS NULL OR cr.block_time <= $7)",
-    )
-    .bind(filter.signer.as_slice())
-    .bind(filter.sealed_only)
-    .bind(filter.scheme)
-    .bind(filter.from_block)
-    .bind(filter.to_block)
-    .bind(filter.from_time)
-    .bind(filter.to_time)
-    .fetch_one(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    // count(*) is a non-negative bigint; clamp the defensive lower edge to 0.
-    Ok(u64::try_from(count.max(0)).unwrap_or(0))
+impl<'c> RecordsRead<'c> {
+    /// Begin a reading.
+    pub async fn begin(pool: &'c sqlx::PgPool) -> Result<Self> {
+        let mut tx = pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?;
+        // `SET` takes no bind parameters, so the cap is interpolated; it is a
+        // compile-time integer constant, which is what the safety assertion states.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SET LOCAL statement_timeout = {RECORDS_READ_STATEMENT_TIMEOUT_MS}"
+        )))
+        .execute(&mut *tx)
+        .await?;
+        Ok(Self(tx))
+    }
+
+    /// For a statement about something that is not the index, of the same moment.
+    pub fn connection(&mut self) -> &mut sqlx::PgConnection {
+        &mut self.0
+    }
+
+    /// Fetch a page of anchored records, newest-first, after an optional cursor.
+    ///
+    /// Walks `(block_height DESC, tx_hash DESC)`. `after` is the last row of the
+    /// previous page; the next page is everything strictly before it. `filter` applies
+    /// the additive narrowing predicates ([`RecordFilter`]); a default filter selects
+    /// the whole anchored set. The page is the public anchored set regardless of who
+    /// reads it; the index reveals no tenancy. The read names `chain_records`, so it
+    /// lives in the index's single SQL owner. A filter whose plan degrades to a wide
+    /// scan is killed at the statement timeout instead of pinning a backend for an
+    /// anonymous caller.
+    ///
+    /// Two driving shapes, chosen by whether a `signer` is set, so each rides the
+    /// access path that bounds its cost:
+    ///
+    /// - **Unfiltered (no signer):** drive from `chain_records cr`, ordered by
+    ///   `(cr.block_height DESC, cr.tx_hash DESC)`, served by the block-coordinate
+    ///   index. The scheme / sealed / block / time predicates are each `($n IS NULL OR
+    ///   ...)`, so an unset field binds NULL and disables its clause.
+    /// - **Signer-filtered:** DRIVE FROM `chain_record_signer s` with a hard
+    ///   `s.signer_ed25519 = $n` equality and order by `(s.block_height DESC,
+    ///   s.tx_hash DESC)`, so both the membership lookup AND the newest-first ordering
+    ///   ride `chain_record_signer_signer_idx` and read only that one key's slice —
+    ///   never a `chain_records` scan with a membership filter, which would be
+    ///   O(table). This is why `block_height` is denormalized onto the set. The join
+    ///   back to `chain_records` (by its primary key) supplies the projection columns
+    ///   and carries the same optional scheme / sealed / block / time narrowing. A
+    ///   record is matched by ANY of its verified signers, not just the first.
+    ///
+    /// The opaque keyset cursor is byte-identical across both shapes: `s.block_height`
+    /// equals `cr.block_height` (denormalized and re-pinned together) and the tx_hash
+    /// is the same row id, so a cursor minted on one shape decodes and applies on the
+    /// other unchanged.
+    pub async fn page(
+        &mut self,
+        after: Option<(i64, &[u8])>,
+        limit: i64,
+        filter: &RecordFilter,
+    ) -> Result<Vec<IndexedRecordRow>> {
+        // The coarse `sealed_only` and the precise `scheme` are independent: both must
+        // hold when both are set. Both driving shapes carry the identical narrowing
+        // predicates; they differ only in the driving table, the keyset column source,
+        // and the ORDER BY — but the keyset tuple `(block_height, tx_hash)` is the same
+        // values either way, so the cursor stays byte-identical.
+        let rows = match (filter.signer.as_deref(), after) {
+            // -------------------------------------------------------------------
+            // Signer-filtered: drive from the verified-signer set so the membership
+            // lookup and the newest-first ordering both ride chain_record_signer_signer_idx.
+            // -------------------------------------------------------------------
+            // Cursored page: $1 signer, $2/$3 keyset boundary, $4..$9 narrowing, $10 limit.
+            (Some(signer), Some((block_height, tx_hash))) => {
+                sqlx::query_as::<_, IndexedRecordRow>(
+                    "SELECT cr.tx_hash, cr.block_height, cr.block_time, cr.metadata_cbor, \
+                            cr.signer_ed25519, cr.item_count, cr.scheme \
+                     FROM cw_core.chain_record_signer s \
+                     JOIN cw_core.chain_records cr ON cr.tx_hash = s.tx_hash \
+                     WHERE s.signer_ed25519 = $1 \
+                       AND (s.block_height, s.tx_hash) < ($2, $3) \
+                       AND ($4 = false OR cr.scheme <> 0) \
+                       AND ($5::smallint IS NULL OR cr.scheme = $5) \
+                       AND ($6::bigint IS NULL OR cr.block_height >= $6) \
+                       AND ($7::bigint IS NULL OR cr.block_height <= $7) \
+                       AND ($8::timestamptz IS NULL OR cr.block_time >= $8) \
+                       AND ($9::timestamptz IS NULL OR cr.block_time <= $9) \
+                     ORDER BY s.block_height DESC, s.tx_hash DESC LIMIT $10",
+                )
+                .bind(signer)
+                .bind(block_height)
+                .bind(tx_hash)
+                .bind(filter.sealed_only)
+                .bind(filter.scheme)
+                .bind(filter.from_block)
+                .bind(filter.to_block)
+                .bind(filter.from_time)
+                .bind(filter.to_time)
+                .bind(limit)
+                .fetch_all(&mut *self.0)
+                .await?
+            }
+            // First page: $1 signer, $2..$7 narrowing, $8 limit.
+            (Some(signer), None) => {
+                sqlx::query_as::<_, IndexedRecordRow>(
+                    "SELECT cr.tx_hash, cr.block_height, cr.block_time, cr.metadata_cbor, \
+                            cr.signer_ed25519, cr.item_count, cr.scheme \
+                     FROM cw_core.chain_record_signer s \
+                     JOIN cw_core.chain_records cr ON cr.tx_hash = s.tx_hash \
+                     WHERE s.signer_ed25519 = $1 \
+                       AND ($2 = false OR cr.scheme <> 0) \
+                       AND ($3::smallint IS NULL OR cr.scheme = $3) \
+                       AND ($4::bigint IS NULL OR cr.block_height >= $4) \
+                       AND ($5::bigint IS NULL OR cr.block_height <= $5) \
+                       AND ($6::timestamptz IS NULL OR cr.block_time >= $6) \
+                       AND ($7::timestamptz IS NULL OR cr.block_time <= $7) \
+                     ORDER BY s.block_height DESC, s.tx_hash DESC LIMIT $8",
+                )
+                .bind(signer)
+                .bind(filter.sealed_only)
+                .bind(filter.scheme)
+                .bind(filter.from_block)
+                .bind(filter.to_block)
+                .bind(filter.from_time)
+                .bind(filter.to_time)
+                .bind(limit)
+                .fetch_all(&mut *self.0)
+                .await?
+            }
+            // -------------------------------------------------------------------
+            // Unfiltered: drive from chain_records on the block-coordinate index.
+            // -------------------------------------------------------------------
+            // Cursored page: $1/$2 keyset boundary, $3..$8 narrowing, $9 limit.
+            (None, Some((block_height, tx_hash))) => {
+                sqlx::query_as::<_, IndexedRecordRow>(
+                    "SELECT cr.tx_hash, cr.block_height, cr.block_time, cr.metadata_cbor, \
+                            cr.signer_ed25519, cr.item_count, cr.scheme \
+                     FROM cw_core.chain_records cr \
+                     WHERE (cr.block_height, cr.tx_hash) < ($1, $2) \
+                       AND ($3 = false OR cr.scheme <> 0) \
+                       AND ($4::smallint IS NULL OR cr.scheme = $4) \
+                       AND ($5::bigint IS NULL OR cr.block_height >= $5) \
+                       AND ($6::bigint IS NULL OR cr.block_height <= $6) \
+                       AND ($7::timestamptz IS NULL OR cr.block_time >= $7) \
+                       AND ($8::timestamptz IS NULL OR cr.block_time <= $8) \
+                     ORDER BY cr.block_height DESC, cr.tx_hash DESC LIMIT $9",
+                )
+                .bind(block_height)
+                .bind(tx_hash)
+                .bind(filter.sealed_only)
+                .bind(filter.scheme)
+                .bind(filter.from_block)
+                .bind(filter.to_block)
+                .bind(filter.from_time)
+                .bind(filter.to_time)
+                .bind(limit)
+                .fetch_all(&mut *self.0)
+                .await?
+            }
+            // First page: $1..$6 narrowing, $7 limit.
+            (None, None) => {
+                sqlx::query_as::<_, IndexedRecordRow>(
+                    "SELECT cr.tx_hash, cr.block_height, cr.block_time, cr.metadata_cbor, \
+                            cr.signer_ed25519, cr.item_count, cr.scheme \
+                     FROM cw_core.chain_records cr \
+                     WHERE ($1 = false OR cr.scheme <> 0) \
+                       AND ($2::smallint IS NULL OR cr.scheme = $2) \
+                       AND ($3::bigint IS NULL OR cr.block_height >= $3) \
+                       AND ($4::bigint IS NULL OR cr.block_height <= $4) \
+                       AND ($5::timestamptz IS NULL OR cr.block_time >= $5) \
+                       AND ($6::timestamptz IS NULL OR cr.block_time <= $6) \
+                     ORDER BY cr.block_height DESC, cr.tx_hash DESC LIMIT $7",
+                )
+                .bind(filter.sealed_only)
+                .bind(filter.scheme)
+                .bind(filter.from_block)
+                .bind(filter.to_block)
+                .bind(filter.from_time)
+                .bind(filter.to_time)
+                .bind(limit)
+                .fetch_all(&mut *self.0)
+                .await?
+            }
+        };
+        Ok(rows)
+    }
+
+    /// Count the anchored records a publisher signed (optionally narrowed further).
+    ///
+    /// The counting counterpart to [`Self::page`]: the cursor-paginated page
+    /// never returns a total, so a caller that needs "how many records did this
+    /// publisher anchor" (a public profile's proof count, an explorer's facet) asks
+    /// here. The count is over the verified-signer set, so it counts every record
+    /// this key signed — first or not — matching the list route's `?signer=` filter.
+    /// The signer is a REQUIRED equality predicate (`s.signer_ed25519 = $1`) against
+    /// `chain_record_signer`, not an optional NULL-guarded clause: that guarantees
+    /// the planner always derives a selective `Index Cond` on
+    /// `chain_record_signer_signer_idx` and reads only that one key's slice, under any
+    /// plan (generic or custom). The set's `(signer_ed25519, tx_hash)` primary key
+    /// means each matching record is counted exactly once even when the key co-signed
+    /// with others. The join back to `chain_records` (by primary key) carries the
+    /// optional scheme / sealed / block / time narrowing; each is `($n IS NULL OR
+    /// ...)`, so an unset one binds `NULL` and disables its clause.
+    ///
+    /// Defense in depth: even a pathological scope (or a missing index after a schema
+    /// mistake) cannot tie up a connection for longer than the statement timeout.
+    pub async fn count(&mut self, filter: &CountFilter) -> Result<u64> {
+        let count: i64 = sqlx::query_scalar(
+            // The signer is a hard equality ($1) against the verified-signer set, so the
+            // planner always gets a selective Index Cond on chain_record_signer_signer_idx
+            // and reads only that one key's slice; the join back to chain_records (by its
+            // primary key) carries the rest as optional NULL-guards. The set's
+            // (signer_ed25519, tx_hash) primary key counts each record once even when the
+            // key co-signed.
+            "SELECT count(*) \
+             FROM cw_core.chain_record_signer s \
+             JOIN cw_core.chain_records cr ON cr.tx_hash = s.tx_hash \
+             WHERE s.signer_ed25519 = $1 \
+               AND ($2 = false OR cr.scheme <> 0) \
+               AND ($3::smallint IS NULL OR cr.scheme = $3) \
+               AND ($4::bigint IS NULL OR cr.block_height >= $4) \
+               AND ($5::bigint IS NULL OR cr.block_height <= $5) \
+               AND ($6::timestamptz IS NULL OR cr.block_time >= $6) \
+               AND ($7::timestamptz IS NULL OR cr.block_time <= $7)",
+        )
+        .bind(filter.signer.as_slice())
+        .bind(filter.sealed_only)
+        .bind(filter.scheme)
+        .bind(filter.from_block)
+        .bind(filter.to_block)
+        .bind(filter.from_time)
+        .bind(filter.to_time)
+        .fetch_one(&mut *self.0)
+        .await?;
+        // count(*) is a non-negative bigint; clamp the defensive lower edge to 0.
+        Ok(u64::try_from(count.max(0)).unwrap_or(0))
+    }
+
+    /// Which of these transactions are in the index.
+    pub async fn indexed_among(
+        &mut self,
+        tx_hashes: &[Vec<u8>],
+    ) -> Result<std::collections::HashSet<Vec<u8>>> {
+        let indexed: Vec<Vec<u8>> =
+            sqlx::query_scalar("SELECT tx_hash FROM cw_core.chain_records WHERE tx_hash = ANY($1)")
+                .bind(tx_hashes)
+                .fetch_all(&mut *self.0)
+                .await?;
+        Ok(indexed.into_iter().collect())
+    }
+
+    /// Fetch a single anchored record by its transaction hash, or `None` when the
+    /// transaction is not indexed.
+    ///
+    /// The read names `chain_records`, so it lives in the index's single SQL owner; it
+    /// carries no tenancy. The API layer maps a `None` to an oracle-safe 404 and
+    /// resolves any owner-only projection separately.
+    pub async fn by_tx_hash(&mut self, tx_hash: &[u8]) -> Result<Option<IndexedRecordRow>> {
+        let row = sqlx::query_as::<_, IndexedRecordRow>(
+            "SELECT cr.tx_hash, cr.block_height, cr.block_time, cr.metadata_cbor, \
+                    cr.signer_ed25519, cr.item_count, cr.scheme \
+             FROM cw_core.chain_records cr \
+             WHERE cr.tx_hash = $1",
+        )
+        .bind(tx_hash)
+        .fetch_optional(&mut *self.0)
+        .await?;
+        Ok(row)
+    }
 }
 
-/// Fetch a single anchored record by its transaction hash, or `None` when the
-/// transaction is not indexed.
-///
-/// The read names `chain_records`, so it lives in the index's single SQL owner; it
-/// carries no tenancy. The API layer maps a `None` to an oracle-safe 404 and
-/// resolves any owner-only projection separately. A primary-key lookup can hardly
-/// misplan, but it is anonymous-reachable, so it runs in the same bounded read
-/// transaction as the list and count: one discipline for the whole public surface.
-pub async fn fetch_record_by_tx_hash(
-    pool: &sqlx::PgPool,
-    tx_hash: &[u8],
-) -> Result<Option<IndexedRecordRow>> {
-    let mut tx = begin_records_read_txn(pool).await?;
-    let row = sqlx::query_as::<_, IndexedRecordRow>(
-        "SELECT cr.tx_hash, cr.block_height, cr.block_time, cr.metadata_cbor, \
-                cr.signer_ed25519, cr.item_count, cr.scheme \
-         FROM cw_core.chain_records cr \
-         WHERE cr.tx_hash = $1",
-    )
-    .bind(tx_hash)
-    .fetch_optional(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(row)
-}
-
-/// The lowest block height of a confirmed `poe_record` whose transaction is
-/// absent from `chain_records`, or `None` when every confirmed record is indexed.
-///
-/// A confirmed record missing from the index means the scan advanced past its
-/// block without persisting it; the self-heal rewinds below this height. The read
-/// joins `chain_records` so it lives here, in the index's single owner.
-pub async fn lowest_missing_confirmed_block_height(pool: &sqlx::PgPool) -> Result<Option<u64>> {
+/// The lowest block up to `scanned_through` whose record the index should hold and does
+/// not, or `None` when it has no gap: the first block of all when it is empty, and else
+/// that of a confirmed record of this gateway.
+pub async fn lowest_gap(pool: &sqlx::PgPool, scanned_through: u64) -> Result<Option<u64>> {
+    if scanned_through == 0 {
+        return Ok(None);
+    }
+    let scanned_through = i64::try_from(scanned_through)
+        .map_err(|_| crate::Error::Config("block height overflow".into()))?;
     let height: Option<i64> = sqlx::query_scalar(
-        "SELECT MIN(p.block_height) \
-           FROM cw_core.poe_record p \
-           LEFT JOIN cw_core.chain_records c ON c.tx_hash = p.tx_hash \
-          WHERE p.status = 'confirmed' \
-            AND p.block_height IS NOT NULL \
-            AND p.tx_hash IS NOT NULL \
-            AND c.tx_hash IS NULL",
+        "SELECT CASE WHEN EXISTS (SELECT 1 FROM cw_core.chain_records) THEN ( \
+             SELECT MIN(p.block_height) \
+               FROM cw_core.poe_record p \
+              WHERE p.status = 'confirmed' \
+                AND p.block_height BETWEEN 1 AND $1 \
+                AND p.tx_hash IS NOT NULL \
+                AND NOT EXISTS (SELECT 1 FROM cw_core.chain_records c \
+                                 WHERE c.tx_hash = p.tx_hash) \
+           ) ELSE 1::bigint END",
     )
+    .bind(scanned_through)
     .fetch_one(pool)
     .await?;
-    Ok(height.map(|h| u64::try_from(h.max(0)).unwrap_or(0)))
+    Ok(height.map(|height| u64::try_from(height).unwrap_or(1)))
 }
 
-/// The oldest `chain_records` transaction hashes still missing their full
-/// transaction bytes, capped at `limit`, for the backfill pass.
+/// `limit` of the transactions whose full bytes the index still misses, for the backfill pass
+/// ([`fill_tx_cbor`]).
 ///
-/// A read against the index, kept here so `chain_records` has one SQL owner. The
-/// forward scan's bounded backfill consumes these, fetches the bytes, and writes
-/// them back through [`update_tx_cbor_backfill`].
+/// Any of them, not the oldest: bytes that no provider has would keep the later ones from
+/// ever being asked for.
 pub async fn tx_cbor_backfill_candidates(pool: &sqlx::PgPool, limit: i64) -> Result<Vec<[u8; 32]>> {
     let rows: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT tx_hash FROM cw_core.chain_records \
-         WHERE tx_cbor IS NULL ORDER BY block_height LIMIT $1",
+         WHERE tx_cbor IS NULL ORDER BY random() LIMIT $1",
     )
     .bind(limit)
     .fetch_all(pool)
     .await?;
-    rows.into_iter()
-        .map(|bytes| {
-            <[u8; 32]>::try_from(bytes.as_slice())
-                .map_err(|_| crate::Error::Config("chain_records tx_hash is not 32 bytes".into()))
-        })
-        .collect()
+    rows.into_iter().map(tx_hash_from_db).collect()
 }
 
-/// Enqueue an index-tx job for a transaction, deduping on its hash so two sources
-/// observing the same transaction enqueue it at most once.
-///
-/// Generic over the executor so the threshold-flip can enqueue inside the same
-/// transaction that flips the record to `confirmed` (the in-tx enqueue that
-/// closes the stranded-row gap), and the forward scan can enqueue against the
-/// pool.
-pub async fn enqueue_index_tx<'e, E>(
-    executor: E,
-    job: &IndexTxJob,
-) -> Result<Option<crate::runtime::enqueue::JobId>>
-where
-    E: sqlx::PgExecutor<'e>,
-{
-    crate::runtime::enqueue::enqueue_dedupe(
-        executor,
-        INDEX_TX_QUEUE,
-        job,
-        crate::runtime::enqueue::EnqueueOptions {
-            // Dedupe on the transaction hash: two sources observing the same
-            // transaction (the confirm threshold-flip and the forward scan)
-            // enqueue an index job at most once.
-            singleton_key: Some(job.tx_hash.clone()),
-            ..Default::default()
-        },
-    )
-    .await
-}
-
-/// The single-writer job handler: derive columns and insert one record.
-///
-/// Register it on the runtime against [`INDEX_TX_QUEUE`] with
-/// [`index_tx_policy`]. It owns its pool, the network its transactions are
-/// carried on (the signature-verification context of the signer column), and,
-/// when a job names [`MetadataSource::FetchByHash`], a chain gateway to fetch
-/// the CBOR; the inline fast path needs no gateway.
-pub struct IndexTxHandler<G: crate::chain::gateway::ChainGateway> {
-    pool: sqlx::PgPool,
-    gateway: G,
-    network: crate::chain::params::Network,
-}
-
-impl<G: crate::chain::gateway::ChainGateway> IndexTxHandler<G> {
-    /// Build a handler over a pool, a chain gateway (used only for the
-    /// fetch-by-hash source), and the network the indexed transactions are
-    /// carried on.
-    pub fn new(pool: sqlx::PgPool, gateway: G, network: crate::chain::params::Network) -> Self {
-        Self {
-            pool,
-            gateway,
-            network,
-        }
-    }
-
-    /// Index one transaction: resolve its metadata CBOR, derive the columns, and
-    /// insert the row. Returns whether a new row was inserted.
-    pub async fn index_once(&self, job: &IndexTxJob) -> Result<bool> {
-        let tx_hash = parse_tx_hash(&job.tx_hash)?;
-
-        // Resolve the metadata CBOR: carried inline on the fast path, or fetched
-        // from chain by hash for a source that knows only the hash.
-        let metadata_cbor = match &job.metadata {
-            MetadataSource::Inline { metadata_cbor } => metadata_cbor.clone(),
-            MetadataSource::FetchByHash => {
-                let map = self.gateway.fetch_tx_cbor_by_hashes(&[tx_hash]).await?;
-                map.get(&tx_hash).cloned().ok_or_else(|| {
-                    crate::Error::ChainProvider(format!(
-                        "no transaction CBOR on chain for {}",
-                        job.tx_hash
-                    ))
-                })?
-            }
-        };
-
-        let columns = derive_chain_record_columns(&metadata_cbor, self.network)?;
-        insert_chain_record(
-            &self.pool,
-            tx_hash,
-            job.block_height,
-            job.block_time,
-            &metadata_cbor,
-            &columns,
-        )
-        .await
-    }
-}
-
-impl<G: crate::chain::gateway::ChainGateway + 'static> JobHandler for IndexTxHandler<G> {
-    async fn handle(&self, ctx: JobContext) -> JobOutcome {
-        let job: IndexTxJob = match serde_json::from_value(ctx.payload) {
-            Ok(job) => job,
-            Err(e) => {
-                return JobOutcome::Fail {
-                    error: crate::runtime::JobError::new(
-                        "index_tx_payload_invalid",
-                        format!("could not parse index_tx job payload: {e}"),
-                    ),
-                }
-            }
-        };
-        // The insert converges on conflict: a redelivery at the same height is a
-        // no-op, and a re-fired job from a new-height re-inclusion re-pins the
-        // coordinates, so re-indexing an already-present transaction completes
-        // cleanly either way.
-        match self.index_once(&job).await {
-            Ok(_) => JobOutcome::Complete,
-            Err(e) => JobOutcome::Fail {
-                error: crate::runtime::JobError::new("index_tx_failed", e.to_string()),
-            },
-        }
-    }
-}
-
-/// Parse a 64-character hex transaction hash into its 32 bytes.
-fn parse_tx_hash(hex_hash: &str) -> Result<[u8; 32]> {
-    let bytes = hex::decode(hex_hash)
-        .map_err(|e| crate::Error::Config(format!("transaction hash is not hex: {e}")))?;
-    bytes.try_into().map_err(|b: Vec<u8>| {
-        crate::Error::Config(format!(
-            "transaction hash must be 32 bytes, got {}",
-            b.len()
-        ))
-    })
-}
-
-/// Hex (de)serialisation for the inline metadata CBOR, so an `index_tx` job
-/// payload carries bytes as a compact hex string in JSON.
-pub(crate) mod hex_bytes {
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    /// Serialise bytes as a lowercase hex string.
-    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&hex::encode(bytes))
-    }
-
-    /// Deserialise bytes from a hex string.
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        hex::decode(&s).map_err(serde::de::Error::custom)
-    }
+/// A transaction id as the index stores it.
+fn tx_hash_from_db(bytes: Vec<u8>) -> Result<[u8; 32]> {
+    <[u8; 32]>::try_from(bytes)
+        .map_err(|_| crate::Error::Config("chain_records tx_hash is not 32 bytes".into()))
 }
 
 #[cfg(test)]
@@ -1121,8 +882,8 @@ mod tests {
     use cardanowall::cbor::{encode_canonical_cbor, CborValue};
     use cardanowall::cose::{cose_sign1_label309_build, CoseHeader, Label309Signer};
     use cardanowall::poe_standard::{
-        encode_poe_record, encode_record_body_for_signing, EncScheme1, EncryptionEnvelope,
-        ItemEntry, PassphraseBlock, PoeRecord, SigEntry, Slot,
+        encode_poe_record, encode_record_body_for_signing, EncScheme1, EncodeRecordOptions,
+        EncryptionEnvelope, ItemEntry, PassphraseBlock, PoeRecord, SigEntry, Slot,
     };
 
     /// A 32-byte digest filled with one repeated byte.
@@ -1256,7 +1017,8 @@ mod tests {
     /// A detached COSE_Sign1 over the record body whose protected header carries
     /// the signer's raw key as the `kid` (the path-1 form).
     fn path1_cose_sign1(record: &PoeRecord, seed: &[u8; 32], kid: &[u8; 32]) -> Vec<u8> {
-        let body = encode_record_body_for_signing(record).expect("encode body");
+        let body = encode_record_body_for_signing(record, &EncodeRecordOptions::default())
+            .expect("encode body");
         let protected = CoseHeader::new()
             .with_int(1, CborValue::int(-8)) // alg: EdDSA
             .with_int(4, CborValue::bytes(kid.to_vec())); // kid: raw pubkey
@@ -1273,7 +1035,8 @@ mod tests {
     /// header (the path-2 form: the key is carried out-of-band in `cose_key`),
     /// carrying the CIP-19 stake `address` claim the wallet path requires.
     fn path2_cose_sign1(record: &PoeRecord, seed: &[u8; 32], address: Vec<u8>) -> Vec<u8> {
-        let body = encode_record_body_for_signing(record).expect("encode body");
+        let body = encode_record_body_for_signing(record, &EncodeRecordOptions::default())
+            .expect("encode body");
         let protected = CoseHeader::new()
             .with_int(1, CborValue::int(-8)) // alg: EdDSA, no kid
             .with_text("address", CborValue::bytes(address));
@@ -1290,7 +1053,8 @@ mod tests {
     /// `address` claim: a wallet-path signature missing its REQUIRED address
     /// binding.
     fn path2_cose_sign1_without_address(record: &PoeRecord, seed: &[u8; 32]) -> Vec<u8> {
-        let body = encode_record_body_for_signing(record).expect("encode body");
+        let body = encode_record_body_for_signing(record, &EncodeRecordOptions::default())
+            .expect("encode body");
         let protected = CoseHeader::new().with_int(1, CborValue::int(-8)); // alg: EdDSA
         cose_sign1_label309_build(
             &protected,
@@ -1304,7 +1068,8 @@ mod tests {
     #[test]
     fn derives_item_count_and_open_scheme_from_a_plain_record() {
         let record = open_record(3);
-        let bytes = encode_poe_record(&record).expect("encode record");
+        let bytes =
+            encode_poe_record(&record, &EncodeRecordOptions::default()).expect("encode record");
         let cols = derive_chain_record_columns(&bytes, Network::Mainnet).expect("derive columns");
         assert_eq!(
             cols.item_count, 3,
@@ -1320,7 +1085,8 @@ mod tests {
     #[test]
     fn derives_sealed_scheme_from_the_first_items_envelope() {
         let record = sealed_record();
-        let bytes = encode_poe_record(&record).expect("encode record");
+        let bytes =
+            encode_poe_record(&record, &EncodeRecordOptions::default()).expect("encode record");
         let cols = derive_chain_record_columns(&bytes, Network::Mainnet).expect("derive columns");
         assert_eq!(
             cols.scheme, 1,
@@ -1334,7 +1100,8 @@ mod tests {
         // Both sealed paths carry `enc.scheme = 1` on the wire; the projection
         // must read the passphrase block, not the wire scheme value.
         let record = passphrase_record();
-        let bytes = encode_poe_record(&record).expect("encode record");
+        let bytes =
+            encode_poe_record(&record, &EncodeRecordOptions::default()).expect("encode record");
         let cols = derive_chain_record_columns(&bytes, Network::Mainnet).expect("derive columns");
         assert_eq!(
             cols.scheme, 2,
@@ -1348,7 +1115,8 @@ mod tests {
         // opaque and still accepts the record. The item is sealed, so it must
         // stay visible to sealed-record scans (never index as open).
         let record = opaque_envelope_record();
-        let bytes = encode_poe_record(&record).expect("encode record");
+        let bytes =
+            encode_poe_record(&record, &EncodeRecordOptions::default()).expect("encode record");
         let cols = derive_chain_record_columns(&bytes, Network::Mainnet).expect("derive columns");
         assert_eq!(
             cols.scheme, 1,
@@ -1372,7 +1140,8 @@ mod tests {
             cose_sign1: path1_cose_sign1(&record, &seed, &pubkey),
             cose_key: None,
         }]);
-        let bytes = encode_poe_record(&record).expect("encode record");
+        let bytes =
+            encode_poe_record(&record, &EncodeRecordOptions::default()).expect("encode record");
         let cols = derive_chain_record_columns(&bytes, Network::Mainnet).expect("derive columns");
         assert_eq!(
             cols.signer_ed25519,
@@ -1399,7 +1168,8 @@ mod tests {
             ),
             cose_key: Some(cose_key_blob(&pubkey)),
         }]);
-        let bytes = encode_poe_record(&record).expect("encode record");
+        let bytes =
+            encode_poe_record(&record, &EncodeRecordOptions::default()).expect("encode record");
         let cols = derive_chain_record_columns(&bytes, Network::Mainnet).expect("derive columns");
         assert_eq!(
             cols.signer_ed25519,
@@ -1429,7 +1199,8 @@ mod tests {
                 cose_key: None,
             },
         ]);
-        let bytes = encode_poe_record(&record).expect("encode record");
+        let bytes =
+            encode_poe_record(&record, &EncodeRecordOptions::default()).expect("encode record");
         let cols = derive_chain_record_columns(&bytes, Network::Mainnet).expect("derive columns");
         assert_eq!(
             cols.verified_signers,
@@ -1464,7 +1235,8 @@ mod tests {
                 cose_key: None,
             },
         ]);
-        let bytes = encode_poe_record(&record).expect("encode record");
+        let bytes =
+            encode_poe_record(&record, &EncodeRecordOptions::default()).expect("encode record");
         let cols = derive_chain_record_columns(&bytes, Network::Mainnet).expect("derive columns");
         assert_eq!(
             cols.verified_signers,
@@ -1476,7 +1248,8 @@ mod tests {
     #[test]
     fn an_unsigned_record_yields_an_empty_verified_set() {
         let record = open_record(2);
-        let bytes = encode_poe_record(&record).expect("encode record");
+        let bytes =
+            encode_poe_record(&record, &EncodeRecordOptions::default()).expect("encode record");
         let cols = derive_chain_record_columns(&bytes, Network::Mainnet).expect("derive columns");
         assert!(
             cols.verified_signers.is_empty(),
@@ -1503,7 +1276,8 @@ mod tests {
             ),
             cose_key: Some(cose_key_blob(&victim_pubkey)),
         }]);
-        let bytes = encode_poe_record(&record).expect("encode record");
+        let bytes =
+            encode_poe_record(&record, &EncodeRecordOptions::default()).expect("encode record");
         let cols = derive_chain_record_columns(&bytes, Network::Mainnet).expect("derive columns");
         assert_eq!(
             cols.signer_ed25519, None,
@@ -1522,7 +1296,8 @@ mod tests {
             cose_sign1: path1_cose_sign1(&record, &attacker_seed, &victim_pubkey),
             cose_key: None,
         }]);
-        let bytes = encode_poe_record(&record).expect("encode record");
+        let bytes =
+            encode_poe_record(&record, &EncodeRecordOptions::default()).expect("encode record");
         let cols = derive_chain_record_columns(&bytes, Network::Mainnet).expect("derive columns");
         assert_eq!(
             cols.signer_ed25519, None,
@@ -1542,7 +1317,8 @@ mod tests {
             cose_sign1: path2_cose_sign1_without_address(&record, &seed),
             cose_key: Some(cose_key_blob(&pubkey)),
         }]);
-        let bytes = encode_poe_record(&record).expect("encode record");
+        let bytes =
+            encode_poe_record(&record, &EncodeRecordOptions::default()).expect("encode record");
         let cols = derive_chain_record_columns(&bytes, Network::Mainnet).expect("derive columns");
         assert_eq!(
             cols.signer_ed25519, None,
@@ -1568,7 +1344,8 @@ mod tests {
             ),
             cose_key: Some(cose_key_blob(&pubkey)),
         }]);
-        let bytes = encode_poe_record(&record).expect("encode record");
+        let bytes =
+            encode_poe_record(&record, &EncodeRecordOptions::default()).expect("encode record");
 
         let on_preprod =
             derive_chain_record_columns(&bytes, Network::Preprod).expect("derive columns");
@@ -1593,47 +1370,6 @@ mod tests {
         let err = derive_chain_record_columns(&[0x00, 0x01, 0x02], Network::Mainnet)
             .expect_err("invalid record bytes must be rejected");
         assert!(matches!(err, crate::Error::Config(_)), "got {err:?}");
-    }
-
-    #[test]
-    fn index_tx_job_round_trips_through_json_with_inline_metadata() {
-        let job = IndexTxJob {
-            tx_hash: "ab".repeat(32),
-            block_height: 1234,
-            block_time: DateTime::from_timestamp(1_700_000_000, 0).expect("valid timestamp"),
-            metadata: MetadataSource::Inline {
-                metadata_cbor: vec![0xa1, 0x01, 0x82],
-            },
-        };
-        let json = serde_json::to_string(&job).expect("serialise");
-        // The inline bytes ride as hex, not a JSON array, so the payload stays
-        // compact and human-readable.
-        assert!(json.contains("a10182"));
-        let back: IndexTxJob = serde_json::from_str(&json).expect("deserialise");
-        assert_eq!(back, job);
-    }
-
-    #[test]
-    fn fetch_by_hash_source_round_trips() {
-        let job = IndexTxJob {
-            tx_hash: "cd".repeat(32),
-            block_height: 9,
-            block_time: DateTime::from_timestamp(1, 0).expect("valid timestamp"),
-            metadata: MetadataSource::FetchByHash,
-        };
-        let json = serde_json::to_string(&job).expect("serialise");
-        let back: IndexTxJob = serde_json::from_str(&json).expect("deserialise");
-        assert_eq!(back, job);
-    }
-
-    #[test]
-    fn index_tx_policy_is_a_standard_worker_queue() {
-        let policy = index_tx_policy();
-        assert_eq!(policy.queue, INDEX_TX_QUEUE);
-        assert_eq!(
-            policy.policy,
-            crate::runtime::policy::QueuePolicyKind::Standard
-        );
     }
 
     /// The path suffix that identifies the one sanctioned writer of the tables.
@@ -1703,6 +1439,27 @@ mod tests {
             offenders.is_empty(),
             "chain_records, its chain_record_signer set, and its cw_api.records anchor must have a single writer (chain/records.rs); these files also reference one: {offenders:?}"
         );
+    }
+
+    /// What the index says of a block changes only with the cursor that vouches for it, so the
+    /// scan alone writes or deletes. A row another loop took out would not come back.
+    #[test]
+    fn the_scan_is_the_only_one_to_change_the_index() {
+        let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut callers: Vec<String> = Vec::new();
+        visit_rs_files(&src_root, &mut |path, contents| {
+            let changes = [
+                "delete_chain_record_by_tx_hash(",
+                "insert_chain_record_in_tx(",
+                "insert_chain_record(",
+                "fill_tx_cbor(",
+            ];
+            if !is_single_writer_path(path) && changes.iter().any(|call| contents.contains(call)) {
+                callers.push(path.display().to_string());
+            }
+        });
+        assert_eq!(callers.len(), 1, "{callers:?}");
+        assert!(callers[0].ends_with("scan.rs"), "{callers:?}");
     }
 
     /// Guard self-test: the exemption is keyed on the `chain/records.rs` path

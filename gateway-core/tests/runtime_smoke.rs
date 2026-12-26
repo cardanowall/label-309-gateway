@@ -30,7 +30,7 @@ use sqlx::PgPool;
 
 use gateway_core::maintenance::archive_terminal_jobs;
 use gateway_core::runtime::claim;
-use gateway_core::runtime::enqueue::{enqueue, EnqueueOptions};
+use gateway_core::runtime::enqueue::{enqueue, wake, EnqueueOptions};
 use gateway_core::runtime::locks::AdvisoryLock;
 use gateway_core::runtime::policy::QueuePolicy;
 use gateway_core::runtime::scheduler::CronSchedule;
@@ -47,6 +47,36 @@ impl JobHandler for CompleteHandler {
     async fn handle(&self, _ctx: JobContext) -> JobOutcome {
         bump(&self.pool, &self.counter_key).await;
         JobOutcome::Complete
+    }
+}
+
+/// A handler that says when it has looked for work, and ends when it is told to.
+struct LooksOnce {
+    looked: tokio::sync::mpsc::UnboundedSender<()>,
+    end: Arc<tokio::sync::Semaphore>,
+}
+
+impl JobHandler for LooksOnce {
+    async fn handle(&self, _ctx: JobContext) -> JobOutcome {
+        self.looked.send(()).expect("the test listens");
+        self.end.acquire().await.expect("never closed").forget();
+        JobOutcome::Complete
+    }
+}
+
+/// A handler that waits forever for the job that says so.
+struct StuckHandler;
+
+impl JobHandler for StuckHandler {
+    async fn handle(&self, ctx: JobContext) -> JobOutcome {
+        if ctx.payload == json!("stuck") {
+            std::future::pending::<()>().await;
+        }
+        JobOutcome::Complete
+    }
+
+    fn time_limit(&self) -> Duration {
+        Duration::from_millis(300)
     }
 }
 
@@ -384,4 +414,172 @@ async fn three_queue_runtime_runs_full_lifecycles_then_archives_history() {
         .await
         .expect("second archive pass");
     assert_eq!(again, 0, "nothing left to archive");
+}
+
+/// Work that comes when a run has looked for the last time gets another run, and however much
+/// has come, it is one. A look that is wanted later is not taken care of by one now.
+#[tokio::test]
+async fn wakes_that_come_during_a_run_get_one_more() {
+    let db = TestDb::fresh().await.expect("test database");
+    let pool = db.pool_with(8).await.expect("sized pool");
+    let (looked, mut looks) = tokio::sync::mpsc::unbounded_channel();
+    let end = Arc::new(tokio::sync::Semaphore::new(0));
+    let handler = LooksOnce {
+        looked,
+        end: end.clone(),
+    };
+    let policy = QueuePolicy::singleton_loop("drain", 3, Backoff::Fixed { base_secs: 1 }, 30);
+    let rt = Arc::new(
+        Runtime::builder(pool.clone())
+            .queue_policy(policy)
+            .handler("drain", handler)
+            .build()
+            .await
+            .expect("build runtime"),
+    );
+    let run = tokio::spawn({
+        let rt = rt.clone();
+        async move { rt.run().await }
+    });
+    let left = async || -> Vec<bool> {
+        sqlx::query_scalar("SELECT run_at > now() FROM cw_core.job WHERE state = 'available'")
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+    };
+    let later = EnqueueOptions {
+        run_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+        ..EnqueueOptions::default()
+    };
+    enqueue(&pool, "drain", &serde_json::Value::Null, later)
+        .await
+        .expect("a look in an hour");
+
+    wake(&pool, "drain").await.expect("wake");
+    looks.recv().await.expect("the first look");
+    for _ in 0..20 {
+        wake(&pool, "drain").await.expect("wake");
+    }
+    end.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(20), looks.recv())
+        .await
+        .expect("there is another look");
+    assert_eq!(
+        left().await,
+        [true],
+        "it answers all the wakes, and not the one in an hour"
+    );
+    end.add_permits(1);
+
+    rt.shutdown();
+    run.await.expect("join").expect("clean shutdown");
+    drop(rt);
+    assert!(looks.recv().await.is_none(), "and there is no third one");
+}
+
+/// An attempt that never ends fails, and does not keep the queue from its other jobs.
+#[tokio::test]
+async fn an_attempt_that_never_ends_is_given_up_on() {
+    let db = TestDb::fresh().await.expect("test database");
+    let pool = db.pool_with(8).await.expect("sized pool");
+    let policy = QueuePolicy::singleton_loop("one", 1, Backoff::Fixed { base_secs: 1 }, 30);
+    let rt = Arc::new(
+        Runtime::builder(pool.clone())
+            .queue_policy(policy)
+            .handler("one", StuckHandler)
+            .build()
+            .await
+            .expect("build runtime"),
+    );
+    let mut jobs = Vec::new();
+    for payload in ["stuck", "well"] {
+        let job = enqueue(&pool, "one", &payload, EnqueueOptions::default()).await;
+        jobs.push(job.expect("enqueue"));
+    }
+    let run = tokio::spawn({
+        let rt = rt.clone();
+        async move { rt.run().await }
+    });
+
+    let state = async |job: usize| {
+        claim::get_job(&pool, jobs[job].0)
+            .await
+            .unwrap()
+            .unwrap()
+            .state
+    };
+    wait_for(Duration::from_secs(20), || async {
+        state(1).await == JobState::Completed
+    })
+    .await;
+    assert_eq!(state(0).await, JobState::Failed);
+
+    rt.shutdown();
+    run.await.expect("join").expect("clean shutdown");
+}
+
+/// One connection listens for every queue of the process, and it is asked for again when it is
+/// lost. The poll is too rare here to be what finds the jobs.
+#[tokio::test]
+async fn one_connection_wakes_every_queue_and_comes_back_when_it_is_lost() {
+    let db = TestDb::fresh().await.expect("test database");
+    let pool = db.pool_with(8).await.expect("sized pool");
+    sqlx::query("CREATE TABLE cw_core.test_counter (key text PRIMARY KEY, value bigint NOT NULL)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let queues = ["wake-a", "wake-b", "wake-c"];
+    let mut builder = Runtime::builder(pool.clone())
+        .worker_id("wake")
+        .poll_interval(Duration::from_secs(600));
+    for queue in queues {
+        let policy = QueuePolicy::standard(queue, 3, Backoff::Fixed { base_secs: 1 }, 30, 1);
+        let handler = CompleteHandler {
+            pool: pool.clone(),
+            counter_key: queue.to_string(),
+        };
+        builder = builder.queue_policy(policy).handler(queue, handler);
+    }
+    let rt = Arc::new(builder.build().await.expect("build runtime"));
+    let run = tokio::spawn({
+        let rt = rt.clone();
+        async move { rt.run().await }
+    });
+    let listeners = async || -> Vec<i32> {
+        sqlx::query_scalar(
+            "SELECT pid FROM pg_stat_activity \
+              WHERE datname = current_database() AND query LIKE 'LISTEN%'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+
+    let mut lost = Vec::new();
+    for round in 1..=2 {
+        wait_for(Duration::from_secs(20), || async {
+            let now = listeners().await;
+            !now.is_empty() && now != lost
+        })
+        .await;
+        for queue in queues {
+            enqueue(&pool, queue, &json!({}), EnqueueOptions::default())
+                .await
+                .unwrap();
+            wait_for(Duration::from_secs(20), || async {
+                counter(&pool, queue).await == round
+            })
+            .await;
+        }
+        lost = listeners().await;
+        assert_eq!(lost.len(), 1, "one connection for {} queues", queues.len());
+        sqlx::query("SELECT pg_terminate_backend($1)")
+            .bind(lost[0])
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    rt.shutdown();
+    run.await.expect("join").expect("clean shutdown");
 }

@@ -16,7 +16,7 @@
 //!
 //! A redirect toward `169.254.169.254` is therefore structurally impossible: the
 //! connection is pinned to a pre-validated public IP and redirects are not
-//! followed. The response body is discarded — only the status decides the outcome.
+//! followed. The response body is never read: only the status decides the outcome.
 //!
 //! # Config seams
 //!
@@ -31,9 +31,11 @@
 //! a loopback receiver. Both default off, so production keeps the full
 //! HTTPS-only, public-IP-only guard.
 
+use std::time::{Duration, Instant};
+
 use cardanowall::verifier::fetch::{
-    assert_webhook_url_safe, AssertWebhookUrlSafeOptions, FetchOutboundOptions, FetchTransport,
-    HttpMethod, HttpPurpose, ReqwestTransport, WebhookUrlUnsafeError,
+    assert_webhook_url_safe, AssertWebhookUrlSafeOptions, FetchTransport, HttpMethod,
+    OutboundError, ReqwestTransport, TransportRequest, WebhookUrlUnsafeError,
 };
 
 /// Self-host / test toggles for the delivery egress.
@@ -91,9 +93,24 @@ pub enum DeliveryError {
     /// HTTPS without the opt-in, DNS failure, or an unparseable URL).
     #[error("webhook target refused by egress guard: {0}")]
     Refused(#[from] WebhookUrlUnsafeError),
-    /// The transport failed (connection refused, timeout, TLS error, body read).
+    /// The transport failed (connection refused, timeout, TLS error).
     #[error("webhook delivery transport error: {0}")]
-    Transport(String),
+    Transport(#[from] OutboundError),
+}
+
+impl DeliveryError {
+    /// What the owner of the endpoint is told. The errors themselves name addresses that the
+    /// host name leads to from here, which is the operator's to know.
+    #[must_use]
+    pub fn told_to_the_owner(&self) -> &'static str {
+        match self {
+            Self::Refused(e) => e.reason.as_str(),
+            Self::Transport(OutboundError::Timeout { .. } | OutboundError::Idle { .. }) => {
+                "timeout"
+            }
+            Self::Transport(_) => "connection-failed",
+        }
+    }
 }
 
 /// The status of a completed delivery attempt that reached the endpoint.
@@ -117,7 +134,8 @@ impl DeliveryResponse {
 /// Blocking: it drives the SDK's blocking pinned transport, so the delivery worker
 /// calls it on a blocking task. Returns the endpoint's HTTP status on a completed
 /// request, or a [`DeliveryError`] when the URL is refused or the transport fails.
-/// The response body is never read past the status — only the status matters.
+/// The response body is not read: the connection is closed on the status, so an
+/// endpoint cannot hold a delivery open or make it buffer anything.
 pub fn deliver(
     url: &str,
     body: &[u8],
@@ -130,25 +148,23 @@ pub fn deliver(
     // any other host, follows no redirect, and ignores proxy env on this path.
     let transport = ReqwestTransport::pinned(safe.hostname, safe.resolved_ip);
 
-    let mut opts = FetchOutboundOptions::new(HttpMethod::Post, HttpPurpose::Webhook);
-    opts.headers = headers.to_vec();
-    opts.body = Some(String::from_utf8_lossy(body).into_owned());
-    // The response body is irrelevant to a webhook ack, but a hostile endpoint
-    // could stream an unbounded body; cap it small so the status is all we buffer.
-    opts.max_bytes = Some(MAX_RESPONSE_BYTES);
+    let payload = String::from_utf8_lossy(body);
+    let mut request = TransportRequest::new(HttpMethod::Post);
+    request.headers = headers;
+    request.body = Some(&payload);
+    request.connect_timeout = ANSWER_TIMEOUT;
+    request.idle_timeout = ANSWER_TIMEOUT;
+    request.deadline = Some(Instant::now() + ANSWER_TIMEOUT);
 
-    let result = transport
-        .fetch(url, &opts)
-        .map_err(|e| DeliveryError::Transport(e.to_string()))?;
+    let answer = transport.fetch(url, &request)?;
 
     Ok(DeliveryResponse {
-        status: result.status,
+        status: answer.status,
     })
 }
 
-/// The response-body cap for a delivery: a webhook ack carries no payload we read,
-/// so a small bound is enough and a hostile endpoint cannot force a large buffer.
-const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
+/// How long an endpoint may take to acknowledge a delivery.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[cfg(test)]
 mod tests {

@@ -82,7 +82,10 @@ steady state; the root secret only for wallet/source registration). With it
 you:
 
 - **Provision accounts** (`POST /accounts`) when your users sign up, and
-  disable/enable them as your product demands.
+  disable/enable them as your product demands. Send your own user id as the
+  `idempotency_key`: a retry with the same key returns the account it already
+  created (200) instead of a second one, so a lost response or a crash before
+  you stored the account id never leaves orphan accounts behind.
 - **Apply ledger adjustments** (`POST /accounts/{id}/ledger-adjustment`) when
   _your_ billing collects money. This is the credit rail: payment confirmed on
   your side → one positive adjustment with the payment id as the idempotency
@@ -96,7 +99,7 @@ you:
 
 Register an operator firehose subscription (`POST /webhooks` on the control
 base) pointing at your backend. The gateway pushes every lifecycle event on the
-instance — `poe_status_changed`, `balance_changed`, the refund intents,
+instance — `poe_status_changed`, `balance_changed`, the refund intent,
 upload failures — signed with `Webhook-Signature` headers you verify against
 the subscription secret.
 
@@ -105,7 +108,7 @@ reading base-plane tables. A "sent items" view — show each user the records
 they published, with live status — is the canonical example: consume
 `poe_status_changed` events, project them into your own table in your own
 schema, and render from there. The same pattern serves billing
-reconciliation (`balance_changed`, the refund intents) and ops dashboards.
+reconciliation (`balance_changed`, the refund intent) and ops dashboards.
 Events are at-least-once: key your projections on the event/delivery id so a
 redelivery is a no-op.
 
@@ -134,15 +137,17 @@ truth. Cache for rendering if you must, but every decision that gates a
 spend should read the gateway.
 
 **Trust the auto-refund.** When a publish fails permanently, the gateway
-reverses the debit itself. Your UX can therefore promise "you are only
-charged for what lands on-chain" without running reconciliation jobs: show
-the failure (the firehose tells you), show the refunded balance, and move
-on. Do not build a vendor-side refund path for publish failures — it would
+reverses the publish debit itself. Your UX can therefore promise "a publish
+costs nothing unless it lands on-chain" without running reconciliation jobs:
+show the failure (the firehose tells you), show the refunded balance, and move
+on. An upload is another matter: it is charged when its bytes are stored, and
+that is final. Keep the URI it returned, and a retry of the publish does not
+pay for storage twice. Do not build a vendor-side refund path for publish failures — it would
 double-refund.
 
 **Verify webhooks, plan for rotation.** Verify every delivery's
-`Webhook-Signature` (HMAC-SHA256 over `"{timestamp}.{body}"`) and enforce a
-timestamp tolerance window. Secret rotation is two-phase on the gateway
+`Webhook-Signature` (HMAC-SHA256 over `"{id}.{timestamp}.{body}"`; the
+operator guide has a worked example) and enforce a timestamp tolerance window. Secret rotation is two-phase on the gateway
 side: during a rotation window deliveries are dual-signed, so a verifier
 that accepts _any_ valid `v1` signature keeps working through the cutover.
 Build that loop — fetch-secret, verify-either — before you need it.

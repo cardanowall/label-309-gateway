@@ -151,18 +151,13 @@ async fn insert_attempt(
 // Ledger kinds.
 // ---------------------------------------------------------------------------
 
-/// The migration seeds the four non-overdrawing storage ledger kinds into the
-/// registry, so a storage hold/release/charge/refund entry can be inserted.
+/// The migration seeds the non-overdrawing storage ledger kinds into the registry, so a
+/// storage hold, its release and the charge can be inserted.
 #[tokio::test]
-async fn migration_seeds_the_four_storage_ledger_kinds() {
+async fn migration_seeds_the_storage_ledger_kinds() {
     let db = TestDb::fresh().await.expect("fresh db");
 
-    for kind in [
-        "storage_hold",
-        "storage_hold_release",
-        "storage_upload",
-        "storage_refund",
-    ] {
+    for kind in ["storage_hold", "storage_hold_release", "storage_upload"] {
         let overdraft: Option<bool> = sqlx::query_scalar(
             "SELECT allows_overdraft FROM cw_core.ledger_kind_registry \
              WHERE kind = $1 AND registered_by = 'core'",
@@ -177,40 +172,6 @@ async fn migration_seeds_the_four_storage_ledger_kinds() {
             "storage kind {kind} is seeded and non-overdrawing"
         );
     }
-}
-
-/// The storage-refund single-refund index keys on `ref`: a given upload's
-/// `storage_refund` credit lands at most once, while two different refs coexist.
-#[tokio::test]
-async fn storage_refund_is_unique_per_ref() {
-    let db = TestDb::fresh().await.expect("fresh db");
-    let operator_id = seed_operator(&db.pool, "op").await;
-    let account_id = seed_account(&db.pool, operator_id).await;
-
-    let insert_refund = |ref_key: &'static str| {
-        let pool = db.pool.clone();
-        async move {
-            sqlx::query(
-                "INSERT INTO cw_core.balance_ledger (account_id, kind, amount_micros, ref) \
-                 VALUES ($1, 'storage_refund', 500, $2)",
-            )
-            .bind(account_id)
-            .bind(ref_key)
-            .execute(&pool)
-            .await
-        }
-    };
-
-    insert_refund("attempt-a")
-        .await
-        .expect("first refund inserts");
-    assert!(
-        insert_refund("attempt-a").await.is_err(),
-        "a second storage_refund for the same ref hits the single-refund unique"
-    );
-    insert_refund("attempt-b")
-        .await
-        .expect("a refund for a different attempt inserts");
 }
 
 // ---------------------------------------------------------------------------

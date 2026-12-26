@@ -36,6 +36,8 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use gateway::assembly;
 use gateway::config::GatewayConfig;
+use gateway_core::chain::egress::ProviderEgress;
+use gateway_core::chain::gateway::ProviderKind;
 
 /// Environment variable pointing at the TOML configuration file. Defaults to
 /// `gateway.toml` in the working directory.
@@ -69,6 +71,10 @@ fn main() -> Result<()> {
             let _sentry_guard = init_tracing()?;
             async_runtime()?.block_on(run_bootstrap(&args[2..]))
         }
+        Command::OperatorResetRoot => {
+            let _sentry_guard = init_tracing()?;
+            async_runtime()?.block_on(run_reset_root(&args[2..]))
+        }
         Command::StorageBootstrap => {
             let _sentry_guard = init_tracing()?;
             async_runtime()?.block_on(run_storage_bootstrap(&args[2..]))
@@ -81,7 +87,7 @@ fn main() -> Result<()> {
         // HTTP planes.
         Command::Serve => {
             let _sentry_guard = init_tracing()?;
-            async_runtime()?.block_on(serve())
+            run_to_the_end(async_runtime()?, serve())
         }
         Command::Help => {
             println!("{}", usage());
@@ -112,6 +118,8 @@ enum Command {
     Admin,
     /// `operator bootstrap` — provision the control plane from an empty database.
     OperatorBootstrap,
+    /// `operator reset-root` — give an operator without a root credential a new one.
+    OperatorResetRoot,
     /// `storage bootstrap` — register one service-scoped storage funding source.
     StorageBootstrap,
     /// `keyring …` — create and edit the age-encrypted operator keyring.
@@ -131,9 +139,8 @@ enum Command {
 /// the dispatch is unit-testable without a database, a config file, or a runtime.
 ///
 /// The FIRST argument selects the command; `keyring` and `admin` own their own
-/// sub-parsing downstream, so only their presence is decided here. `operator` and
-/// `storage` each have exactly one subcommand (`bootstrap`), so a wrong or missing
-/// second word is rejected here rather than silently served. With NO argument the
+/// sub-parsing downstream, so only their presence is decided here. A wrong or missing
+/// second word of `operator` and `storage` is rejected here rather than silently served. With NO argument the
 /// binary serves; `--help`/`-h`/`help` and `--version`/`-V` short-circuit before
 /// the serve path; any other leading argument is unknown — never silently served.
 fn classify(args: &[String]) -> Command {
@@ -143,8 +150,11 @@ fn classify(args: &[String]) -> Command {
         Some("keyring") => Command::Keyring,
         Some("operator") => match args.get(1).map(String::as_str) {
             Some("bootstrap") => Command::OperatorBootstrap,
+            Some("reset-root") => Command::OperatorResetRoot,
             _ => Command::Unknown(
-                "unknown operator subcommand; the only one is 'operator bootstrap'".to_string(),
+                "unknown operator subcommand; there are 'operator bootstrap' and 'operator \
+                 reset-root'"
+                    .to_string(),
             ),
         },
         Some("storage") => match args.get(1).map(String::as_str) {
@@ -174,6 +184,7 @@ section is configured, the data and control HTTP planes.
 commands:
   (none)                serve the gateway (background plane + HTTP planes)
   operator bootstrap    provision the control plane from an empty database
+  operator reset-root   mint a new root credential and revoke the ones before it
   storage bootstrap     register one service-scoped storage funding source
   keyring <action>      create and edit the age-encrypted operator keyring
   admin <group> <action>
@@ -199,15 +210,22 @@ fn async_runtime() -> Result<tokio::runtime::Runtime> {
         .context("building the async runtime")
 }
 
+/// Run `serve` and leave behind what still runs when it has returned. Dropping the runtime
+/// would wait for a blocking call for as long as that takes.
+fn run_to_the_end(
+    runtime: tokio::runtime::Runtime,
+    serve: impl std::future::Future<Output = Result<()>>,
+) -> Result<()> {
+    let result = runtime.block_on(serve);
+    runtime.shutdown_timeout(LAST_STEP_BUDGET);
+    result
+}
+
 /// Serve the gateway: load config, connect, migrate, assemble the supervised
 /// runtime, and run the background plane (plus the HTTP planes when configured)
 /// until a termination signal asks it to stop.
 async fn serve() -> Result<()> {
-    let config_path = std::env::var_os(CONFIG_PATH_ENV)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH));
-    let config = GatewayConfig::load(&config_path)
-        .with_context(|| format!("loading configuration from {}", config_path.display()))?;
+    let config = load_config()?;
 
     tracing::info!(
         network = config.wallet.network.as_str(),
@@ -224,7 +242,7 @@ async fn serve() -> Result<()> {
     );
     tracing::info!("operator keyring unlocked");
 
-    let pool = connect_pool(&config.database_url)
+    let pool = connect_pool(&config.database_url, "background", POOL_CONNECTIONS)
         .await
         .context("connecting to Postgres")?;
 
@@ -237,8 +255,9 @@ async fn serve() -> Result<()> {
         .context("running engine migrations")?;
     tracing::info!("migrations applied");
 
+    let chain_egress = assembly::build_chain_egress(&pool, &config);
     let runtime = std::sync::Arc::new(
-        assembly::build_runtime(pool.clone(), &config, keyring.clone())
+        assembly::build_runtime(pool.clone(), &config, keyring.clone(), &chain_egress)
             .await
             .context("assembling the runtime")?,
     );
@@ -248,8 +267,10 @@ async fn serve() -> Result<()> {
     // runtime stops claiming new work, finishes in-flight jobs, and returns.
     spawn_signal_shutdown(runtime.clone());
 
-    let result = run_planes(runtime.clone(), pool.clone(), &config, keyring).await;
-    pool.close().await;
+    let koios_egress = chain_egress.provider(ProviderKind::Koios);
+    let result = run_planes(runtime.clone(), &config, keyring, koios_egress).await;
+    // Closing waits for every connection that is in use.
+    let _ = tokio::time::timeout(LAST_STEP_BUDGET, pool.close()).await;
 
     match result {
         Ok(()) => {
@@ -261,6 +282,28 @@ async fn serve() -> Result<()> {
             Err(e)
         }
     }
+}
+
+/// Load the configuration file that the environment names.
+fn load_config() -> Result<GatewayConfig> {
+    let path = std::env::var_os(CONFIG_PATH_ENV)
+        .map_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH), PathBuf::from);
+    GatewayConfig::load(&path)
+        .with_context(|| format!("loading configuration from {}", path.display()))
+}
+
+/// What a command that works on the database needs: the configuration and a pool on the
+/// migrated database.
+async fn open_database() -> Result<(GatewayConfig, sqlx::PgPool)> {
+    let config = load_config()?;
+    let pool = connect_pool(&config.database_url, "command", FEW_CONNECTIONS)
+        .await
+        .context("connecting to Postgres")?;
+    gateway_core::MIGRATOR
+        .run(&pool)
+        .await
+        .context("running engine migrations")?;
+    Ok((config, pool))
 }
 
 /// Run the `operator bootstrap` subcommand: load config, connect, migrate, and
@@ -280,23 +323,33 @@ async fn run_bootstrap(args: &[String]) -> Result<()> {
         gateway::bootstrap::Provisioning::FreshOnly
     };
 
-    let config_path = std::env::var_os(CONFIG_PATH_ENV)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH));
-    let config = GatewayConfig::load(&config_path)
-        .with_context(|| format!("loading configuration from {}", config_path.display()))?;
-
-    let pool = connect_pool(&config.database_url)
-        .await
-        .context("connecting to Postgres")?;
-    gateway_core::MIGRATOR
-        .run(&pool)
-        .await
-        .context("running engine migrations")?;
+    let (config, pool) = open_database().await?;
 
     let result = gateway::bootstrap::run(&pool, &config, &label, mode).await;
     pool.close().await;
     result
+}
+
+/// Run the `operator reset-root` subcommand. `--operator-id <uuid>` names the operator when
+/// there is more than one, and `--label <name>` the new credential.
+async fn run_reset_root(args: &[String]) -> Result<()> {
+    let label = parse_label_flag(args);
+    let operator_id = parse_operator_id_flag(args)?;
+    let (config, pool) = open_database().await?;
+    let result =
+        gateway::bootstrap::reset_root(&pool, &config, operator_id, label.as_deref()).await;
+    pool.close().await;
+    result
+}
+
+/// Parse an optional `--operator-id <uuid>` flag out of an argument list.
+fn parse_operator_id_flag(args: &[String]) -> Result<Option<uuid::Uuid>> {
+    parse_flag_value(args, "--operator-id")
+        .map(|raw| {
+            raw.parse()
+                .with_context(|| format!("--operator-id {raw:?} is not a valid UUID"))
+        })
+        .transpose()
 }
 
 /// Parse an optional `--label <name>` flag out of an argument list.
@@ -322,27 +375,9 @@ async fn run_storage_bootstrap(args: &[String]) -> Result<()> {
     )?;
     let label = parse_flag_value(args, "--label").unwrap_or_else(|| "primary".to_string());
     let key_address = parse_flag_value(args, "--key-address");
-    let operator_id = match parse_flag_value(args, "--operator-id") {
-        Some(raw) => Some(
-            raw.parse()
-                .with_context(|| format!("--operator-id {raw:?} is not a valid UUID"))?,
-        ),
-        None => None,
-    };
+    let operator_id = parse_operator_id_flag(args)?;
 
-    let config_path = std::env::var_os(CONFIG_PATH_ENV)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH));
-    let config = GatewayConfig::load(&config_path)
-        .with_context(|| format!("loading configuration from {}", config_path.display()))?;
-
-    let pool = connect_pool(&config.database_url)
-        .await
-        .context("connecting to Postgres")?;
-    gateway_core::MIGRATOR
-        .run(&pool)
-        .await
-        .context("running engine migrations")?;
+    let (config, pool) = open_database().await?;
 
     let result = gateway::storage_bootstrap::run(
         &pool,
@@ -379,64 +414,57 @@ fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
 /// a failed HTTP bind or a failed runtime loop brings the whole process down
 /// rather than leaving a half-running gateway.
 ///
-/// When the first plane finishes it only *initiates* shutdown; the second plane
-/// is then awaited to completion (bounded by [`PLANE_DRAIN_TIMEOUT`]) so its own
-/// graceful path runs. For the background plane that path is the runtime's
-/// drain — in-flight jobs finish or cleanly checkpoint rather than being aborted
-/// mid-work. The bound guarantees a wedged plane can delay but never block
-/// shutdown indefinitely.
-///
 /// The keyring is the one unlocked keyring `serve` decrypted at boot; every
 /// HTTP-plane seam built here derives from it rather than re-running the
 /// expensive scrypt unlock.
 async fn run_planes(
     runtime: std::sync::Arc<gateway_core::runtime::Runtime>,
-    pool: sqlx::PgPool,
     config: &GatewayConfig,
     keyring: std::sync::Arc<gateway_core::wallet::keyring::UnlockedKeyring>,
+    koios_egress: std::sync::Arc<ProviderEgress>,
 ) -> Result<()> {
+    let mut planes = tokio::task::JoinSet::new();
+    let background = runtime.clone();
     let Some(http) = config.http.clone() else {
-        // No HTTP plane configured: run the background plane alone.
-        return runtime.run().await.map_err(|e| anyhow::anyhow!(e));
+        planes.spawn(async move { background.run().await.map_err(Into::into) });
+        return supervise(&runtime, planes).await;
     };
+    let pool = connect_pool(&config.database_url, "data", POOL_CONNECTIONS)
+        .await
+        .context("connecting to Postgres for the data plane")?;
+    // The operator gets through however busy the accounts are.
+    let control_pool = connect_pool(&config.database_url, "control", FEW_CONNECTIONS)
+        .await
+        .context("connecting to Postgres for the control plane")?;
 
-    // Wire the pricing seam so the data plane can price and persist quotes. When
-    // `[fx]` is configured the live DB-backed seam prices every quote from the
-    // newest snapshot the FX refresh loop writes (the live path); otherwise the
-    // static seam prices from the operator-configured `[http]` rate (the offline /
-    // test path). Both implement the engine's `PricingSource`, so the data plane is
-    // unchanged either way.
-    let pricing: std::sync::Arc<dyn gateway_core::api::state::DynPricingSource> =
-        if config.fx.is_some() {
-            std::sync::Arc::new(
-                assembly::build_pg_pricing(pool.clone(), config, &http, &keyring)
-                    .context("building the live FX pricing seam")?,
-            )
-        } else {
-            std::sync::Arc::new(
-                assembly::build_pricing(pool.clone(), config, &http, &keyring)
-                    .context("building the static pricing seam")?,
-            )
-        };
+    let pricing = assembly::build_pricing(pool.clone(), config, &http, &keyring)
+        .context("building the pricing seam")?;
 
-    // The free-storage window is a property of `[storage]` (it is netted off every
-    // chargeable upload), so it is sourced from the resolved storage config when the
-    // deployment serves uploads, and falls back to the data-plane default when it
-    // runs hash-only.
-    let free_storage_bytes = config
-        .storage
-        .as_ref()
-        .map(|s| s.free_storage_bytes)
-        .unwrap_or(gateway_core::api::ApiConfig::default().free_storage_bytes);
-
-    // The resumable-upload session tunables are a property of `[storage]` too (their
-    // assembling files share the durable staging directory); a hash-only deployment
-    // never serves the session routes, so the data-plane default is harmless there.
-    let upload_session_limits = config
-        .storage
-        .as_ref()
-        .map(|s| s.session_limits)
-        .unwrap_or_default();
+    let request_timeout = std::time::Duration::from_secs(http.request_timeout_secs);
+    let mut api_config = gateway_core::api::ApiConfig {
+        problem_type_base: http.problem_type_base.clone(),
+        network: config.wallet.network.to_params_network(),
+        request_timeout,
+        anon_rate_limit_per_min: http.anon_rate_limit_per_min,
+        sse_limits: gateway_core::api::SseLimits {
+            max_streams: http.sse_max_streams,
+            max_streams_per_account: http.sse_max_streams_per_account,
+            ..gateway_core::api::SseLimits::default()
+        },
+        version: env!("CARGO_PKG_VERSION"),
+        ..Default::default()
+    };
+    // What governs uploads is a property of `[storage]`. A hash-only deployment serves
+    // none, so the defaults are harmless there.
+    if let Some(storage) = config.storage.as_ref() {
+        api_config.free_storage_bytes = storage.free_storage_bytes;
+        api_config.upload_session_limits = storage.session_limits;
+        api_config.upload_idle_timeout = storage.upload_idle_timeout;
+        // A file larger than an account's whole share of the disk could never be sent,
+        // so it is refused for its size and not as one upload too many.
+        let largest = &mut api_config.upload_limits.max_file_bytes;
+        *largest = (*largest).min(storage.staging_limits.max_bytes_per_account);
+    }
 
     // Wire the storage seam (the upload backend plus the funding knobs and the
     // upload-signing seam) when the deployment configures `[storage]`. A hash-only
@@ -450,24 +478,9 @@ async fn run_planes(
         None => None,
     };
 
-    let request_timeout = std::time::Duration::from_secs(http.request_timeout_secs);
-    let mut app_state = gateway_core::api::AppState::new(
-        pool.clone(),
-        gateway_core::api::ApiConfig {
-            problem_type_base: http.problem_type_base.clone(),
-            free_storage_bytes,
-            upload_session_limits,
-            network: config.wallet.network.to_params_network(),
-            request_timeout,
-            anon_rate_limit_per_min: http.anon_rate_limit_per_min,
-            sse_limits: gateway_core::api::SseLimits {
-                max_streams: http.sse_max_streams,
-                max_streams_per_account: http.sse_max_streams_per_account,
-            },
-            ..Default::default()
-        },
-    )
-    .with_pricing(pricing);
+    let mut app_state =
+        gateway_core::api::AppState::new(pool.clone(), api_config).with_pricing(pricing);
+    let streams = app_state.sse.clone();
     if let Some(storage_state) = storage_state {
         app_state = app_state.with_storage(storage_state);
     }
@@ -488,7 +501,7 @@ async fn run_planes(
     // operator_wallet row the submit path could never sign. Empty for a hash-only or
     // storage-only keyring (a wallet register then has no signer to back and is
     // refused).
-    let control_wallet_keys = assembly::wallet_keys(&keyring);
+    let control_wallet_keys = assembly::wallet_keys(&keyring, config.wallet.network);
 
     // The verified Arweave funding keys the instance physically holds, so the
     // control plane's source-register route can confirm possession before writing a
@@ -501,9 +514,10 @@ async fn run_planes(
     // from the resolved `[control]` config. The operator firehose routes carry the
     // same webhook seam the data plane does, so both arms seal under one data key.
     let mut control_state = gateway_core::api::ControlState::with_keys(
-        pool,
+        control_pool,
         gateway_core::api::ControlConfig {
             problem_type_base: http.problem_type_base.clone(),
+            request_timeout,
             secret_prefix: config.control.secret_prefix.clone(),
             operator_token_ttl: chrono::Duration::seconds(config.control.operator_token_ttl_secs),
             account_token_ttl: chrono::Duration::seconds(config.control.account_token_ttl_secs),
@@ -520,18 +534,19 @@ async fn run_planes(
             )
             .unwrap_or(gateway_core::api::DefaultStorageScope::Service),
             // The same operator-default markup the live pricing seam resolves against
-            // (`[http].margin_pct`), surfaced on the FX-snapshot console. A finite
-            // config float always converts; treat a non-finite value as a load-time
-            // wiring error rather than inventing a margin.
-            operator_default_margin_pct: rust_decimal::Decimal::try_from(http.margin_pct)
-                .map_err(|e| anyhow::anyhow!("invalid margin_pct in the [http] config: {e}"))?,
+            // (`[http].margin_pct`), surfaced on the FX-snapshot console.
+            operator_default_margin_pct: http.margin_pct,
             // The same freshness ceiling the live pricing seam refuses a stale snapshot
             // past, so the console flags staleness on the threshold the quote path
             // enforces. Defaults to the engine default when `[fx]` is not configured.
-            fx_freshness_ceiling_seconds: config
-                .fx
-                .as_ref()
-                .map_or(3_600, |fx| fx.max_fx_snapshot_age_seconds),
+            fx_freshness_ceiling_seconds: match &config.rates {
+                Some(gateway::config::RatesSettings::Live(fx)) => fx.max_fx_snapshot_age_seconds,
+                _ => 3_600,
+            },
+            fixed_rates: match &config.rates {
+                Some(gateway::config::RatesSettings::Static(rates)) => Some(rates.snapshot()),
+                _ => None,
+            },
         },
         control_wallet_keys,
         control_funding_keys,
@@ -551,24 +566,16 @@ async fn run_planes(
 
     // The chain seam the wallet-balance console reads live on-chain ADA balances
     // through. Every Cardano deployment configures Koios (the chain provider), so
-    // this is always wired; it carries the same base-URL override + optional API
-    // key the engine's other Koios clients use.
+    // this is always wired; it carries the same base-URL override, optional API key
+    // and request budget the engine's other Koios clients use.
     control_state = control_state.with_chain(gateway_core::api::ControlChain {
         koios: config.koios.clone(),
+        egress: koios_egress,
+        balance_read_budget: request_timeout * 2 / 3,
     });
 
-    // The data-plane router scopes the request timeout itself (its streaming
-    // routes — SSE, content ingress — are exempt by construction). The control
-    // plane has no streaming surface, so the binary wraps the whole plane in the
-    // same ceiling here.
-    let mut router = gateway_core::api::router(app_state).merge(
-        gateway_core::api::control_router(control_state).layer(
-            tower_http::timeout::TimeoutLayer::with_status_code(
-                axum::http::StatusCode::REQUEST_TIMEOUT,
-                request_timeout,
-            ),
-        ),
-    );
+    let mut router = gateway_core::api::router(app_state)
+        .merge(gateway_core::api::control_router(control_state));
 
     // Serve the bundled static admin UI when enabled. It is a thin HTTP client of
     // the control plane (the operator pastes a token in the page); a deployment
@@ -582,102 +589,71 @@ async fn run_planes(
         .with_context(|| format!("binding the HTTP data plane to {}", http.bind))?;
     tracing::info!(bind = %http.bind, "HTTP data plane listening");
 
-    // The server shuts down gracefully when the runtime's shutdown is signalled.
+    planes.spawn(async move { background.run().await.map_err(Into::into) });
+    let stopping = runtime.clone();
     // Connect-info stamps each request with its socket peer address — the
     // trusted client identity the anonymous rate limiter meters on (never a
     // forgeable header).
-    let server_runtime = runtime.clone();
-    let server = async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move { server_runtime.wait_for_shutdown().await })
-        .await
-        .map_err(|e| anyhow::anyhow!("HTTP server error: {e}"))
+    let server = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        stopping.wait_for_shutdown().await;
+        streams.stop();
+    });
+    planes.spawn(async move {
+        server
+            .await
+            .map_err(|e| anyhow::anyhow!("HTTP server error: {e}"))
+    });
+    supervise(&runtime, planes).await
+}
+
+/// Wait for the planes to end.
+///
+/// One that does, whatever the reason, ends the others, as a signal does. Each then goes its
+/// own graceful way: the HTTP server answers the requests it has, and the background plane
+/// lets every job in flight finish (or cleanly checkpoint) without claiming new ones. What
+/// takes longer than [`DRAIN_BUDGET`] is left behind.
+async fn supervise(
+    runtime: &gateway_core::runtime::Runtime,
+    mut planes: tokio::task::JoinSet<Result<()>>,
+) -> Result<()> {
+    let overrun = async {
+        runtime.wait_for_shutdown().await;
+        tokio::time::sleep(DRAIN_BUDGET).await;
     };
-
-    let run_runtime = runtime.clone();
-    let background = async move { run_runtime.run().await.map_err(|e| anyhow::anyhow!(e)) };
-
-    // Drive both planes together. Whichever finishes first only *initiates*
-    // shutdown via the shared signal; we then await the other plane to
-    // completion so its own graceful path runs. For the background plane that
-    // path is the runtime's drain: it stops claiming new work and lets every
-    // in-flight job finish (or cleanly checkpoint) before returning. Dropping
-    // the losing future instead — as a bare `select!` would — aborts in-flight
-    // jobs mid-work and skips the runtime's drain entirely, so we never do that.
-    //
-    // The await of the second plane is bounded: a stuck plane must not hang the
-    // process forever on shutdown. If the drain overruns the budget we log and
-    // return, letting process exit tear down whatever remained, so a wedged job
-    // can delay but never block a shutdown indefinitely.
-    let mut server = std::pin::pin!(server);
-    let mut background = std::pin::pin!(background);
-
-    // The first plane to finish reports its result here and names which plane is
-    // still outstanding; the drain step below awaits that one to completion.
-    let (first_result, drain): (Result<()>, OutstandingPlane) = tokio::select! {
-        result = &mut server => {
-            // The HTTP plane stopped first (clean shutdown of its graceful
-            // future, or a bind/serve error). Wind the background plane down.
-            runtime.shutdown();
-            (result, OutstandingPlane::Background)
-        }
-        result = &mut background => {
-            // The background plane stopped first (clean drain, or a supervised
-            // loop failed). Wind the HTTP plane down; its graceful-shutdown
-            // future is wired to the same signal and will resolve.
-            runtime.shutdown();
-            (result, OutstandingPlane::Server)
-        }
-    };
-
-    // Await the outstanding plane to completion so its own graceful path runs,
-    // bounded so a wedged plane can delay but never block shutdown forever.
-    let drained = match drain {
-        OutstandingPlane::Background => {
-            tokio::time::timeout(PLANE_DRAIN_TIMEOUT, &mut background).await
-        }
-        OutstandingPlane::Server => tokio::time::timeout(PLANE_DRAIN_TIMEOUT, &mut server).await,
-    };
-
-    match drained {
-        Ok(second_result) => {
-            // Both planes have stopped. Prefer the first plane's result (it is
-            // the one that triggered shutdown); only promote the second's error
-            // if the first was Ok, so a drain that surfaced its own failure is
-            // not lost.
-            match first_result {
-                Err(_) => first_result,
-                Ok(()) => second_result,
+    let mut overrun = std::pin::pin!(overrun);
+    let mut outcome = Ok(());
+    loop {
+        tokio::select! {
+            ended = planes.join_next() => {
+                let Some(ended) = ended else { return outcome };
+                runtime.shutdown();
+                // The first failure is the one that made the rest stop.
+                outcome = outcome.and(ended.unwrap_or_else(|e| Err(e.into())));
             }
-        }
-        Err(_) => {
-            tracing::warn!(
-                timeout_secs = PLANE_DRAIN_TIMEOUT.as_secs(),
-                "the second plane did not drain within the shutdown budget; exiting and leaving \
-                 process teardown to reclaim it"
-            );
-            first_result
+            () = &mut overrun => {
+                tracing::warn!(
+                    timeout_secs = DRAIN_BUDGET.as_secs(),
+                    "not everything ended within the shutdown budget; leaving the rest to the \
+                     exit of the process"
+                );
+                return outcome;
+            }
         }
     }
 }
 
-/// Which plane is still outstanding after the first one initiates shutdown, so
-/// the drain step knows which pinned future to await to completion.
-enum OutstandingPlane {
-    /// The HTTP plane finished first; the background runtime must still drain.
-    Background,
-    /// The background runtime finished first; the HTTP plane must still wind down.
-    Server,
-}
-
-/// How long to wait for the second plane's graceful drain after shutdown is
-/// signalled before giving up and letting process exit reclaim it. Generous
+/// How long the planes get to end after a shutdown is signalled. Generous
 /// enough for an in-flight publish/upload to finish or checkpoint, bounded so a
-/// wedged job can never block shutdown forever.
-const PLANE_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// wedged job or connection can never block shutdown forever.
+const DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long each of the two steps after that may take: closing the connections, and ending
+/// the threads.
+const LAST_STEP_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Install the formatting tracing subscriber and, when configured, error
 /// monitoring.
@@ -688,11 +664,11 @@ const PLANE_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// Error monitoring is initialised first, before the subscriber and before the
 /// config file is parsed, so a panic or an `error!` during config load, keyring
 /// unlock, or migration is still captured. When a DSN is configured the returned
-/// guard is `Some` and a Sentry layer is added to the subscriber so ERROR events
-/// become issues; when it is absent the subscriber is exactly the JSON log layer
-/// it has always been and no telemetry leaves the process. The caller must hold
-/// the returned guard for the lifetime of the run — dropping it flushes pending
-/// events.
+/// guard is `Some` and the monitoring layers are added to the subscriber so
+/// ERROR events become issues; when it is absent the subscriber is exactly the
+/// JSON log layer it has always been and no telemetry leaves the process. The
+/// caller must hold the returned guard for the lifetime of the run — dropping it
+/// flushes pending events.
 fn init_tracing() -> Result<Option<sentry::ClientInitGuard>> {
     use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
@@ -702,59 +678,84 @@ fn init_tracing() -> Result<Option<sentry::ClientInitGuard>> {
         .with(filter)
         .with(fmt::layer().json());
     if guard.is_some() {
-        base.with(gateway::observability::tracing_layer()).init();
+        base.with(gateway::observability::tracing_layers()).init();
     } else {
         base.init();
     }
     Ok(guard)
 }
 
-/// Open a connection pool sized for the background plane: one connection per
-/// concurrent loop plus headroom for the NOTIFY listener and ad-hoc queries.
-async fn connect_pool(url: &str) -> Result<sqlx::PgPool> {
+/// The most connections of the background plane, and of the data plane. Every plane has a
+/// pool of its own, so none can use up what another needs.
+const POOL_CONNECTIONS: u32 = 16;
+
+/// The most connections of what one operator uses: the control plane, or a command.
+const FEW_CONNECTIONS: u32 = 4;
+
+/// Open a connection pool. `plane` names its connections in `pg_stat_activity`.
+async fn connect_pool(url: &str, plane: &str, connections: u32) -> Result<sqlx::PgPool> {
+    let options: sqlx::postgres::PgConnectOptions = url.parse()?;
     Ok(sqlx::postgres::PgPoolOptions::new()
-        .max_connections(32)
-        .connect(url)
+        .max_connections(connections)
+        .connect_with(options.application_name(&format!("gateway {plane}")))
         .await?)
 }
 
 /// Spawn a task that signals the runtime to shut down on the first SIGTERM or
-/// SIGINT. A second signal is left to the OS default (an operator who sends it
-/// twice wants the process gone immediately).
+/// SIGINT (Ctrl-C where there are no signals), and exits on the second one: an
+/// operator who sends it twice wants the process gone immediately.
 ///
 /// The runtime is shared as an `Arc` so the signal task can call its
 /// `shutdown` (a cheap watch-channel send) while the main task drives `run`.
 fn spawn_signal_shutdown(runtime: std::sync::Arc<gateway_core::runtime::Runtime>) {
-    tokio::spawn(async move {
-        wait_for_terminate().await;
-        tracing::info!("termination signal received; requesting graceful shutdown");
-        runtime.shutdown();
-    });
-}
-
-/// Resolve when the process receives its first SIGTERM or SIGINT (Unix), or
-/// Ctrl-C (any platform).
-async fn wait_for_terminate() {
     #[cfg(unix)]
-    {
+    let mut next = {
         use tokio::signal::unix::{signal, SignalKind};
         let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
         let mut sigint = signal(SignalKind::interrupt()).expect("install SIGINT handler");
-        tokio::select! {
-            _ = sigterm.recv() => {}
-            _ = sigint.recv() => {}
+        async move || {
+            tokio::select! {
+                _ = sigterm.recv() => {}
+                _ = sigint.recv() => {}
+            }
         }
-    }
-
+    };
     #[cfg(not(unix))]
-    {
+    let mut next = async || {
         let _ = tokio::signal::ctrl_c().await;
-    }
+    };
+    tokio::spawn(async move {
+        next().await;
+        tracing::info!("termination signal received; requesting graceful shutdown");
+        runtime.shutdown();
+        next().await;
+        tracing::warn!("another termination signal received; exiting at once");
+        std::process::exit(1);
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::{classify, usage, Command};
+
+    /// A blocking call cannot be cancelled. The process does not wait for one that hangs.
+    #[test]
+    fn a_blocking_call_does_not_hold_up_the_exit() {
+        let (done, hang) = std::sync::mpsc::channel::<()>();
+        let (enters, entered) = tokio::sync::oneshot::channel();
+        let start = std::time::Instant::now();
+        super::run_to_the_end(super::async_runtime().expect("runtime"), async {
+            tokio::task::spawn_blocking(move || {
+                let _ = enters.send(());
+                hang.recv()
+            });
+            entered.await.expect("the call has begun");
+            Ok(())
+        })
+        .expect("the outcome of the gateway");
+        assert!(start.elapsed() < std::time::Duration::from_secs(20));
+        drop(done);
+    }
 
     /// Build an owned argument vector from string slices, the shape `classify`
     /// receives from `std::env::args`.
@@ -773,6 +774,10 @@ mod tests {
         assert_eq!(
             classify(&args(&["operator", "bootstrap"])),
             Command::OperatorBootstrap
+        );
+        assert_eq!(
+            classify(&args(&["operator", "reset-root"])),
+            Command::OperatorResetRoot
         );
         assert_eq!(
             classify(&args(&["storage", "bootstrap"])),
@@ -806,8 +811,7 @@ mod tests {
 
     #[test]
     fn classify_rejects_a_missing_or_wrong_operator_or_storage_subcommand() {
-        // `operator`/`storage` each have exactly one subcommand; a missing or wrong
-        // second word is rejected here, never served.
+        // A missing or wrong second word is rejected here, never served.
         for wrong in [
             &["operator"][..],
             &["operator", "nope"][..],
@@ -826,6 +830,7 @@ mod tests {
         let usage = usage();
         for token in [
             "operator bootstrap",
+            "operator reset-root",
             "storage bootstrap",
             "keyring",
             "admin",

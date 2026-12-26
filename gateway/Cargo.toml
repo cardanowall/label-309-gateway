@@ -1,6 +1,6 @@
 [package]
 name = "gateway"
-version = "0.1.3"
+version = "0.2.0"
 description = "The gateway application binary: assembles and supervises the Postgres-backed publish/confirm/index/wallet runtime."
 readme = "README.md"
 # The binary is an internal deployment artifact, not a published crate.
@@ -34,7 +34,7 @@ zeroize.workspace = true
 # drops the bundled native-tls transport so no OpenSSL is ever pulled in. The
 # `backtrace`/`contexts`/`panic` integrations give symbolized backtraces, runtime
 # and OS context, and a panic hook.
-sentry = { version = "0.48", default-features = false, features = [
+sentry = { version = "0.49.6", default-features = false, features = [
   "backtrace",
   "contexts",
   "panic",
@@ -43,17 +43,13 @@ sentry = { version = "0.48", default-features = false, features = [
 ] }
 # Forwards `tracing` ERROR events to Sentry as issues (and WARN/INFO as
 # breadcrumbs). Added to the subscriber only when a DSN is configured.
-sentry-tracing = "0.48"
+sentry-tracing = "0.49.6"
 # The data-plane HTTP server the binary mounts beside the background plane.
 axum = { workspace = true }
-# The global request-timeout layer the binary applies to the control plane (the
-# data plane scopes its own inside the engine's router factory, where the
-# streaming exemptions live).
-tower-http = { workspace = true }
 # The admin CLI is an HTTP client of the control plane (never a direct DB
 # connection), so the contract it drives is exactly the one third parties use.
 # rustls only (no system OpenSSL); blocking, since the CLI is a one-shot command.
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "blocking"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "blocking"] }
 # The pricing seam computes a quote's network fee in lovelace and converts it to
 # micro-USD; the markup is an exact fixed-point fraction, and the account id the
 # seam is called with is a UUID.
@@ -77,6 +73,9 @@ pg-tests = ["gateway-core/pg-tests"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync"] }
+# The in-memory test transport: the observability tests capture what the
+# subscriber layer would send instead of talking to a monitoring backend.
+sentry = { version = "0.49.6", default-features = false, features = ["test"] }
 gateway-core = { path = "../gateway-core", features = ["pg-tests"] }
 # The startup smoke test builds a throwaway age-encrypted operator keyring in
 # process (a deterministic ed25519 key, its derived address, encrypted under a

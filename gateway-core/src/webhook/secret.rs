@@ -25,9 +25,16 @@
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::{Error, Result};
+
+// The cipher keeps its own copy of the data key. Wiping it on drop is an optional
+// feature of the cipher crate, so this stops the build if that is ever lost.
+const _: () = {
+    const fn wiped_on_drop<T: ZeroizeOnDrop>() {}
+    wiped_on_drop::<XChaCha20Poly1305>();
+};
 
 /// The length of the symmetric data key (256 bits).
 pub const DATA_KEY_LEN: usize = 32;
@@ -75,6 +82,12 @@ impl SecretWrap {
         &self.wrap_key_id
     }
 
+    /// The AEAD keyed with this wrap's data key.
+    fn cipher(&self) -> XChaCha20Poly1305 {
+        let key: &[u8; DATA_KEY_LEN] = &self.data_key;
+        XChaCha20Poly1305::new(key.into())
+    }
+
     /// Seal a plaintext secret to the `secret_enc` column form
     /// (`nonce || ciphertext_and_tag`).
     ///
@@ -82,14 +95,14 @@ impl SecretWrap {
     /// collide. Returns an error only if the AEAD primitive itself fails, which
     /// for a correctly sized key and nonce does not happen in practice.
     pub fn seal(&self, secret: &str) -> Result<Vec<u8>> {
-        let cipher = XChaCha20Poly1305::new(self.data_key.as_ref().into());
+        let cipher = self.cipher();
         let mut nonce_bytes = [0u8; NONCE_LEN];
-        getrandom::getrandom(&mut nonce_bytes)
+        getrandom::fill(&mut nonce_bytes)
             .map_err(|e| Error::Config(format!("webhook secret nonce entropy failed: {e}")))?;
-        let nonce = XNonce::from_slice(&nonce_bytes);
+        let nonce = XNonce::from(nonce_bytes);
 
         let ciphertext = cipher
-            .encrypt(nonce, secret.as_bytes())
+            .encrypt(&nonce, secret.as_bytes())
             .map_err(|_| Error::Config("webhook secret seal failed".into()))?;
 
         let mut out = Vec::with_capacity(NONCE_LEN + ciphertext.len());
@@ -104,16 +117,14 @@ impl SecretWrap {
     /// with it wipes it on drop. Fails if the bytes are too short to carry a nonce
     /// or if authentication does not verify (a wrong data key or tampered bytes).
     pub fn open(&self, sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-        if sealed.len() < NONCE_LEN {
-            return Err(Error::Config(
-                "webhook secret ciphertext is too short to carry a nonce".into(),
-            ));
-        }
-        let (nonce_bytes, ciphertext) = sealed.split_at(NONCE_LEN);
-        let cipher = XChaCha20Poly1305::new(self.data_key.as_ref().into());
-        let nonce = XNonce::from_slice(nonce_bytes);
+        let (nonce_bytes, ciphertext) =
+            sealed.split_first_chunk::<NONCE_LEN>().ok_or_else(|| {
+                Error::Config("webhook secret ciphertext is too short to carry a nonce".into())
+            })?;
+        let cipher = self.cipher();
+        let nonce = XNonce::from(*nonce_bytes);
 
-        let plaintext = cipher.decrypt(nonce, ciphertext).map_err(|_| {
+        let plaintext = cipher.decrypt(&nonce, ciphertext).map_err(|_| {
             Error::Config("webhook secret open failed (bad key or tampered)".into())
         })?;
         Ok(Zeroizing::new(plaintext))

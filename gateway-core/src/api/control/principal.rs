@@ -36,6 +36,8 @@ pub enum Principal {
     ApiKey {
         /// The api-key row id (the rate-limit subject and audit handle).
         key_id: Uuid,
+        /// The operator that owns the account.
+        operator_id: Uuid,
         /// The account the key belongs to.
         account_id: Uuid,
         /// The scopes the key was granted.
@@ -80,15 +82,16 @@ pub enum Principal {
 }
 
 impl Principal {
-    /// The operator this principal acts under, when it is an operator principal.
-    /// `None` for an account-bound principal that carries no operator authority.
+    /// The operator this principal acts under: itself, or the one that owns its account. What
+    /// the control plane reads and changes is confined to this operator. Whether the principal
+    /// has the operator's authority is for [`Self::is_operator`] to say.
     #[must_use]
-    pub fn operator_id(&self) -> Option<Uuid> {
+    pub fn operator_id(&self) -> Uuid {
         match self {
             Principal::OperatorToken { operator_id, .. }
             | Principal::OperatorRoot { operator_id, .. }
-            | Principal::AccountToken { operator_id, .. } => Some(*operator_id),
-            Principal::ApiKey { .. } => None,
+            | Principal::AccountToken { operator_id, .. }
+            | Principal::ApiKey { operator_id, .. } => *operator_id,
         }
     }
 
@@ -127,7 +130,7 @@ impl Principal {
     #[must_use]
     pub fn actor_id(&self) -> Option<Uuid> {
         if self.is_operator() {
-            self.operator_id()
+            Some(self.operator_id())
         } else {
             self.account_id()
         }
@@ -177,6 +180,7 @@ pub async fn resolve_principal(pool: &sqlx::PgPool, secret: &str) -> Result<Auth
     if let Ok(viewer) = resolve_bearer(pool, secret).await? {
         return Ok(AuthOutcome::Resolved(Principal::ApiKey {
             key_id: viewer.key_id,
+            operator_id: viewer.operator_id,
             account_id: viewer.account_id,
             scopes: viewer.scopes,
             rate_limit_per_min: viewer.rate_limit_per_min,
@@ -220,6 +224,7 @@ mod tests {
     fn api_key() -> Principal {
         Principal::ApiKey {
             key_id: Uuid::now_v7(),
+            operator_id: Uuid::now_v7(),
             account_id: Uuid::now_v7(),
             scopes: vec!["poe:read".into()],
             rate_limit_per_min: Some(60),
@@ -250,7 +255,7 @@ mod tests {
             operator_id: op,
         };
         assert!(tok.is_operator());
-        assert_eq!(tok.operator_id(), Some(op));
+        assert_eq!(tok.operator_id(), op);
         assert_eq!(tok.account_id(), None);
 
         let root = Principal::OperatorRoot {
@@ -258,7 +263,7 @@ mod tests {
             operator_id: op,
         };
         assert!(root.is_operator());
-        assert_eq!(root.operator_id(), Some(op));
+        assert_eq!(root.operator_id(), op);
         assert_eq!(root.account_id(), None);
     }
 

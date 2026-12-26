@@ -43,7 +43,7 @@ jobs:
           --health-start-period 5s
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       # A full all-features build does not fit the stock runner disk alongside
       # the preinstalled toolchains this job never uses; dropping them reclaims
@@ -57,7 +57,7 @@ jobs:
         run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
 
       - name: Cache cargo registry and build
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry

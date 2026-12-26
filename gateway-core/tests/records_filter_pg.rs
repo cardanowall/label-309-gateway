@@ -2,7 +2,7 @@
 //!
 //! Gated behind `pg-tests` so the default `cargo test` never needs a database.
 //! Each test seeds anchored rows through the index's single writer, then asserts
-//! `fetch_record_page` narrows to exactly the expected rows for each optional
+//! A page of the index narrows to exactly the expected rows for each optional
 //! filter (scheme, signer, block range, time range) and that an empty filter still
 //! returns the whole set (the back-compat default).
 
@@ -10,10 +10,13 @@
 
 use chrono::{DateTime, TimeZone, Utc};
 use gateway_core::chain::records::{
-    count_records, fetch_record_page, insert_chain_record, ChainRecordColumns, CountFilter,
-    RecordFilter,
+    insert_chain_record, ChainRecordColumns, CountFilter, RecordFilter, RecordsRead,
 };
 use gateway_core::testsupport::TestDb;
+
+async fn read(pool: &sqlx::PgPool) -> RecordsRead<'_> {
+    RecordsRead::begin(pool).await.expect("begin a reading")
+}
 
 /// A 32-byte tx hash filled with one repeated byte.
 fn tx_hash(byte: u8) -> [u8; 32] {
@@ -93,7 +96,9 @@ async fn an_empty_filter_returns_every_anchored_row() {
     seed(&db.pool, 1, 10, at(1_000), 0, None).await;
     seed(&db.pool, 2, 20, at(2_000), 1, None).await;
 
-    let rows = fetch_record_page(&db.pool, None, 50, &RecordFilter::default())
+    let rows = read(&db.pool)
+        .await
+        .page(None, 50, &RecordFilter::default())
         .await
         .expect("page");
     assert_eq!(rows.len(), 2, "the default filter selects the whole set");
@@ -107,17 +112,18 @@ async fn the_precise_scheme_filter_selects_only_that_scheme() {
     seed(&db.pool, 3, 30, at(3_000), 2, None).await;
 
     for (scheme, expect) in [(0, 1u8), (1, 2), (2, 3)] {
-        let rows = fetch_record_page(
-            &db.pool,
-            None,
-            50,
-            &RecordFilter {
-                scheme: Some(scheme),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("page");
+        let rows = read(&db.pool)
+            .await
+            .page(
+                None,
+                50,
+                &RecordFilter {
+                    scheme: Some(scheme),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("page");
         assert_eq!(
             hashes(&rows),
             vec![expect],
@@ -133,17 +139,18 @@ async fn the_sealed_only_filter_keeps_back_compat_scheme_not_zero() {
     seed(&db.pool, 2, 20, at(2_000), 1, None).await;
     seed(&db.pool, 3, 30, at(3_000), 2, None).await;
 
-    let rows = fetch_record_page(
-        &db.pool,
-        None,
-        50,
-        &RecordFilter {
-            sealed_only: true,
-            ..Default::default()
-        },
-    )
-    .await
-    .expect("page");
+    let rows = read(&db.pool)
+        .await
+        .page(
+            None,
+            50,
+            &RecordFilter {
+                sealed_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("page");
     // sealed_only drops the open (scheme 0) record, keeping schemes 1 and 2.
     let mut got = hashes(&rows);
     got.sort_unstable();
@@ -159,17 +166,18 @@ async fn the_signer_filter_selects_one_publisher() {
     seed(&db.pool, 2, 20, at(2_000), 0, Some(signer_b)).await;
     seed(&db.pool, 3, 30, at(3_000), 0, None).await;
 
-    let rows = fetch_record_page(
-        &db.pool,
-        None,
-        50,
-        &RecordFilter {
-            signer: Some(signer_a.to_vec()),
-            ..Default::default()
-        },
-    )
-    .await
-    .expect("page");
+    let rows = read(&db.pool)
+        .await
+        .page(
+            None,
+            50,
+            &RecordFilter {
+                signer: Some(signer_a.to_vec()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("page");
     assert_eq!(hashes(&rows), vec![1], "only signer_a's record matches");
 }
 
@@ -189,17 +197,18 @@ async fn the_signer_filter_finds_a_record_by_any_verified_signer_not_just_the_fi
     seed_with_signers(&db.pool, 2, 20, at(2_000), vec![other]).await;
 
     // Querying by the SECOND (non-first) signer returns the co-signed record.
-    let by_second = fetch_record_page(
-        &db.pool,
-        None,
-        50,
-        &RecordFilter {
-            signer: Some(second.to_vec()),
-            ..Default::default()
-        },
-    )
-    .await
-    .expect("page");
+    let by_second = read(&db.pool)
+        .await
+        .page(
+            None,
+            50,
+            &RecordFilter {
+                signer: Some(second.to_vec()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("page");
     assert_eq!(
         hashes(&by_second),
         vec![1],
@@ -208,21 +217,24 @@ async fn the_signer_filter_finds_a_record_by_any_verified_signer_not_just_the_fi
 
     // The first signer also finds it (the primary column is still a verified
     // member), and the count by either signer is 1.
-    let by_first = fetch_record_page(
-        &db.pool,
-        None,
-        50,
-        &RecordFilter {
-            signer: Some(first.to_vec()),
-            ..Default::default()
-        },
-    )
-    .await
-    .expect("page");
+    let by_first = read(&db.pool)
+        .await
+        .page(
+            None,
+            50,
+            &RecordFilter {
+                signer: Some(first.to_vec()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("page");
     assert_eq!(hashes(&by_first), vec![1], "the first signer finds it too");
 
     for who in [first, second] {
-        let n = count_records(&db.pool, &count_filter(who, &RecordFilter::default()))
+        let n = read(&db.pool)
+            .await
+            .count(&count_filter(who, &RecordFilter::default()))
             .await
             .expect("count");
         assert_eq!(
@@ -232,17 +244,18 @@ async fn the_signer_filter_finds_a_record_by_any_verified_signer_not_just_the_fi
     }
 
     // A signer that did not sign record 1 does not get it via that record.
-    let by_other = fetch_record_page(
-        &db.pool,
-        None,
-        50,
-        &RecordFilter {
-            signer: Some(other.to_vec()),
-            ..Default::default()
-        },
-    )
-    .await
-    .expect("page");
+    let by_other = read(&db.pool)
+        .await
+        .page(
+            None,
+            50,
+            &RecordFilter {
+                signer: Some(other.to_vec()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("page");
     assert_eq!(
         hashes(&by_other),
         vec![2],
@@ -416,17 +429,18 @@ async fn the_signer_filtered_list_cursor_pages_without_loss_or_overlap() {
     let mut last_key: Option<(i64, Vec<u8>)> = None;
     loop {
         let after_ref = after.as_ref().map(|(h, t)| (*h, t.as_slice()));
-        let page = fetch_record_page(
-            &db.pool,
-            after_ref,
-            3,
-            &RecordFilter {
-                signer: Some(signer.to_vec()),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("page");
+        let page = read(&db.pool)
+            .await
+            .page(
+                after_ref,
+                3,
+                &RecordFilter {
+                    signer: Some(signer.to_vec()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("page");
         if page.is_empty() {
             break;
         }
@@ -463,18 +477,19 @@ async fn the_block_range_filter_selects_the_inclusive_window() {
     for (byte, height) in [(1u8, 10u64), (2, 20), (3, 30), (4, 40)] {
         seed(&db.pool, byte, height, at(i64::from(byte) * 1_000), 0, None).await;
     }
-    let rows = fetch_record_page(
-        &db.pool,
-        None,
-        50,
-        &RecordFilter {
-            from_block: Some(20),
-            to_block: Some(30),
-            ..Default::default()
-        },
-    )
-    .await
-    .expect("page");
+    let rows = read(&db.pool)
+        .await
+        .page(
+            None,
+            50,
+            &RecordFilter {
+                from_block: Some(20),
+                to_block: Some(30),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("page");
     // Newest-first: heights 30 then 20, inclusive of both bounds.
     assert_eq!(
         hashes(&rows),
@@ -489,18 +504,19 @@ async fn the_time_range_filter_selects_the_inclusive_window() {
     for (byte, height, secs) in [(1u8, 10u64, 1_000i64), (2, 20, 2_000), (3, 30, 3_000)] {
         seed(&db.pool, byte, height, at(secs), 0, None).await;
     }
-    let rows = fetch_record_page(
-        &db.pool,
-        None,
-        50,
-        &RecordFilter {
-            from_time: Some(at(2_000)),
-            to_time: Some(at(3_000)),
-            ..Default::default()
-        },
-    )
-    .await
-    .expect("page");
+    let rows = read(&db.pool)
+        .await
+        .page(
+            None,
+            50,
+            &RecordFilter {
+                from_time: Some(at(2_000)),
+                to_time: Some(at(3_000)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("page");
     assert_eq!(
         hashes(&rows),
         vec![3, 2],
@@ -517,32 +533,35 @@ async fn composed_filters_intersect() {
     seed(&db.pool, 2, 20, at(2_000), 1, Some(signer)).await;
     seed(&db.pool, 3, 30, at(3_000), 0, Some(signer)).await;
 
-    let rows = fetch_record_page(
-        &db.pool,
-        None,
-        50,
-        &RecordFilter {
-            scheme: Some(1),
-            signer: Some(signer.to_vec()),
-            from_block: Some(15),
-            ..Default::default()
-        },
-    )
-    .await
-    .expect("page");
+    let rows = read(&db.pool)
+        .await
+        .page(
+            None,
+            50,
+            &RecordFilter {
+                scheme: Some(1),
+                signer: Some(signer.to_vec()),
+                from_block: Some(15),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("page");
     // scheme=1 AND this signer AND block >= 15: only the height-20 row.
     assert_eq!(hashes(&rows), vec![2], "every set predicate must hold");
 }
 
 // ---------------------------------------------------------------------------
-// count_records: the exact total counterpart to fetch_record_page. The count
+// The exact total counterpart to a page. The count
 // must equal the number of rows the same filter pages, and the signer-scoped
 // count must be index-backed (no seq scan).
 // ---------------------------------------------------------------------------
 
 /// Page the whole filtered set with a large limit, for cross-checking the count.
 async fn page_len(pool: &sqlx::PgPool, filter: &RecordFilter) -> usize {
-    fetch_record_page(pool, None, 10_000, filter)
+    read(pool)
+        .await
+        .page(None, 10_000, filter)
         .await
         .expect("page")
         .len()
@@ -587,7 +606,9 @@ async fn the_signer_count_equals_the_number_of_that_signers_records() {
     seed(&db.pool, 5, 50, at(5_000), 0, None).await;
 
     let narrowing = RecordFilter::default();
-    let count = count_records(&db.pool, &count_filter(signer_a, &narrowing))
+    let count = read(&db.pool)
+        .await
+        .count(&count_filter(signer_a, &narrowing))
         .await
         .expect("count");
     assert_eq!(count, 3, "signer_a published exactly three records");
@@ -600,7 +621,9 @@ async fn the_signer_count_equals_the_number_of_that_signers_records() {
     );
 
     // A signer with no records counts zero (not an error).
-    let none = count_records(&db.pool, &count_filter([0xcc_u8; 32], &narrowing))
+    let none = read(&db.pool)
+        .await
+        .count(&count_filter([0xcc_u8; 32], &narrowing))
         .await
         .expect("count");
     assert_eq!(none, 0, "an unknown signer counts zero");
@@ -665,7 +688,9 @@ async fn the_count_respects_scheme_block_and_time_filters() {
     ];
 
     for (narrowing, expect, msg) in cases {
-        let count = count_records(&db.pool, &count_filter(signer, &narrowing))
+        let count = read(&db.pool)
+            .await
+            .count(&count_filter(signer, &narrowing))
             .await
             .expect("count");
         assert_eq!(count, expect, "{msg}");
@@ -875,17 +900,18 @@ async fn the_rich_row_backfill_makes_a_pre_existing_record_findable_by_signer() 
     .expect("seed unsigned side-row-less row");
 
     // Before the backfill the signer filter finds nothing: the side table is empty.
-    let before = fetch_record_page(
-        &db.pool,
-        None,
-        50,
-        &RecordFilter {
-            signer: Some(signer.to_vec()),
-            ..Default::default()
-        },
-    )
-    .await
-    .expect("page before backfill");
+    let before = read(&db.pool)
+        .await
+        .page(
+            None,
+            50,
+            &RecordFilter {
+                signer: Some(signer.to_vec()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("page before backfill");
     assert!(
         before.is_empty(),
         "before the backfill a pre-existing row is invisible to a signer query"
@@ -894,23 +920,26 @@ async fn the_rich_row_backfill_makes_a_pre_existing_record_findable_by_signer() 
     run_rich_row_backfill(&db.pool).await;
 
     // After the backfill the row is findable by its (first) signer, and the count agrees.
-    let after = fetch_record_page(
-        &db.pool,
-        None,
-        50,
-        &RecordFilter {
-            signer: Some(signer.to_vec()),
-            ..Default::default()
-        },
-    )
-    .await
-    .expect("page after backfill");
+    let after = read(&db.pool)
+        .await
+        .page(
+            None,
+            50,
+            &RecordFilter {
+                signer: Some(signer.to_vec()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("page after backfill");
     assert_eq!(
         hashes(&after),
         vec![1],
         "the backfill restores first-signer visibility for the pre-existing row"
     );
-    let count = count_records(&db.pool, &count_filter(signer, &RecordFilter::default()))
+    let count = read(&db.pool)
+        .await
+        .count(&count_filter(signer, &RecordFilter::default()))
         .await
         .expect("count");
     assert_eq!(count, 1, "the count sees the backfilled row too");
@@ -927,61 +956,6 @@ async fn the_rich_row_backfill_makes_a_pre_existing_record_findable_by_signer() 
     );
 }
 
-#[tokio::test]
-async fn the_pool_backfill_lets_a_pre_existing_pool_entry_promote_visibly() {
-    let db = TestDb::fresh().await.expect("db");
-    let signer = [0xc1_u8; 32];
-    // A confirmation_pool entry whose scalar signer is set but whose signer_set
-    // is the column default (empty), so the promotion would fan out nothing.
-    // Inserted directly (the pool writer is private to the scan module).
-    sqlx::query(
-        "INSERT INTO cw_core.confirmation_pool \
-           (tx_hash, block_height, block_time, metadata_cbor, signer_ed25519, item_count, scheme) \
-         VALUES ($1, 40, now(), '\\xa10182'::bytea, $2, 1, 0)",
-    )
-    .bind(tx_hash(7).to_vec())
-    .bind(signer.as_slice())
-    .execute(&db.pool)
-    .await
-    .expect("seed empty-signer-set pool entry");
-
-    // Sanity: the freshly-added column defaulted to an empty set for this row.
-    let set_before: Vec<Vec<u8>> =
-        sqlx::query_scalar("SELECT signer_set FROM cw_core.confirmation_pool WHERE tx_hash = $1")
-            .bind(tx_hash(7).to_vec())
-            .fetch_one(&db.pool)
-            .await
-            .expect("read signer_set before");
-    assert!(
-        set_before.is_empty(),
-        "the seeded pool row starts with the empty default signer set"
-    );
-
-    // The pool derivation statement: rebuild signer_set from the scalar signer.
-    sqlx::query(
-        "UPDATE cw_core.confirmation_pool \
-         SET signer_set = ARRAY[signer_ed25519]::bytea[] \
-         WHERE signer_ed25519 IS NOT NULL",
-    )
-    .execute(&db.pool)
-    .await
-    .expect("run pool backfill");
-
-    // The set now carries the scalar signer, so a promotion fans it into
-    // chain_record_signer and the promoted record is findable by ?signer=.
-    let set_after: Vec<Vec<u8>> =
-        sqlx::query_scalar("SELECT signer_set FROM cw_core.confirmation_pool WHERE tx_hash = $1")
-            .bind(tx_hash(7).to_vec())
-            .fetch_one(&db.pool)
-            .await
-            .expect("read signer_set after");
-    assert_eq!(
-        set_after,
-        vec![signer.to_vec()],
-        "the pool backfill seeds the set from the scalar signer the row already carried"
-    );
-}
-
 /// The public records reads run in a bounded transaction: the statement timeout
 /// is live inside it, actually kills an overrunning statement, and never leaks
 /// past the transaction onto the pooled connection.
@@ -990,11 +964,9 @@ async fn the_records_read_transaction_is_bounded_by_a_statement_timeout() {
     let db = TestDb::fresh().await.expect("db");
 
     // Inside the bounded transaction the cap is live.
-    let mut tx = gateway_core::chain::records::begin_records_read_txn(&db.pool)
-        .await
-        .expect("bounded txn");
+    let mut tx = read(&db.pool).await;
     let setting: String = sqlx::query_scalar("SELECT current_setting('statement_timeout')")
-        .fetch_one(&mut *tx)
+        .fetch_one(tx.connection())
         .await
         .expect("read setting");
     assert_eq!(
@@ -1005,7 +977,7 @@ async fn the_records_read_transaction_is_bounded_by_a_statement_timeout() {
     // A statement that overruns the cap is killed, freeing the backend, rather
     // than pinning it for as long as an anonymous caller cares to wait.
     let err = sqlx::query("SELECT pg_sleep(6)")
-        .execute(&mut *tx)
+        .execute(tx.connection())
         .await
         .expect_err("the cap kills an overrunning statement");
     assert!(

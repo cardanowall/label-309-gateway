@@ -25,18 +25,23 @@ pub const SCOPE_WEBHOOKS_READ: &str = "webhooks:read";
 /// subscription).
 pub const SCOPE_WEBHOOKS_WRITE: &str = "webhooks:write";
 
+/// The core scope an account's own credential needs to issue another one and to list, revoke,
+/// or relabel the account's keys.
+pub const SCOPE_KEYS_MANAGE: &str = "keys:manage";
+
 /// The scopes the engine's own routes enforce, in one place so the in-code
 /// catalogue and the migration seed can be bound together by a test.
 ///
 /// `billing:read` is seeded in the registry as a reserved core scope but gates
 /// no engine route, so it is deliberately not in this list: this is the set a
-/// data-plane guard can actually require, not the set of registered names.
+/// guard can actually require, not the set of registered names.
 pub const CORE_SCOPES: &[&str] = &[
     SCOPE_POE_READ,
     SCOPE_POE_CREATE,
     SCOPE_ACCOUNT_READ,
     SCOPE_WEBHOOKS_READ,
     SCOPE_WEBHOOKS_WRITE,
+    SCOPE_KEYS_MANAGE,
 ];
 
 /// Whether a key's granted scopes include the required scope.
@@ -47,6 +52,29 @@ pub const CORE_SCOPES: &[&str] = &[
 #[must_use]
 pub fn authorizes(granted: &[String], required: &str) -> bool {
     granted.iter().any(|s| s == required)
+}
+
+/// A scope of the registry.
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
+pub struct RegisteredScope {
+    /// Its name, as a credential carries it.
+    pub scope: String,
+    /// What it allows.
+    pub description: String,
+    /// Who registered it: the engine itself, or a vendor.
+    pub registered_by: String,
+}
+
+/// Every scope a credential can be issued with, by name.
+pub async fn registered<'a, A>(executor: A) -> Result<Vec<RegisteredScope>>
+where
+    A: sqlx::Executor<'a, Database = sqlx::Postgres>,
+{
+    Ok(sqlx::query_as(
+        "SELECT scope, description, registered_by FROM cw_core.api_scope ORDER BY scope",
+    )
+    .fetch_all(executor)
+    .await?)
 }
 
 /// Validate every requested scope exists in the registry.
@@ -72,10 +100,11 @@ where
         return Ok(());
     }
 
-    let registered: Vec<String> =
-        sqlx::query_scalar("SELECT scope FROM cw_core.api_scope ORDER BY scope")
-            .fetch_all(executor)
-            .await?;
+    let registered: Vec<String> = registered(executor)
+        .await?
+        .into_iter()
+        .map(|scope| scope.scope)
+        .collect();
 
     let mut unknown: Vec<&String> = scopes
         .iter()

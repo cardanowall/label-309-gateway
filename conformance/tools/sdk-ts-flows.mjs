@@ -7,9 +7,13 @@
 // Usage (the live conformance gate runs this after booting the gateway and
 // seeding a tenant directly in the database):
 //
-//   GATEWAY_BASE_URL=http://127.0.0.1:PORT \
+//   GATEWAY_BASE_URL=http://127.0.0.1:PORT/api/v1 \
 //   GATEWAY_CONFORMANCE_API_KEY=<seeded key> \
 //   node sdk-ts-flows.mjs
+//
+// GATEWAY_BASE_URL is the data-plane base: the configured base URL carries the
+// API version segment and the SDK appends only bare resource suffixes
+// (`/account/balance`, `/poe/quote`, ...), so a bare host would 404 every call.
 //
 // The API key is seeded by the Rust orchestrator (conformance::seed_tenant); this
 // script receives it via the environment and never prints it. Every flow uses the
@@ -46,8 +50,8 @@ check(typeof balance0.balanceUsdMicros === 'string', 'balanceUsdMicros must be a
 const page = await client.records.list();
 check(page.object === 'list', 'records list envelope must carry object: "list"');
 
-// --- Quote: the published QuoteResponse requires amount + currency (the exact
-// fields M7 adds). A missing field throws in the SDK's decoder. ---
+// --- Quote: the published QuoteResponse requires amount + currency. A missing
+// field throws in the SDK's decoder. ---
 // The TS encoder takes `hashes` as an object map { alg: digestBytes }, the same
 // canonical `{ alg: digest }` shape the wire format uses.
 const record = encodePoeRecord({
@@ -57,7 +61,7 @@ const record = encodePoeRecord({
 const quote = await client.poe.quote({
   recordBytes: record.length,
   recipientCount: 0,
-  fileBytesTotal: 0,
+  fileSizes: [],
 });
 check(typeof quote.quote_id === 'string' && quote.quote_id.length > 0, 'quote carries an id');
 check(quote.currency === 'USD', `quote currency must be USD, got ${quote.currency}`);
@@ -82,7 +86,7 @@ check(
 const quote2 = await client.poe.quote({
   recordBytes: record.length,
   recipientCount: 0,
-  fileBytesTotal: 0,
+  fileSizes: [],
 });
 const dup = await client.poe.publish({ record, quoteId: quote2.quote_id });
 check(dup.dedup_hit === true, 're-publishing identical bytes is 200 (dedup_hit === true)');

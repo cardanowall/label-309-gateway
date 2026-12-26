@@ -120,16 +120,67 @@ impl AdminClient {
         }
         let resp = req.send().with_context(|| format!("requesting {url}"))?;
         let status = resp.status();
-        let value: Value = resp.json().unwrap_or(Value::Null);
+        let body = resp.text();
         if status.is_success() {
+            // A secret is shown once, so an answer that broke off is not a success to
+            // report: whoever asked has to learn that the request was carried out.
+            let value = match body {
+                Ok(text) if text.is_empty() => Value::Null,
+                Ok(text) => serde_json::from_str(&text).with_context(|| {
+                    format!("{url} did what it was asked ({status}), but its answer is broken")
+                })?,
+                Err(error) => {
+                    return Err(anyhow!(error).context(format!(
+                        "{url} did what it was asked ({status}), but its answer did not arrive"
+                    )))
+                }
+            };
             Ok((status, value))
         } else {
+            let value: Value = body
+                .ok()
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or(Value::Null);
             let detail = value
                 .get("detail")
                 .and_then(|d| d.as_str())
                 .unwrap_or("the control plane rejected the request");
             bail!("{} ({status})", detail)
         }
+    }
+}
+
+impl AdminClient {
+    /// Read a list page by page, for as long as `each` wants another one and there is one.
+    /// Returns the last page.
+    fn each_page(&self, path: &str, mut each: impl FnMut(&Value) -> bool) -> Result<Value> {
+        let mut page = self.request(reqwest::Method::GET, path, None)?;
+        while each(&page) {
+            let Some(cursor) = page.get("next_cursor").and_then(Value::as_str) else {
+                break;
+            };
+            let separator = if path.contains('?') { '&' } else { '?' };
+            let next = format!("{path}{separator}cursor={cursor}");
+            page = self.request(reqwest::Method::GET, &next, None)?;
+        }
+        Ok(page)
+    }
+
+    /// Print the first rows of a list, up to `limit`, or that there are none: an operator can
+    /// tell "nothing here" from a command that printed nothing at all.
+    fn list(&self, path: &str, what: &str, limit: usize, print: impl Fn(&Value)) -> Result<()> {
+        let mut printed = 0;
+        self.each_page(path, |page| {
+            for row in rows(page, "data").take(limit - printed) {
+                print(row);
+                printed += 1;
+            }
+            printed < limit
+        })?;
+        if printed == 0 {
+            println!("no {what}");
+        }
+        Ok(())
     }
 }
 
@@ -181,6 +232,8 @@ fn split_flags(args: &[String]) -> Result<(Vec<String>, Flags)> {
                 }
                 flags.token_stdin = Some(token);
             }
+            // Values that start with two dashes do not occur, a mistyped flag does.
+            flag if flag.starts_with("--") => bail!("unknown flag {flag}"),
             other => positional.push(other.to_string()),
         }
     }
@@ -192,6 +245,7 @@ fn split_flags(args: &[String]) -> Result<(Vec<String>, Flags)> {
 /// a non-zero exit.
 pub fn run(args: &[String]) -> Result<()> {
     let (positional, flags) = split_flags(args)?;
+    check_arguments(&positional)?;
     let client = AdminClient::resolve(flags)?;
 
     let mut parts = positional.iter().map(String::as_str);
@@ -200,7 +254,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let rest: Vec<&str> = parts.collect();
 
     match (group, action) {
-        ("account", "create") => account_create(&client),
+        ("account", "create") => account_create(&client, &rest),
         ("account", "list") => account_list(&client),
         ("account", "disable") => account_status_change(&client, &rest, "disable"),
         ("account", "enable") => account_status_change(&client, &rest, "enable"),
@@ -213,6 +267,7 @@ pub fn run(args: &[String]) -> Result<()> {
         ("key", "revoke") => key_revoke(&client, &rest),
         ("key", "relabel") => key_relabel(&client, &rest),
         ("credential", "rotate-root") => credential_rotate_root(&client, &rest),
+        ("credential", "rotate-root-commit") => credential_rotate_root_commit(&client),
         ("credential", "list") => credential_list(&client),
         ("credential", "revoke") => credential_revoke(&client, &rest),
         ("wallet", "list") => wallet_list(&client),
@@ -229,7 +284,11 @@ pub fn run(args: &[String]) -> Result<()> {
         ("storage", "top-ups") => storage_topups_list(&client),
         ("storage", "funding") => storage_funding(&client),
         ("storage", "operator-balance") => storage_operator_balance(&client),
+        ("storage", "unsettled") => storage_unsettled(&client),
+        ("storage", "close") => storage_close(&client, &rest),
         ("chain", "provider-usage") => chain_provider_usage(&client, &rest),
+        ("chain", "stuck") => chain_stuck(&client),
+        ("chain", "replace") => chain_replace(&client, &rest),
         ("pricing", "fx") => pricing_fx(&client),
         ("webhook", "health") => webhook_health(&client),
         ("webhook", "create") => webhook_create(&client, &rest),
@@ -245,10 +304,7 @@ pub fn run(args: &[String]) -> Result<()> {
         ("token", "list") => token_list(&client),
         ("token", "revoke") => token_revoke(&client, &rest),
         ("audit", "tail") => audit_tail(&client, &rest),
-        _ => {
-            print_usage();
-            bail!("unknown admin command: {group} {action}")
-        }
+        _ => bail!("unknown admin command: {group} {action}"),
     }
 }
 
@@ -256,23 +312,30 @@ pub fn run(args: &[String]) -> Result<()> {
 // Accounts.
 // ---------------------------------------------------------------------------
 
-fn account_create(client: &AdminClient) -> Result<()> {
-    let body = client.request(reqwest::Method::POST, "/accounts", None)?;
-    println!("account created: {}", field(&body, "account_id"));
+/// `account create [idempotency_key]` — create an account. With a key, a repeat
+/// returns the account that key already created instead of minting another.
+fn account_create(client: &AdminClient, rest: &[&str]) -> Result<()> {
+    let body = rest.first().map(|key| json!({ "idempotency_key": key }));
+    let (status, response) =
+        client.request_with_status(reqwest::Method::POST, "/accounts", body)?;
+    let label = if status == reqwest::StatusCode::CREATED {
+        "account created"
+    } else {
+        "account already created under this idempotency key"
+    };
+    println!("{label}: {}", field(&response, "account_id"));
     Ok(())
 }
 
 fn account_list(client: &AdminClient) -> Result<()> {
-    let body = client.request(reqwest::Method::GET, "/accounts", None)?;
-    render_list(&body, "accounts", |row| {
+    client.list("/accounts", "accounts", usize::MAX, |row| {
         println!(
             "{}  {}  balance={} micros",
             field(row, "account_id"),
             field(row, "status"),
             field(row, "balance_usd_micros"),
         );
-    });
-    Ok(())
+    })
 }
 
 fn account_status_change(client: &AdminClient, rest: &[&str], action: &str) -> Result<()> {
@@ -288,17 +351,20 @@ fn account_status_change(client: &AdminClient, rest: &[&str], action: &str) -> R
     Ok(())
 }
 
+/// `account fund <account_id> <amount_usd_micros> <reason> <ref>` — credit (or debit) an
+/// account. `ref` names the event behind it: a repeat after a lost answer moves nothing.
 fn account_fund(client: &AdminClient, rest: &[&str]) -> Result<()> {
     let account_id = positional_arg(rest, 0, "account_id")?;
     let amount: i64 = positional_arg(rest, 1, "amount_usd_micros")?
         .parse()
         .context("amount_usd_micros must be an integer")?;
     let reason = positional_arg(rest, 2, "reason")?;
+    let reference = positional_arg(rest, 3, "ref")?;
     let path = format!("/accounts/{account_id}/ledger-adjustment");
     let body = client.request(
         reqwest::Method::POST,
         &path,
-        Some(json!({ "amount_usd_micros": amount, "reason": reason })),
+        Some(json!({ "amount_usd_micros": amount, "reason": reason, "ref": reference })),
     )?;
     println!(
         "adjusted account {} by {} micros (applied={})",
@@ -439,23 +505,22 @@ fn key_create(client: &AdminClient, rest: &[&str]) -> Result<()> {
     let body = client.request(reqwest::Method::POST, &path, Some(payload))?;
     println!("key created: {}", field(&body, "key_id"));
     // The API shows the secret once; surface it plainly so the operator can copy it.
-    println!("secret (shown once): {}", field(&body, "secret"));
+    println!("secret (shown once): {}", secret(&body, "secret")?);
     Ok(())
 }
 
 fn key_list(client: &AdminClient, rest: &[&str]) -> Result<()> {
     let account_id = positional_arg(rest, 0, "account_id")?;
     let path = format!("/accounts/{account_id}/keys");
-    let body = client.request(reqwest::Method::GET, &path, None)?;
-    render_list(&body, "keys", |row| {
+    client.list(&path, "keys", usize::MAX, |row| {
         println!(
-            "{}  scopes={}  revoked_at={}",
+            "{}  scopes={}  issued_by={}  revoked_at={}",
             field(row, "key_id"),
             field(row, "scopes"),
+            field(row, "issued_by"),
             field(row, "revoked_at"),
         );
-    });
-    Ok(())
+    })
 }
 
 fn key_revoke(client: &AdminClient, rest: &[&str]) -> Result<()> {
@@ -483,52 +548,64 @@ fn key_relabel(client: &AdminClient, rest: &[&str]) -> Result<()> {
 // Control credentials (root rotation / revocation).
 // ---------------------------------------------------------------------------
 
-/// `credential rotate-root [label]` — rotate the presented root credential.
+/// `credential rotate-root [label]` — mint the successor of the presented root credential.
 ///
-/// Root-gated server-side: the rotation replaces the exact credential the CLI
-/// presents, revoking it and minting its successor in one transaction. The
-/// successor's secret is printed exactly once, with the same care framing the
-/// bootstrap print uses — it is never stored and cannot be recovered. The
-/// high-authority root bearer arrives via the GATEWAY_CONTROL_TOKEN env var or
-/// a stdin pipe, like every credential (there is no argv token source).
+/// Root-gated server-side. The successor's secret is printed exactly once, with the same care
+/// framing the bootstrap print uses — it is never stored and cannot be recovered. The
+/// presented root works on until `credential rotate-root-commit`, so nothing is lost when
+/// this answer is. The high-authority root bearer arrives via the GATEWAY_CONTROL_TOKEN env
+/// var or a stdin pipe, like every credential (there is no argv token source).
 fn credential_rotate_root(client: &AdminClient, rest: &[&str]) -> Result<()> {
     let body = rest.first().map(|label| json!({ "label": label }));
     let response = client.request(reqwest::Method::POST, "/operator/root/rotate", body)?;
-    println!("root credential rotated");
-    println!(
-        "  credential_id          {}",
-        field(&response, "credential_id")
-    );
-    println!(
-        "  revoked_credential_id  {}",
-        field(&response, "revoked_credential_id")
-    );
+    println!("root credential minted; it takes over when you commit the rotation");
+    println!("  credential_id    {}", field(&response, "credential_id"));
+    println!("  takes_over_from  {}", field(&response, "takes_over_from"));
     println!();
     println!("  new operator root secret (shown once, store it now):");
     println!();
-    println!("    {}", field(&response, "secret"));
+    println!("    {}", secret(&response, "secret")?);
     println!();
-    println!("  This secret is not stored and cannot be recovered. The old root and");
-    println!("  every operator/account token minted under it are now revoked; mint");
-    println!("  fresh operator tokens with `gateway admin token mint operator`.");
+    println!("  This secret is not stored and cannot be recovered. The old root still");
+    println!("  works: put the new one wherever the old one is used, then present the NEW");
+    println!("  one to `gateway admin credential rotate-root-commit`, which revokes the");
+    println!("  old root and every operator/account token minted under it.");
+    Ok(())
+}
+
+/// `credential rotate-root-commit` — the presented successor takes over, and the root it
+/// replaces is revoked.
+fn credential_rotate_root_commit(client: &AdminClient) -> Result<()> {
+    let response = client.request(reqwest::Method::POST, "/operator/root/rotate/commit", None)?;
+    if response["committed"] != true {
+        bail!(
+            "nothing was revoked: root {} is not waiting to take over from another one. Either \
+             the rotation is committed already, or this is not the new secret",
+            field(&response, "credential_id")
+        );
+    }
+    println!(
+        "root {} has taken over; {} is revoked with every token minted under it",
+        field(&response, "credential_id"),
+        field(&response, "revoked_credential_id"),
+    );
     Ok(())
 }
 
 /// `credential list` — the operator's control-credential roster (ids and
 /// lifecycle only; secrets are unrecoverable by design).
 fn credential_list(client: &AdminClient) -> Result<()> {
-    let body = client.request(reqwest::Method::GET, "/credentials", None)?;
-    render_list(&body, "credentials", |row| {
+    client.list("/credentials", "credentials", usize::MAX, |row| {
         println!(
-            "{}  {}  label={}  created_at={}  revoked_at={}",
+            "{}  {}  label={}  takes_over_from={}  created_at={}  revoked_at={}",
             field(row, "credential_id"),
             field(row, "kind"),
             field(row, "label"),
+            field(row, "takes_over_from"),
             field(row, "created_at"),
             field(row, "revoked_at"),
         );
-    });
-    Ok(())
+    })
 }
 
 /// `credential revoke <credential_id>` — revoke a control credential. Root-gated
@@ -550,18 +627,19 @@ fn credential_revoke(client: &AdminClient, rest: &[&str]) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 fn wallet_list(client: &AdminClient) -> Result<()> {
-    let body = client.request(reqwest::Method::GET, "/wallets", None)?;
-    render_list(&body, "wallets", |row| {
+    client.list("/wallets", "wallets", usize::MAX, |row| {
         println!(
-            "{}  {}  {}  available={} canonical={}",
+            "{}  {}  {}  available={} canonical={} lovelace={} canonical_lovelace={} split_fees={}",
             field(row, "wallet_id"),
             field(row, "status"),
             field(row, "address"),
             field(row, "available_utxos"),
             field(row, "canonical_utxos"),
+            field(row, "available_lovelace"),
+            field(row, "canonical_lovelace"),
+            field(row, "split_fees_lovelace"),
         );
-    });
-    Ok(())
+    })
 }
 
 /// `wallet operator-balance` — the LIVE on-chain ADA balance per Cardano signing
@@ -570,14 +648,13 @@ fn wallet_list(client: &AdminClient) -> Result<()> {
 /// reports `chain_configured=false`, and an unreachable provider lands as a
 /// per-wallet error while every other wallet's balance still serves.
 fn wallet_operator_balance(client: &AdminClient) -> Result<()> {
-    let body = client.request(reqwest::Method::GET, "/wallets/operator-balance", None)?;
-    println!("chain_configured={}", field(&body, "chain_configured"));
-    for row in body
-        .get("balances")
-        .and_then(|b| b.as_array())
-        .map(|a| a.iter().collect::<Vec<_>>())
-        .unwrap_or_default()
-    {
+    let mut balances = Vec::new();
+    let page = client.each_page("/wallets/operator-balance", |page| {
+        balances.extend(rows(page, "balances").cloned());
+        true
+    })?;
+    println!("chain_configured={}", field(&page, "chain_configured"));
+    for row in &balances {
         match row.get("balance_error").and_then(|e| e.as_str()) {
             Some(err) => println!("{}  balance unavailable: {}", field(row, "wallet_id"), err),
             None => println!(
@@ -680,6 +757,7 @@ fn storage_source(client: &AdminClient, rest: &[&str]) -> Result<()> {
         "register" => storage_source_register(client, tail),
         "grant" => storage_source_grant(client, tail),
         "grant-revoke" => storage_source_grant_revoke(client, tail),
+        "transfer" => storage_source_transfer(client, tail),
         "drain" => storage_source_drain(client, tail),
         other => {
             print_usage();
@@ -691,26 +769,43 @@ fn storage_source(client: &AdminClient, rest: &[&str]) -> Result<()> {
 /// `storage sources` — list the operator's funding sources with their cached credit
 /// diagnostics and a staleness flag.
 fn storage_sources_list(client: &AdminClient) -> Result<()> {
-    let body = client.request(reqwest::Method::GET, "/storage/sources", None)?;
-    render_list(&body, "storage funding sources", |row| {
+    client.list("/storage/sources", "storage funding sources", usize::MAX, |row| {
         println!(
-            "{}  {}  {}  backend={}  winc={}  fundable_bytes={}  stale={}  last_error={}",
+            "{}  {}  {}  backend={}  live_grants={}  unsettled_uploads={}  winc={}  fundable_bytes={}  stale={}  last_error={}",
             field(row, "source_id"),
             field(row, "status"),
             field(row, "arweave_address"),
             field(row, "backend"),
+            field(row, "live_grants"),
+            field(row, "unsettled_uploads"),
             field(row, "winc_balance"),
             field(row, "fundable_bytes"),
             field(row, "stale"),
             field(row, "last_error"),
         );
-    });
+    })
+}
+
+/// `storage source transfer <source_id> <to_source_id>` — let the uploads that draw from one
+/// funding source draw from another: move all its live grants at once. Operator-gated.
+fn storage_source_transfer(client: &AdminClient, rest: &[&str]) -> Result<()> {
+    let source_id = positional_arg(rest, 0, "source_id")?;
+    let to_source_id = positional_arg(rest, 1, "to_source_id")?;
+    let path = format!("/storage/sources/{source_id}/transfer");
+    let body = json!({ "to_source_id": to_source_id });
+    let response = client.request(reqwest::Method::POST, &path, Some(body))?;
+    println!(
+        "source {} -> source {}: {} grants transferred",
+        source_id,
+        to_source_id,
+        field(&response, "grants"),
+    );
     Ok(())
 }
 
 /// `storage source drain <source_id>` — transition a funding source active ->
 /// draining: it takes no new charges while in-flight uploads settle by source id.
-/// Operator-gated (the source's owner). Idempotent.
+/// Refused while it has live grants. Operator-gated (the source's owner). Idempotent.
 fn storage_source_drain(client: &AdminClient, rest: &[&str]) -> Result<()> {
     let source_id = positional_arg(rest, 0, "source_id")?;
     let path = format!("/storage/sources/{source_id}/drain");
@@ -741,12 +836,18 @@ fn storage_source_register(client: &AdminClient, rest: &[&str]) -> Result<()> {
         body["scope_account_id"] = json!(scope_account_id);
     }
     let response = client.request(reqwest::Method::POST, "/storage/sources", Some(body))?;
+    let source_id = field(&response, "source_id");
     println!(
         "source {} registered (created={}) grant {}",
-        field(&response, "source_id"),
+        source_id,
         field(&response, "created"),
         field(&response, "grant_id"),
     );
+    if response["grant_id"].is_null() && !response["serving_source_id"].is_null() {
+        let serving = field(&response, "serving_source_id");
+        println!("uploads still draw from source {serving}; top this one up, then run");
+        println!("gateway admin storage source transfer {serving} {source_id}");
+    }
     Ok(())
 }
 
@@ -791,6 +892,8 @@ fn grant_body(rest: &[&str]) -> Result<Value> {
     if scope == "account" {
         let account_id = positional_arg(rest, 2, "account_id (required for an account scope)")?;
         body["account_id"] = json!(account_id);
+    } else if let Some(extra) = rest.get(2) {
+        bail!("a {scope} scope takes no account_id, got {extra:?}");
     }
     Ok(body)
 }
@@ -870,8 +973,7 @@ fn storage_topup_register(client: &AdminClient, rest: &[&str]) -> Result<()> {
 /// `storage top-ups` — the operator's AR -> credit conversion journal,
 /// newest-first.
 fn storage_topups_list(client: &AdminClient) -> Result<()> {
-    let body = client.request(reqwest::Method::GET, "/storage/top-ups", None)?;
-    render_list(&body, "top-ups", |row| {
+    client.list("/storage/top-ups", "top-ups", usize::MAX, |row| {
         println!(
             "{}  {}  ar={} winston  winc={}  tx={}  created_at={}  last_error={}",
             field(row, "topup_id"),
@@ -882,8 +984,7 @@ fn storage_topups_list(client: &AdminClient) -> Result<()> {
             field(row, "created_at"),
             field(row, "last_error"),
         );
-    });
-    Ok(())
+    })
 }
 
 /// `storage funding` — the cached aggregate funding status across the
@@ -963,8 +1064,7 @@ fn chain_provider_usage(client: &AdminClient, rest: &[&str]) -> Result<()> {
         Some(d) => format!("/chain/provider-usage?days={d}"),
         None => "/chain/provider-usage".to_string(),
     };
-    let body = client.request(reqwest::Method::GET, &path, None)?;
-    render_list(&body, "chain provider usage", |row| {
+    client.list(&path, "chain provider usage", usize::MAX, |row| {
         println!(
             "{}  {}  {}  requests={}  denied={}",
             field(row, "day"),
@@ -973,7 +1073,74 @@ fn chain_provider_usage(client: &AdminClient, rest: &[&str]) -> Result<()> {
             field(row, "request_count"),
             field(row, "denied_count"),
         );
-    });
+    })
+}
+
+/// `storage unsettled` — the uploads that are neither stored nor given up on.
+fn storage_unsettled(client: &AdminClient) -> Result<()> {
+    client.list("/storage/uploads/unsettled", "unsettled uploads", usize::MAX, |row| {
+        println!(
+            "{}  data_item_id={}  account={}  bytes={}  held_usd_micros={}  created={}  sending={}  sends={}  next_send={}  last_error={}",
+            field(row, "attempt_id"),
+            field(row, "data_item_id"),
+            field(row, "account_id"),
+            field(row, "bytes"),
+            field(row, "held_usd_micros"),
+            field(row, "created_at"),
+            field(row, "sending"),
+            field(row, "sends"),
+            field(row, "next_send_at"),
+            field(row, "last_error"),
+        );
+    })
+}
+
+/// `storage close <attempt_id>` — end an unsettled upload and return what was held for it.
+fn storage_close(client: &AdminClient, rest: &[&str]) -> Result<()> {
+    let attempt_id = positional_arg(rest, 0, "attempt_id")?;
+    let path = format!("/storage/uploads/{attempt_id}/close");
+    let body = client.request(reqwest::Method::POST, &path, Some(json!({})))?;
+    println!(
+        "closed {}  returned_usd_micros={}",
+        attempt_id,
+        field(&body, "returned_usd_micros"),
+    );
+    Ok(())
+}
+
+/// `chain stuck` — the transactions that are not getting on chain.
+fn chain_stuck(client: &AdminClient) -> Result<()> {
+    client.list(
+        "/chain/transactions/stuck",
+        "stuck transactions",
+        usize::MAX,
+        |row| {
+            println!(
+                "{}  {}  {}  tx={}  poe={}  wallet={}  created={}  replacement_pending={}",
+                field(row, "attempt_id"),
+                field(row, "kind"),
+                field(row, "status"),
+                field(row, "tx_hash"),
+                field(row, "poe_id"),
+                field(row, "wallet_id"),
+                field(row, "created_at"),
+                field(row, "replacement_pending"),
+            );
+        },
+    )
+}
+
+/// `chain replace <attempt_id>` — publish a stuck transaction's record by another
+/// transaction, of which at most one can land.
+fn chain_replace(client: &AdminClient, rest: &[&str]) -> Result<()> {
+    let attempt_id = positional_arg(rest, 0, "attempt_id")?;
+    let path = format!("/chain/transactions/{attempt_id}/replace");
+    let body = client.request(reqwest::Method::POST, &path, Some(json!({})))?;
+    println!(
+        "a replacement of {} is on its way for {}",
+        attempt_id,
+        field(&body, "poe_id"),
+    );
     Ok(())
 }
 
@@ -1015,10 +1182,21 @@ fn pricing_fx(client: &AdminClient) -> Result<()> {
 
 /// `webhook health` — the per-endpoint delivery-health summary across the operator's
 /// firehose subscriptions, worst-first (a degrading endpoint is visible without
-/// scanning its deliveries). A cached aggregate read; no delivery is attempted.
+/// scanning its deliveries). No delivery is attempted.
 fn webhook_health(client: &AdminClient) -> Result<()> {
-    let body = client.request(reqwest::Method::GET, "/webhooks/health", None)?;
-    render_list(&body, "webhook subscriptions", |row| {
+    let mut endpoints: Vec<Value> = Vec::new();
+    client.each_page("/webhooks/health", |page| {
+        endpoints.extend(rows(page, "data").cloned());
+        true
+    })?;
+    if endpoints.is_empty() {
+        println!("no webhook subscriptions");
+    }
+    let undelivered = |row: &Value| {
+        ["dead_deliveries", "pending_deliveries"].map(|count| row[count].as_i64().unwrap_or(0))
+    };
+    endpoints.sort_by_key(|row| std::cmp::Reverse(undelivered(row)));
+    for row in &endpoints {
         println!(
             "{}  {}  {}  consecutive_failures={}  dead={}  pending={}  last_success_at={}",
             field(row, "endpoint_id"),
@@ -1029,7 +1207,7 @@ fn webhook_health(client: &AdminClient) -> Result<()> {
             field(row, "pending_deliveries"),
             field(row, "last_success_at"),
         );
-    });
+    }
     Ok(())
 }
 
@@ -1049,15 +1227,14 @@ fn webhook_create(client: &AdminClient, rest: &[&str]) -> Result<()> {
     let response = client.request(reqwest::Method::POST, "/webhooks", Some(payload))?;
     println!("webhook created: {}", field(&response, "id"));
     // The API shows the signing secret once; surface it plainly so the operator can copy it.
-    println!("secret (shown once): {}", field(&response, "secret"));
+    println!("secret (shown once): {}", secret(&response, "secret")?);
     Ok(())
 }
 
 /// `webhook list` — the operator's firehose subscriptions (fingerprint only, never
 /// the secret), newest first.
 fn webhook_list(client: &AdminClient) -> Result<()> {
-    let body = client.request(reqwest::Method::GET, "/webhooks", None)?;
-    render_list(&body, "webhooks", |row| {
+    client.list("/webhooks", "webhooks", usize::MAX, |row| {
         println!(
             "{}  {}  {}  events={}  secret_fp={}  label={}",
             field(row, "id"),
@@ -1067,8 +1244,7 @@ fn webhook_list(client: &AdminClient) -> Result<()> {
             field(row, "secret_fp"),
             field(row, "label"),
         );
-    });
-    Ok(())
+    })
 }
 
 /// `webhook get <id>` — read one firehose subscription.
@@ -1146,7 +1322,7 @@ fn webhook_rotate_secret(client: &AdminClient, rest: &[&str]) -> Result<()> {
     println!("  secret_next_fp  {}", field(&body, "secret_next_fp"));
     println!(
         "  successor secret (shown once): {}",
-        field(&body, "secret_next"),
+        secret(&body, "secret_next")?,
     );
     println!();
     println!("  Roll receivers onto the successor, then close the window with");
@@ -1172,17 +1348,10 @@ fn webhook_rotate_secret_commit(client: &AdminClient, rest: &[&str]) -> Result<(
 /// view), newest first: what is in flight and what was dropped after exhausting attempts.
 fn webhook_deliveries(client: &AdminClient, rest: &[&str]) -> Result<()> {
     let id = positional_arg(rest, 0, "id")?;
-    let limit: Option<i64> = rest
-        .get(1)
-        .map(|s| s.parse())
-        .transpose()
-        .context("limit must be an integer")?;
-    let path = match limit {
-        Some(n) => format!("/webhooks/{id}/deliveries?limit={n}"),
-        None => format!("/webhooks/{id}/deliveries"),
-    };
-    let body = client.request(reqwest::Method::GET, &path, None)?;
-    render_list(&body, "deliveries", |row| {
+    let limit = rest.get(1).map_or(Ok(usize::MAX), |s| s.parse());
+    let limit = limit.context("limit must be an integer")?;
+    let path = format!("/webhooks/{id}/deliveries");
+    client.list(&path, "deliveries", limit, |row| {
         println!(
             "{}  {}  {}  attempts={}/{}  next={}  last_status={}  last_error={}",
             field(row, "id"),
@@ -1194,8 +1363,7 @@ fn webhook_deliveries(client: &AdminClient, rest: &[&str]) -> Result<()> {
             field(row, "last_status"),
             field(row, "last_error"),
         );
-    });
-    Ok(())
+    })
 }
 
 /// `webhook delivery-retry <id> <delivery_id>` — redrive a failed (dead-lettered)
@@ -1247,7 +1415,7 @@ fn token_mint(client: &AdminClient, rest: &[&str]) -> Result<()> {
     match kind {
         "operator" => {
             let body = client.request(reqwest::Method::POST, "/operator/token", None)?;
-            println!("operator token (shown once): {}", field(&body, "token"));
+            println!("operator token (shown once): {}", secret(&body, "token")?);
             println!("expires_at: {}", field(&body, "expires_at"));
         }
         "account" => {
@@ -1262,7 +1430,7 @@ fn token_mint(client: &AdminClient, rest: &[&str]) -> Result<()> {
                 &path,
                 Some(json!({ "scopes": scopes })),
             )?;
-            println!("account token (shown once): {}", field(&body, "token"));
+            println!("account token (shown once): {}", secret(&body, "token")?);
             println!("expires_at: {}", field(&body, "expires_at"));
         }
         other => bail!("token mint kind must be operator or account, got {other}"),
@@ -1273,8 +1441,7 @@ fn token_mint(client: &AdminClient, rest: &[&str]) -> Result<()> {
 /// `token list` — the operator's access-token roster (ids and lifecycle only;
 /// secrets are unrecoverable by design).
 fn token_list(client: &AdminClient) -> Result<()> {
-    let body = client.request(reqwest::Method::GET, "/tokens", None)?;
-    render_list(&body, "tokens", |row| {
+    client.list("/tokens", "tokens", usize::MAX, |row| {
         println!(
             "{}  account_id={}  scopes={}  expires_at={}  revoked_at={}",
             field(row, "token_id"),
@@ -1283,8 +1450,7 @@ fn token_list(client: &AdminClient) -> Result<()> {
             field(row, "expires_at"),
             field(row, "revoked_at"),
         );
-    });
-    Ok(())
+    })
 }
 
 /// `token revoke <token_id>` — revoke one access token: the targeted kill switch
@@ -1303,55 +1469,31 @@ fn token_revoke(client: &AdminClient, rest: &[&str]) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 fn audit_tail(client: &AdminClient, rest: &[&str]) -> Result<()> {
-    let limit = rest
-        .first()
-        .map(|s| s.parse::<i64>())
-        .transpose()
-        .context("limit must be an integer")?
-        .unwrap_or(20);
-    let path = format!("/audit?limit={limit}");
-    let body = client.request(reqwest::Method::GET, &path, None)?;
-    render_list(&body, "audit entries", |row| {
+    let limit = rest.first().map_or(Ok(20), |s| s.parse());
+    let limit = limit.context("limit must be an integer")?;
+    client.list("/audit", "audit entries", limit, |row| {
         println!(
-            "{}  {}  {} {}  by {}",
+            "{}  {}  {} {}  by {} with {}",
             field(row, "occurred_at"),
             field(row, "action"),
             field(row, "target_type"),
             field(row, "target_id"),
             field(row, "actor_kind"),
+            field(row, "credential_id"),
         );
-    });
-    Ok(())
+    })
 }
 
 // ---------------------------------------------------------------------------
 // Rendering helpers.
 // ---------------------------------------------------------------------------
 
-/// The `data` array of a list envelope, or an empty slice.
-fn list_rows(body: &Value) -> Vec<&Value> {
-    body.get("data")
-        .and_then(|d| d.as_array())
-        .map(|a| a.iter().collect())
-        .unwrap_or_default()
-}
-
-/// Render a list envelope: each row through `render`, or a one-line `no <things>`
-/// notice to stdout when the list is empty.
-///
-/// Every list command routes through this, so an empty result is never a silent
-/// blank: an operator can tell "nothing here" apart from a command that produced no
-/// output at all (or one whose output scrolled off), without second-guessing
-/// whether the call even ran.
-fn render_list(body: &Value, empty_label: &str, mut render: impl FnMut(&Value)) {
-    let rows = list_rows(body);
-    if rows.is_empty() {
-        println!("no {empty_label}");
-        return;
-    }
-    for row in rows {
-        render(row);
-    }
+/// The rows of a page.
+fn rows<'a>(page: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
+    page.get(key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
 }
 
 /// Render a JSON field as a compact display string. An object/array renders as its
@@ -1365,6 +1507,15 @@ fn field(value: &Value, key: &str) -> String {
 }
 
 /// A required positional argument at `index`, or an error naming what is missing.
+/// A secret an answer carries. It is shown once, so an answer without it is a failure to
+/// report, though the request was carried out.
+fn secret<'a>(answer: &'a Value, key: &str) -> Result<&'a str> {
+    let secret = answer.get(key).and_then(Value::as_str);
+    secret.filter(|secret| !secret.is_empty()).with_context(|| {
+        format!("the request was carried out, but its answer has no {key}: issue another one")
+    })
+}
+
 fn positional_arg<'a>(rest: &[&'a str], index: usize, name: &str) -> Result<&'a str> {
     rest.get(index)
         .copied()
@@ -1372,65 +1523,100 @@ fn positional_arg<'a>(rest: &[&'a str], index: usize, name: &str) -> Result<&'a 
 }
 
 /// Print the admin command usage to stderr.
+/// The commands and their arguments: what `usage` prints, and what an invocation is held to.
+const COMMANDS: &[&str] = &[
+    "account create [idempotency_key]",
+    "account list",
+    "account disable <account_id>",
+    "account enable <account_id>",
+    "account fund <account_id> <amount_usd_micros> <reason> <ref>",
+    "account clamp-debit <account_id> <amount_usd_micros> <reason> <ref>",
+    "account usage <account_id>",
+    "account margin set <account_id> <margin_pct>",
+    "account margin unset <account_id>",
+    "key create <account_id> <scopes,csv> [rate_limit_per_min]",
+    "key list <account_id>",
+    "key revoke <account_id> <key_id>",
+    "key relabel <account_id> <key_id> [label]",
+    "credential rotate-root [label]",
+    "credential rotate-root-commit",
+    "credential list",
+    "credential revoke <credential_id>",
+    "wallet list",
+    "wallet operator-balance",
+    "wallet drain <wallet_id>",
+    "wallet reactivate <wallet_id>",
+    "wallet register <label> <address> <network> [scope] [scope_account_id]",
+    "wallet grant <wallet_id> <service|operator|account> [account_id]",
+    "wallet grant-revoke <wallet_id> <grant_id>",
+    "storage source register <label> <backend> <address> [scope] [scope_account_id]",
+    "storage source grant <source_id> <service|operator|account> [account_id]",
+    "storage source grant-revoke <source_id> <grant_id>",
+    "storage source transfer <source_id> <to_source_id>",
+    "storage source drain <source_id>",
+    "storage sources",
+    "storage top-up <ar_amount_winston> <idempotency_key> [funding_source_id]",
+    "storage top-up-register <topup_id>",
+    "storage top-ups",
+    "storage funding",
+    "storage operator-balance",
+    "storage unsettled",
+    "storage close <attempt_id>",
+    "chain provider-usage [days]",
+    "chain stuck",
+    "chain replace <attempt_id>",
+    "pricing fx",
+    "webhook health",
+    "webhook create <url> [events,csv] [label]",
+    "webhook list",
+    "webhook get <id>",
+    "webhook update <id> <status|events|url|label> <value>",
+    "webhook delete <id>",
+    "webhook rotate-secret <id>",
+    "webhook rotate-secret-commit <id>",
+    "webhook deliveries <id> [limit]",
+    "webhook delivery-retry <id> <delivery_id>",
+    "token mint operator",
+    "token mint account <account_id> [scopes,csv]",
+    "token list",
+    "token revoke <token_id>",
+    "audit tail [limit]",
+];
+
+/// Refuse arguments the command does not take. A mistyped flag or a value too many would
+/// otherwise be dropped, and the command carried out as if it had not been given.
+fn check_arguments(given: &[String]) -> Result<()> {
+    let is_word = |part: &&str| !part.starts_with(['<', '[']);
+    let command = COMMANDS.iter().find(|command| {
+        let mut given = given.iter();
+        command
+            .split(' ')
+            .take_while(is_word)
+            .all(|word| given.next().is_some_and(|given| given == word))
+    });
+    let Some(command) = command else {
+        print_usage();
+        bail!("unknown admin command: {}", given.join(" "));
+    };
+    match given.get(command.split(' ').count()) {
+        Some(extra) => bail!("unexpected argument {extra:?}; usage: {command}"),
+        None => Ok(()),
+    }
+}
+
 fn print_usage() {
     eprintln!("usage: gateway admin <group> <action> [args] [--url URL] [--token-stdin]");
-    eprintln!("  account create");
-    eprintln!("  account list");
-    eprintln!("  account disable <account_id>");
-    eprintln!("  account enable <account_id>");
-    eprintln!("  account fund <account_id> <amount_usd_micros> <reason>");
-    eprintln!("  account clamp-debit <account_id> <amount_usd_micros> <reason> <ref>");
-    eprintln!("  account usage <account_id>");
-    eprintln!("  account margin set <account_id> <margin_pct>");
-    eprintln!("  account margin unset <account_id>");
-    eprintln!("  key create <account_id> <scopes,csv> [rate_limit_per_min]");
-    eprintln!("  key list <account_id>");
-    eprintln!("  key revoke <account_id> <key_id>");
-    eprintln!("  key relabel <account_id> <key_id> [label]");
-    eprintln!("  credential rotate-root [label]");
-    eprintln!("  credential list");
-    eprintln!("  credential revoke <credential_id>");
-    eprintln!("  wallet list");
-    eprintln!("  wallet operator-balance");
-    eprintln!("  wallet drain <wallet_id>");
-    eprintln!("  wallet reactivate <wallet_id>");
-    eprintln!("  wallet register <label> <address> <network> [scope] [scope_account_id]");
-    eprintln!("  wallet grant <wallet_id> <service|operator|account> [account_id]");
-    eprintln!("  wallet grant-revoke <wallet_id> <grant_id>");
-    eprintln!("  storage source register <label> <backend> <address> [scope] [scope_account_id]");
-    eprintln!("  storage source grant <source_id> <service|operator|account> [account_id]");
-    eprintln!("  storage source grant-revoke <source_id> <grant_id>");
-    eprintln!("  storage source drain <source_id>");
-    eprintln!("  storage sources");
-    eprintln!("  storage top-up <ar_amount_winston> <idempotency_key> [funding_source_id]");
-    eprintln!("  storage top-up-register <topup_id>");
-    eprintln!("  storage top-ups");
-    eprintln!("  storage funding");
-    eprintln!("  storage operator-balance");
-    eprintln!("  chain provider-usage [days]");
-    eprintln!("  pricing fx");
-    eprintln!("  webhook health");
-    eprintln!("  webhook create <url> [events,csv] [label]");
-    eprintln!("  webhook list");
-    eprintln!("  webhook get <id>");
-    eprintln!("  webhook update <id> <status|events|url|label> <value>");
-    eprintln!("  webhook delete <id>");
-    eprintln!("  webhook rotate-secret <id>");
-    eprintln!("  webhook rotate-secret-commit <id>");
-    eprintln!("  webhook deliveries <id> [limit]");
-    eprintln!("  webhook delivery-retry <id> <delivery_id>");
-    eprintln!("  token mint operator");
-    eprintln!("  token mint account <account_id> [scopes,csv]");
-    eprintln!("  token list");
-    eprintln!("  token revoke <token_id>");
-    eprintln!("  audit tail [limit]");
+    for command in COMMANDS {
+        eprintln!("  {command}");
+    }
     eprintln!();
     eprintln!("credential: the bearer is sourced as {CONTROL_TOKEN_ENV} (recommended), then");
     eprintln!("      --token-stdin (read from a pipe). Both keep the credential off argv,");
     eprintln!("      so it never leaks into shell history or process listings (`ps aux`);");
     eprintln!("      an argv --token flag no longer exists. `wallet register`, `storage");
     eprintln!("      source register`, `credential rotate-root`, and `credential revoke`");
-    eprintln!("      require the high-authority operator root credential.");
+    eprintln!("      require the high-authority operator root credential; `credential");
+    eprintln!("      rotate-root-commit` requires the one that `rotate-root` printed.");
     eprintln!();
     eprintln!("storage top-up: the idempotency key is REQUIRED — the conversion is an");
     eprintln!("      irreversible fund movement, so a retry with the SAME key replays the");
@@ -1503,6 +1689,45 @@ mod tests {
     }
 
     #[test]
+    fn an_argument_the_command_does_not_take_is_refused() {
+        let check = |line: &str| {
+            let args: Vec<String> = line.split(' ').map(String::from).collect();
+            split_flags(&args).and_then(|(given, _)| check_arguments(&given))
+        };
+        for line in [
+            "account list",
+            "account fund id 5 gift",
+            "account fund id 5 gift ref",
+            "token mint account id a,b",
+            "storage source register label turbo address",
+        ] {
+            check(line).unwrap_or_else(|e| panic!("{line}: {e}"));
+        }
+        for line in [
+            "account list extra",
+            "account fund id 5 gift ref extra",
+            "account list --limit",
+            "token mint operator id",
+            "account margin",
+            "nothing",
+        ] {
+            assert!(check(line).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn an_answer_without_its_secret_is_a_failure() {
+        assert_eq!(secret(&json!({ "secret": "s" }), "secret").unwrap(), "s");
+        for answer in [
+            json!({}),
+            json!({ "secret": null }),
+            json!({ "secret": "" }),
+        ] {
+            assert!(secret(&answer, "secret").is_err(), "{answer}");
+        }
+    }
+
+    #[test]
     fn positional_arg_reports_a_missing_argument() {
         let rest = ["a"];
         assert_eq!(positional_arg(&rest, 0, "first").unwrap(), "a");
@@ -1524,6 +1749,9 @@ mod tests {
         let body = grant_body(&rest).expect("an operator grant needs no account id");
         assert_eq!(body["scope"], json!("operator"));
         assert!(body.get("account_id").is_none());
+
+        // An account that is named is not dropped: the grant would be wider than was meant.
+        assert!(grant_body(&["wallet-id", "operator", "acc-123"]).is_err());
     }
 
     #[test]

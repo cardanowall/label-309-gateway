@@ -31,7 +31,7 @@ use pallas_txbuilder::{
 use crate::fee::{linear_fee, min_ada_for_output};
 use crate::metadata;
 use crate::selection::{cover, prioritise, total_lovelace, Candidate};
-use crate::types::{BuildError, BuildRequest, BuiltPoeTx, Validity};
+use crate::types::{BuildError, BuildRequest, BuiltPoeTx, ProtocolParams, Validity};
 
 /// An Ed25519 signing key used to witness the transaction body.
 ///
@@ -63,6 +63,26 @@ impl SigningKey {
     }
 }
 
+/// Refuse a record whose length alone rules out any transaction.
+///
+/// The transaction carries every record byte, so a record longer than
+/// `max_tx_size` cannot fit however the rest is assembled. Encoding costs memory
+/// proportional to the record: [`build_poe_tx`] applies this before it encodes,
+/// and a caller that creates a record of a requested length applies it first.
+pub fn ensure_record_can_fit(
+    record_len: usize,
+    protocol: &ProtocolParams,
+) -> Result<(), BuildError> {
+    let size = u64::try_from(record_len).unwrap_or(u64::MAX);
+    if size > protocol.max_tx_size {
+        return Err(BuildError::TxTooLarge {
+            size,
+            max: protocol.max_tx_size,
+        });
+    }
+    Ok(())
+}
+
 /// Build a Proof-of-Existence transaction from a request.
 ///
 /// Returns the assembled, unsigned [`BuiltPoeTx`] on success, or a
@@ -70,6 +90,7 @@ impl SigningKey {
 /// (insufficient funds, oversized transaction, malformed address or UTxO hash,
 /// or network mismatch).
 pub fn build_poe_tx(request: &BuildRequest) -> Result<BuiltPoeTx, BuildError> {
+    ensure_record_can_fit(request.record_bytes.len(), &request.protocol)?;
     let address = parse_change_address(request)?;
     let candidates = decode_candidates(request)?;
     if candidates.is_empty() && request.must_spend.is_empty() {

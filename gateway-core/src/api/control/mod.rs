@@ -39,6 +39,10 @@ pub mod queries;
 pub mod routes;
 pub mod state;
 
+use axum::middleware::from_fn_with_state;
+
+use crate::api::middleware::answer::{as_problem, in_time, Answers};
+
 pub use routes::SERVED_CONTROL_ROUTES;
 pub use state::{
     ControlChain, ControlConfig, ControlFundingKey, ControlState, ControlStorage, ControlWalletKey,
@@ -60,5 +64,12 @@ pub const OPENAPI_CONTROL_JSON: &str = include_str!("assets/openapi-control.json
 /// [`routes::build`] declares every route as a bare suffix; this factory is the
 /// single place the `/control/v1` version segment is applied, via one `nest`.
 pub fn router(state: ControlState) -> axum::Router {
-    axum::Router::new().nest("/control/v1", routes::build(state))
+    let answers = Answers::new(
+        &state.config.problem_type_base,
+        state.config.request_timeout,
+    );
+    let routes = routes::build(state)
+        .layer(from_fn_with_state(answers.clone(), in_time))
+        .layer(from_fn_with_state(answers, as_problem));
+    axum::Router::new().nest("/control/v1", routes)
 }

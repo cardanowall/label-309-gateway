@@ -18,10 +18,13 @@
 //! The handlers project engine state onto JSON list/object envelopes and surface
 //! errors as the same RFC 7807 problems the data plane uses.
 
-use axum::extract::{Path, Query, State};
+use axum::body::Bytes;
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request, State};
+use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -30,8 +33,9 @@ use uuid::Uuid;
 
 use crate::api::control::audit::{self, ActorKind, AuditEntry, AuditQuery};
 use crate::api::control::credential::{
-    mint_account_token, mint_operator_token, revoke_access_token, revoke_credential,
-    rotate_root_credential, AccountTokenMint, CredentialRevocation, RootRotation,
+    commit_root_rotation, mint_account_token, mint_operator_token, revoke_access_token,
+    revoke_credential, rotate_root_credential, AccountTokenMint, CredentialRevocation,
+    RootRotation,
 };
 use crate::api::control::guard::{
     authorize_account_scope, authorize_operator, authorize_root, enforce_grantable, new_trace_id,
@@ -42,106 +46,107 @@ use crate::api::control::ledger_adjust::{
 };
 use crate::api::control::principal::Principal;
 use crate::api::control::queries;
-use crate::api::control::state::{
-    ControlState, ControlStorage, DefaultStorageScope, DefaultWalletScope,
-};
+use crate::api::control::state::{ControlState, ControlStorage};
 use crate::api::control::{keys, ControlConfig};
+use crate::api::middleware::scope::{self, SCOPE_ACCOUNT_READ, SCOPE_KEYS_MANAGE};
 use crate::api::problem::Problem;
 use crate::api::state::WebhookState;
-use crate::api::wire::is_wire_event_name;
+use crate::api::webhook_wire;
+use crate::chain::replace::{list_stuck, replace_stuck_in_tx, ReplaceOutcome, StuckTransaction};
 use crate::ledger::account::{
     account_belongs_to_operator, create_account, disable_account, enable_account, ScopedChange,
     ScopedTransition,
 };
 use crate::ledger::journal::InsertOutcome;
+use crate::page::{Listed, Page};
 use crate::pricing::margin_override::{
     clear_margin_override, set_margin_override, MarginOverrideOutcome,
 };
 use crate::storage::{
-    authorize_owner_topup, begin_draining_source, execute_topup,
-    issue_grant as issue_storage_grant, list_operator_topups, list_sources, register_source,
-    register_topup, revoke_grant as revoke_storage_grant, ArweaveNodeClient,
+    advance_topup, authorize_owner_topup, begin_draining_source, close_unsettled,
+    issue_grant as issue_storage_grant, list_all_sources, list_operator_topups, list_sources,
+    list_unsettled, load_topup_for_operator, register_source, revoke_grant as revoke_storage_grant,
+    start_topup, transfer_grants, ArweaveNodeClient, CloseOutcome, DrainOutcome,
     IssueOutcome as StorageIssueOutcome, RegisterSourceOutcome,
-    RevokeOutcome as StorageRevokeOutcome, SourceSummary, StorageGrantScope, TopUpRecord,
-    TurboPaymentClient, TurboWincProvider, WincBalanceProvider,
+    RevokeOutcome as StorageRevokeOutcome, SourceStatus, SourceSummary, StorageGrantScope,
+    TopUpRecord, TopUpStart, TransferOutcome, TurboPaymentClient, TurboWincProvider,
+    UnsettledUpload, WincBalanceProvider,
 };
 use crate::wallet::config::Network;
 use crate::wallet::grant::{issue_grant, revoke_grant, GrantScope, IssueOutcome, RevokeOutcome};
 use crate::wallet::operator::{
-    address_network_id, begin_draining, reactivate, register_wallet_and_grant,
-    RegisterAndGrantOutcome,
+    begin_draining, reactivate, register_wallet_and_grant, RegisterAndGrantOutcome,
 };
-use crate::wallet::utxo::{KoiosUtxoSource, UtxoSource};
+use crate::wallet::utxo::KoiosUtxoSource;
 use crate::webhook::registration::{
-    self, CreatedEndpoint, DeliveryView, EndpointChange, EndpointPatch, EndpointScope,
-    EndpointStatus, EndpointView, NewEndpoint, RedriveOutcome, RotatedSecret,
+    self, DeliveryState, EndpointChange, EndpointScope, RedriveOutcome,
 };
 
-use cardanowall::verifier::fetch::{assert_webhook_url_safe, WebhookUrlUnsafeError};
-
-/// The set of route templates the control router serves, as `(method, path)`
-/// pairs, written as BARE suffixes (no version prefix — the router nests them
-/// under `/control/v1`). The in-code inventory the control route-coverage test
-/// cross-checks against the served control OpenAPI document (whose paths are
-/// likewise bare, with the version carried by `servers`), in both directions.
-pub const SERVED_CONTROL_ROUTES: &[(&str, &str)] = &[
-    ("get", "/openapi.json"),
-    ("get", "/docs"),
-    ("get", "/docs/scalar.js"),
-    ("post", "/operator/token"),
-    ("post", "/operator/root/rotate"),
-    ("get", "/credentials"),
-    ("post", "/credentials/{credential_id}/revoke"),
-    ("get", "/tokens"),
-    ("post", "/tokens/{token_id}/revoke"),
-    ("post", "/accounts"),
-    ("get", "/accounts"),
-    ("post", "/accounts/{account_id}/disable"),
-    ("post", "/accounts/{account_id}/enable"),
-    ("get", "/accounts/{account_id}/usage"),
-    ("post", "/accounts/{account_id}/ledger-adjustment"),
-    ("post", "/accounts/{account_id}/ledger-clamp-debit"),
-    ("put", "/accounts/{account_id}/margin"),
-    ("delete", "/accounts/{account_id}/margin"),
-    ("post", "/accounts/{account_id}/token"),
-    ("post", "/accounts/{account_id}/keys"),
-    ("get", "/accounts/{account_id}/keys"),
-    ("post", "/accounts/{account_id}/keys/{key_id}/revoke"),
-    ("post", "/accounts/{account_id}/keys/{key_id}/relabel"),
-    ("post", "/wallets"),
-    ("get", "/wallets"),
-    ("get", "/wallets/operator-balance"),
-    ("post", "/wallets/{wallet_id}/drain"),
-    ("post", "/wallets/{wallet_id}/reactivate"),
-    ("post", "/wallets/{wallet_id}/grants"),
-    ("post", "/wallets/{wallet_id}/grants/{grant_id}/revoke"),
-    ("post", "/storage/sources"),
-    ("get", "/storage/sources"),
-    ("post", "/storage/sources/{source_id}/drain"),
-    ("post", "/storage/sources/{source_id}/grants"),
-    (
-        "post",
-        "/storage/sources/{source_id}/grants/{grant_id}/revoke",
-    ),
-    ("get", "/storage/funding"),
-    ("get", "/storage/operator-balance"),
-    ("post", "/storage/top-up"),
-    ("get", "/storage/top-ups"),
-    ("post", "/storage/top-ups/{topup_id}/register"),
-    ("get", "/chain/provider-usage"),
-    ("get", "/pricing/fx"),
-    ("get", "/webhooks/health"),
-    ("post", "/webhooks"),
-    ("get", "/webhooks"),
-    ("get", "/webhooks/{id}"),
-    ("patch", "/webhooks/{id}"),
-    ("delete", "/webhooks/{id}"),
-    ("post", "/webhooks/{id}/rotate-secret"),
-    ("post", "/webhooks/{id}/rotate-secret/commit"),
-    ("get", "/webhooks/{id}/deliveries"),
-    ("post", "/webhooks/{id}/deliveries/{delivery_id}/retry"),
-    ("get", "/audit"),
-];
+routes! {
+    /// The routes of the control plane, as `(method, path)` pairs with bare paths: the
+    /// version prefix is applied once, by the caller ([`crate::api::control::router`]).
+    pub const SERVED_CONTROL_ROUTES, fn served() -> Router<ControlState>;
+    get "/openapi.json" => control_openapi;
+    get "/docs" => control_docs;
+    get "/docs/scalar.js" => control_docs_scalar_js;
+    post "/operator/token" => operator_token;
+    post "/operator/root/rotate" => rotate_root_route;
+    post "/operator/root/rotate/commit" => commit_root_rotation_route;
+    get "/credentials" => list_credentials_route;
+    post "/credentials/{credential_id}/revoke" => revoke_credential_route;
+    get "/scopes" => list_scopes_route;
+    get "/tokens" => list_tokens_route;
+    post "/tokens/{token_id}/revoke" => revoke_token_route;
+    post "/accounts" => create_account_route;
+    get "/accounts" => list_accounts_route;
+    post "/accounts/{account_id}/disable" => disable_account_route;
+    post "/accounts/{account_id}/enable" => enable_account_route;
+    get "/accounts/{account_id}/usage" => account_usage_route;
+    post "/accounts/{account_id}/ledger-adjustment" => ledger_adjustment_route;
+    post "/accounts/{account_id}/ledger-clamp-debit" => ledger_clamp_debit_route;
+    put "/accounts/{account_id}/margin" => set_margin_route;
+    delete "/accounts/{account_id}/margin" => clear_margin_route;
+    post "/accounts/{account_id}/token" => account_token_route;
+    post "/accounts/{account_id}/keys" => create_key_route;
+    get "/accounts/{account_id}/keys" => list_keys_route;
+    post "/accounts/{account_id}/keys/{key_id}/revoke" => revoke_key_route;
+    post "/accounts/{account_id}/keys/{key_id}/relabel" => relabel_key_route;
+    post "/wallets" => register_wallet_route;
+    get "/wallets" => list_wallets_route;
+    get "/wallets/operator-balance" => wallet_operator_balance_route;
+    post "/wallets/{wallet_id}/drain" => drain_wallet_route;
+    post "/wallets/{wallet_id}/reactivate" => reactivate_wallet_route;
+    post "/wallets/{wallet_id}/grants" => issue_grant_route;
+    post "/wallets/{wallet_id}/grants/{grant_id}/revoke" => revoke_grant_route;
+    post "/storage/sources" => register_source_route;
+    get "/storage/sources" => list_sources_route;
+    post "/storage/sources/{source_id}/drain" => drain_source_route;
+    post "/storage/sources/{source_id}/transfer" => transfer_source_route;
+    post "/storage/sources/{source_id}/grants" => issue_source_grant_route;
+    post "/storage/sources/{source_id}/grants/{grant_id}/revoke" => revoke_source_grant_route;
+    get "/storage/funding" => storage_funding_route;
+    get "/storage/operator-balance" => storage_operator_balance_route;
+    post "/storage/top-up" => storage_topup_route;
+    get "/storage/top-ups" => list_storage_topups_route;
+    post "/storage/top-ups/{topup_id}/register" => register_storage_topup_route;
+    get "/storage/uploads/unsettled" => list_unsettled_uploads_route;
+    post "/storage/uploads/{attempt_id}/close" => close_upload_route;
+    get "/chain/provider-usage" => chain_provider_usage_route;
+    get "/chain/transactions/stuck" => list_stuck_transactions_route;
+    post "/chain/transactions/{attempt_id}/replace" => replace_transaction_route;
+    get "/pricing/fx" => pricing_fx_route;
+    get "/webhooks/health" => webhook_health_route;
+    post "/webhooks" => create_webhook_route;
+    get "/webhooks" => list_webhooks_route;
+    get "/webhooks/{id}" => get_webhook_route;
+    patch "/webhooks/{id}" => patch_webhook_route;
+    delete "/webhooks/{id}" => delete_webhook_route;
+    post "/webhooks/{id}/rotate-secret" => rotate_webhook_secret_route;
+    post "/webhooks/{id}/rotate-secret/commit" => commit_webhook_rotation_route;
+    get "/webhooks/{id}/deliveries" => webhook_deliveries_route;
+    post "/webhooks/{id}/deliveries/{delivery_id}/retry" => retry_webhook_delivery_route;
+    get "/audit" => list_audit_route;
+}
 
 /// The default page size for a control list endpoint.
 const DEFAULT_LIST_LIMIT: i64 = 100;
@@ -154,144 +159,25 @@ const MAX_LIST_LIMIT: i64 = 500;
 /// the public Koios tier into rate-limiting.
 const WALLET_BALANCE_READ_CONCURRENCY: usize = 8;
 
-/// Overall wall-clock budget for the wallet-balance route's live reads. Bounds the
-/// worst case — a full roster (`MAX_LIST_LIMIT` wallets) during a Koios outage,
-/// each read able to stall up to the client timeout — so the admin refresh returns
-/// promptly with the unread wallets marked rather than hanging for minutes.
-const WALLET_BALANCE_READ_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
-
 /// Build the control-plane router over a resolved [`ControlState`].
-///
-/// Every route is declared with a bare suffix; the version segment is applied by
-/// the caller ([`crate::api::control::router`]) via a single
-/// `nest("/control/v1", …)`.
 pub fn build(state: ControlState) -> Router {
-    Router::new()
-        .route("/openapi.json", get(control_openapi))
-        .route("/docs", get(control_docs))
-        .route("/docs/scalar.js", get(control_docs_scalar_js))
-        .route("/operator/token", post(operator_token))
-        .route("/operator/root/rotate", post(rotate_root_route))
-        .route("/credentials", get(list_credentials_route))
-        .route(
-            "/credentials/{credential_id}/revoke",
-            post(revoke_credential_route),
-        )
-        .route("/tokens", get(list_tokens_route))
-        .route("/tokens/{token_id}/revoke", post(revoke_token_route))
-        .route(
-            "/accounts",
-            post(create_account_route).get(list_accounts_route),
-        )
-        .route(
-            "/accounts/{account_id}/disable",
-            post(disable_account_route),
-        )
-        .route("/accounts/{account_id}/enable", post(enable_account_route))
-        .route("/accounts/{account_id}/usage", get(account_usage_route))
-        .route(
-            "/accounts/{account_id}/ledger-adjustment",
-            post(ledger_adjustment_route),
-        )
-        .route(
-            "/accounts/{account_id}/ledger-clamp-debit",
-            post(ledger_clamp_debit_route),
-        )
-        .route(
-            "/accounts/{account_id}/margin",
-            put(set_margin_route).delete(clear_margin_route),
-        )
-        .route("/accounts/{account_id}/token", post(account_token_route))
-        .route(
-            "/accounts/{account_id}/keys",
-            post(create_key_route).get(list_keys_route),
-        )
-        .route(
-            "/accounts/{account_id}/keys/{key_id}/revoke",
-            post(revoke_key_route),
-        )
-        .route(
-            "/accounts/{account_id}/keys/{key_id}/relabel",
-            post(relabel_key_route),
-        )
-        .route(
-            "/wallets",
-            post(register_wallet_route).get(list_wallets_route),
-        )
-        .route(
-            "/wallets/operator-balance",
-            get(wallet_operator_balance_route),
-        )
-        .route("/wallets/{wallet_id}/drain", post(drain_wallet_route))
-        .route(
-            "/wallets/{wallet_id}/reactivate",
-            post(reactivate_wallet_route),
-        )
-        .route("/wallets/{wallet_id}/grants", post(issue_grant_route))
-        .route(
-            "/wallets/{wallet_id}/grants/{grant_id}/revoke",
-            post(revoke_grant_route),
-        )
-        .route(
-            "/storage/sources",
-            post(register_source_route).get(list_sources_route),
-        )
-        .route(
-            "/storage/sources/{source_id}/drain",
-            post(drain_source_route),
-        )
-        .route(
-            "/storage/sources/{source_id}/grants",
-            post(issue_source_grant_route),
-        )
-        .route(
-            "/storage/sources/{source_id}/grants/{grant_id}/revoke",
-            post(revoke_source_grant_route),
-        )
-        .route("/storage/funding", get(storage_funding_route))
-        .route(
-            "/storage/operator-balance",
-            get(storage_operator_balance_route),
-        )
-        .route("/storage/top-up", post(storage_topup_route))
-        .route("/storage/top-ups", get(list_storage_topups_route))
-        .route(
-            "/storage/top-ups/{topup_id}/register",
-            post(register_storage_topup_route),
-        )
-        .route("/chain/provider-usage", get(chain_provider_usage_route))
-        .route("/pricing/fx", get(pricing_fx_route))
-        .route("/webhooks/health", get(webhook_health_route))
-        .route(
-            "/webhooks",
-            post(create_webhook_route).get(list_webhooks_route),
-        )
-        .route(
-            "/webhooks/{id}",
-            get(get_webhook_route)
-                .patch(patch_webhook_route)
-                .delete(delete_webhook_route),
-        )
-        .route(
-            "/webhooks/{id}/rotate-secret",
-            post(rotate_webhook_secret_route),
-        )
-        .route(
-            "/webhooks/{id}/rotate-secret/commit",
-            post(commit_webhook_rotation_route),
-        )
-        .route("/webhooks/{id}/deliveries", get(webhook_deliveries_route))
-        .route(
-            "/webhooks/{id}/deliveries/{delivery_id}/retry",
-            post(retry_webhook_delivery_route),
-        )
-        .route("/audit", get(list_audit_route))
+    served()
+        .route_layer(from_fn_with_state(state.clone(), no_query_on_a_change))
         .with_state(state)
 }
 
 // ---------------------------------------------------------------------------
 // Shared helpers.
 // ---------------------------------------------------------------------------
+
+/// The status that tells whoever repeats a request whether it was this one that did it.
+fn created_or_ok(created: bool) -> StatusCode {
+    if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    }
+}
 
 /// Render a JSON object response with a status and the trace id echoed in
 /// `X-Request-Id`.
@@ -308,7 +194,7 @@ fn json_response(status: StatusCode, trace_id: Uuid, body: Value) -> Response {
     response
 }
 
-/// A list envelope with a `data` array and its element count.
+/// The envelope of a list that is always served whole.
 fn list_envelope(status: StatusCode, trace_id: Uuid, data: Vec<Value>) -> Response {
     json_response(
         status,
@@ -317,11 +203,42 @@ fn list_envelope(status: StatusCode, trace_id: Uuid, data: Vec<Value>) -> Respon
     )
 }
 
-/// Clamp a caller-requested page size into the allowed range.
+/// The envelope of one page of a list, with the cursor of the page that follows.
+fn page_envelope(trace_id: Uuid, page: Listed<Value>) -> Response {
+    json_response(
+        StatusCode::OK,
+        trace_id,
+        json!({
+            "object": "list",
+            "data": page.rows,
+            "count": page.rows.len(),
+            "has_more": page.next.is_some(),
+            "next_cursor": page.next,
+        }),
+    )
+}
+
+/// The page size to serve: what was asked for, within the allowed range.
 fn clamp_limit(requested: Option<i64>) -> i64 {
     requested
         .unwrap_or(DEFAULT_LIST_LIMIT)
         .clamp(1, MAX_LIST_LIMIT)
+}
+
+/// Where a list goes on from, or the problem with a cursor that no page has handed out.
+#[allow(clippy::result_large_err)]
+fn parse_cursor(
+    config: &ControlConfig,
+    trace_id: Uuid,
+    cursor: Option<&str>,
+) -> std::result::Result<Option<Uuid>, Response> {
+    cursor.map(Uuid::parse_str).transpose().map_err(|_| {
+        Problem::of(
+            "invalid-cursor",
+            "the pagination cursor could not be decoded",
+        )
+        .into_response_with(&config.problem_type_base, trace_id)
+    })
 }
 
 /// Map an engine [`crate::Error`] onto a control problem response. A config /
@@ -332,18 +249,115 @@ fn engine_error(config: &ControlConfig, trace_id: Uuid, err: &crate::Error) -> R
         crate::Error::Config(detail) => {
             Problem::of("validation-failed", detail.clone()).into_response_with(base, trace_id)
         }
-        // Every other engine error collapses to an opaque 500 on the wire (the
-        // detail must not leak to the caller), but it MUST be logged with its real
-        // cause and the trace id so the 500 is diagnosable. Without this, a route
-        // that fails on, say, a missing queue policy (UnknownQueue) surfaces as a
-        // bare 500 with nothing to grep, which is what made the register-route
-        // failure opaque in the first place.
-        _ => {
-            tracing::error!(%trace_id, error = %err, "control route engine error mapped to 500");
-            Problem::of("internal-error", "an unexpected error occurred")
-                .into_response_with(base, trace_id)
-        }
+        // Nothing the caller could act on, so what it was is for the log alone.
+        _ => Problem::of("internal-error", "an unexpected error occurred")
+            .caused_by(err)
+            .into_response_with(base, trace_id),
     }
+}
+
+/// A JSON request body the caller may leave out.
+///
+/// Only an EMPTY body counts as absent, whatever its `Content-Type`. A body that
+/// carries bytes is always parsed, and refused when it is not declared as JSON or
+/// does not match `T`: axum's own `Option<Json<T>>` reads a body with no
+/// `Content-Type` as `None`, which silently drops what the caller sent.
+///
+/// The bodies themselves refuse a field they do not know. A misspelled optional field
+/// would otherwise be dropped, and the request carried out as if it had not been there.
+struct OptionalJson<T>(Option<T>);
+
+impl<T: serde::de::DeserializeOwned> FromRequest<ControlState> for OptionalJson<T> {
+    type Rejection = Response;
+
+    async fn from_request(
+        req: Request,
+        state: &ControlState,
+    ) -> std::result::Result<Self, Response> {
+        let refuse = |code, detail: String| {
+            Problem::of(code, detail)
+                .into_response_with(&state.config.problem_type_base, new_trace_id())
+        };
+        let (parts, body) = req.into_parts();
+        let bytes = Bytes::from_request(Request::from_parts(parts.clone(), body), state)
+            .await
+            .map_err(|rejection| refuse("invalid-body", rejection.body_text()))?;
+        if bytes.is_empty() {
+            return Ok(Self(None));
+        }
+        // The fields of an array would be taken by their order, and not by their names.
+        if bytes.trim_ascii_start().starts_with(b"[") {
+            return Err(refuse(
+                "validation-failed",
+                "the body must be a JSON object".into(),
+            ));
+        }
+        // A NUL is valid in JSON, and in no text column.
+        if escapes_nul(&bytes) {
+            return Err(refuse(
+                "validation-failed",
+                "a string has a NUL character".into(),
+            ));
+        }
+        Json::<T>::from_request(Request::from_parts(parts, bytes.into()), state)
+            .await
+            .map(|Json(value)| Self(Some(value)))
+            .map_err(|rejection| match &rejection {
+                JsonRejection::JsonDataError(_) => {
+                    refuse("validation-failed", rejection.body_text())
+                }
+                _ => refuse("invalid-body", rejection.body_text()),
+            })
+    }
+}
+
+/// Whether a string in this JSON has a NUL, which can only be there as an escape.
+fn escapes_nul(json: &[u8]) -> bool {
+    let mut rest = json;
+    while let Some(at) = rest.iter().position(|byte| *byte == b'\\') {
+        if rest[at + 1..].starts_with(b"u0000") {
+            return true;
+        }
+        // The byte after a backslash belongs to it, a second backslash too.
+        rest = rest.get(at + 2..).unwrap_or_default();
+    }
+    false
+}
+
+/// The query of a request. One that does not parse is answered with a problem, like
+/// everything else that is wrong with a request, and so is a parameter nobody knows: a filter
+/// that is misspelled must not come back as an unfiltered list.
+struct Params<T>(T);
+
+impl<T: serde::de::DeserializeOwned> FromRequestParts<ControlState> for Params<T> {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &ControlState,
+    ) -> std::result::Result<Self, Response> {
+        Query::<T>::from_request_parts(parts, state)
+            .await
+            .map(|Query(params)| Self(params))
+            .map_err(|rejection| {
+                Problem::of("validation-failed", rejection.body_text())
+                    .into_response_with(&state.config.problem_type_base, new_trace_id())
+            })
+    }
+}
+
+/// Refuse a change that comes with a query. A change is told all it needs in its path and its
+/// body, so what the query says would be left out without a word: a scope, for one.
+async fn no_query_on_a_change(
+    State(state): State<ControlState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if request.method().is_safe() || request.uri().query().is_none_or(str::is_empty) {
+        return next.run(request).await;
+    }
+    Problem::of("validation-failed", "this request takes no query")
+        .into_response_with(&state.config.problem_type_base, new_trace_id())
 }
 
 /// Parse a UUID path segment, or a 404 (the resource cannot exist).
@@ -379,49 +393,20 @@ fn not_found(config: &ControlConfig, trace_id: Uuid) -> Response {
         .into_response_with(&config.problem_type_base, trace_id)
 }
 
-/// Append an audit row for a mutation that has already committed on its own —
-/// a multi-step or provider-I/O path that cannot share one transaction (a
-/// storage top-up broadcasts between journal writes; webhook rotation spans
-/// user interaction). The mutation is real either way, so the request must not
-/// fail retroactively; but a missing audit row must never be invisible, so the
-/// failure is logged at error level instead of being dropped. Money and
-/// credential mutations do NOT come through here: their routes commit the
-/// mutation and the audit row in one transaction.
-async fn record_audit_best_effort(pool: &sqlx::PgPool, entry: &AuditEntry) {
-    if let Err(e) = audit::record(pool, entry).await {
-        tracing::error!(
-            action = %entry.action,
-            target_type = %entry.target_type,
-            target_id = %entry.target_id,
-            error = %e,
-            "audit row append failed after a committed mutation"
-        );
-    }
-}
-
-/// The operator a control principal acts under.
-///
-/// Every account / wallet / audit helper is tenancy-scoped by this id. Both an
-/// operator principal and an account token carry one (a token is minted under the
-/// operator that owns its account); only a bare data-plane api key does not, and
-/// such a principal never reaches a control route (the guards reject it first).
-/// This is the single place the route threads its operator binding into the
-/// engine, so an unscoped engine call is not expressible.
+/// Commit a change together with the audit row that describes it: neither lands without the
+/// other. The error is the ready response, and the change is rolled back.
 #[allow(clippy::result_large_err)]
-fn operator_binding(
-    config: &ControlConfig,
+async fn commit_audited(
+    state: &ControlState,
     trace_id: Uuid,
-    principal: &Principal,
-) -> std::result::Result<Uuid, Response> {
-    principal.operator_id().ok_or_else(|| {
-        // A principal with no operator binding cannot act on the control plane;
-        // the guards already reject it, so this is defensive only.
-        Problem::of(
-            "insufficient-scope",
-            "this credential carries no operator authority",
-        )
-        .into_response_with(&config.problem_type_base, trace_id)
-    })
+    mut txn: sqlx::Transaction<'_, sqlx::Postgres>,
+    entry: &AuditEntry,
+) -> std::result::Result<(), Response> {
+    let recorded = match audit::record(&mut *txn, entry).await {
+        Ok(_) => txn.commit().await.map_err(crate::Error::from),
+        Err(e) => Err(e),
+    };
+    recorded.map_err(|e| engine_error(&state.config, trace_id, &e))
 }
 
 // ---------------------------------------------------------------------------
@@ -507,16 +492,14 @@ async fn operator_token(State(state): State<ControlState>, headers: HeaderMap) -
 
     if let Err(e) = audit::record(
         &mut *txn,
-        &AuditEntry {
-            actor_kind: ActorKind::Operator,
-            actor_id: Some(operator_id),
-            action: "operator_token.mint".into(),
-            target_type: "access_token".into(),
-            target_id: minted.minted.id.to_string(),
-            prev_state: None,
-            new_state: Some(json!({ "kind": "operator", "expires_at": minted.expires_at })),
-            request_id: Some(trace_id),
-        },
+        &AuditEntry::by(
+            &principal,
+            trace_id,
+            "operator_token.mint",
+            "access_token",
+            minted.minted.id,
+        )
+        .after(json!({ "kind": "operator", "expires_at": minted.expires_at })),
     )
     .await
     {
@@ -543,6 +526,7 @@ async fn operator_token(State(state): State<ControlState>, headers: HeaderMap) -
 /// token that authenticates the data plane AS the account, carrying the requested
 /// data-plane scopes.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AccountTokenBody {
     /// The data-plane scopes the minted token carries.
     #[serde(default)]
@@ -558,23 +542,23 @@ async fn account_token_route(
     State(state): State<ControlState>,
     Path(account_id): Path<String>,
     headers: HeaderMap,
-    body: Option<Json<AccountTokenBody>>,
+    OptionalJson(body): OptionalJson<AccountTokenBody>,
 ) -> Response {
     let trace_id = new_trace_id();
     let account_id = match parse_id(&state.config, trace_id, &account_id) {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let principal = match authorize_account_scope(&state, &headers, trace_id, account_id).await {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
+    let principal =
+        match authorize_account_scope(&state, &headers, trace_id, account_id, SCOPE_KEYS_MANAGE)
+            .await
+        {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
+    let operator_id = principal.operator_id();
     let (scopes, rate_limit_per_min) = body
-        .map(|b| (b.0.scopes, b.0.rate_limit_per_min))
+        .map(|b| (b.scopes, b.rate_limit_per_min))
         .unwrap_or_default();
 
     // A self-service caller may not mint a token broader than itself.
@@ -610,21 +594,19 @@ async fn account_token_route(
 
     if let Err(e) = audit::record(
         &mut *txn,
-        &AuditEntry {
-            actor_kind: ActorKind::from_principal(&principal),
-            actor_id: principal.actor_id(),
-            action: "account_token.mint".into(),
-            target_type: "access_token".into(),
-            target_id: minted.minted.id.to_string(),
-            prev_state: None,
-            new_state: Some(json!({
-                "account_id": account_id,
-                "scopes": scopes,
-                "rate_limit_per_min": rate_limit_per_min,
-                "expires_at": minted.expires_at,
-            })),
-            request_id: Some(trace_id),
-        },
+        &AuditEntry::by(
+            &principal,
+            trace_id,
+            "account_token.mint",
+            "access_token",
+            minted.minted.id,
+        )
+        .after(json!({
+            "account_id": account_id,
+            "scopes": scopes,
+            "rate_limit_per_min": rate_limit_per_min,
+            "expires_at": minted.expires_at,
+        })),
     )
     .await
     {
@@ -652,18 +634,14 @@ async fn account_token_route(
 // Credential lifecycle: rotation and revocation.
 // ---------------------------------------------------------------------------
 
-/// `POST /control/v1/operator/root/rotate` — rotate the presented root
-/// credential.
+/// `POST /control/v1/operator/root/rotate` — mint the successor of the presented root.
 ///
-/// Root-gated: the rotation replaces the exact credential that authenticated
-/// the call. One transaction revokes the presented root and mints its
-/// successor, so the operator is never rootless and a concurrently revoked root
-/// cannot mint a replacement. Revocation cascades through the mint lineage at
-/// resolve time: the moment this returns, every operator token minted from the
-/// old root — and every account token minted beneath those — stops
-/// authenticating. Data-plane api keys are untouched. The successor's plaintext
-/// secret is returned exactly once, like bootstrap's.
+/// Root-gated: the successor replaces the exact credential that authenticated the call, and
+/// not before it commits the rotation itself. Until then both are live, so an answer that
+/// never arrives is made good by rotating again. The successor's plaintext secret is
+/// returned exactly once, like bootstrap's.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RotateRootBody {
     /// An optional label for the successor. Omitted, the old root's label
     /// carries over.
@@ -674,7 +652,7 @@ struct RotateRootBody {
 async fn rotate_root_route(
     State(state): State<ControlState>,
     headers: HeaderMap,
-    body: Option<Json<RotateRootBody>>,
+    OptionalJson(body): OptionalJson<RotateRootBody>,
 ) -> Response {
     let trace_id = new_trace_id();
     let principal = match authorize_root(&state, &headers, trace_id).await {
@@ -690,13 +668,13 @@ async fn rotate_root_route(
         return Problem::of("internal-error", "unexpected principal")
             .into_response_with(&state.config.problem_type_base, trace_id);
     };
-    let label = body.and_then(|b| b.0.label);
+    let label = body.and_then(|b| b.label);
 
     let mut txn = match state.pool.begin().await {
         Ok(t) => t,
         Err(e) => return engine_error(&state.config, trace_id, &e.into()),
     };
-    let rotated = match rotate_root_credential(
+    let successor = match rotate_root_credential(
         &mut *txn,
         operator_id,
         credential_id,
@@ -705,7 +683,7 @@ async fn rotate_root_route(
     )
     .await
     {
-        Ok(RootRotation::Rotated(r)) => r,
+        Ok(RootRotation::Opened(successor)) => successor,
         Ok(RootRotation::PresentedRootRevoked) => {
             // The presented root lost its liveness between the guard and the
             // rotation transaction (a concurrent revocation). Nothing was
@@ -716,26 +694,34 @@ async fn rotate_root_route(
             )
             .into_response_with(&state.config.problem_type_base, trace_id);
         }
+        Ok(RootRotation::PresentedRootNotCommitted) => {
+            return Problem::of(
+                "rotation-not-committed",
+                "the presented root has yet to take over from the one before it; commit that \
+                 rotation first (POST /operator/root/rotate/commit)",
+            )
+            .into_response_with(&state.config.problem_type_base, trace_id);
+        }
         Err(e) => return engine_error(&state.config, trace_id, &e),
     };
 
     if let Err(e) = audit::record(
         &mut *txn,
-        &AuditEntry {
-            actor_kind: ActorKind::Operator,
-            actor_id: Some(operator_id),
-            action: "root_credential.rotate".into(),
-            target_type: "control_credential".into(),
-            target_id: rotated.minted.id.to_string(),
-            prev_state: Some(json!({
-                "revoked_credential_id": rotated.revoked_credential_id,
-            })),
-            new_state: Some(json!({
-                "credential_id": rotated.minted.id,
-                "label_set": label.is_some(),
-            })),
-            request_id: Some(trace_id),
-        },
+        &AuditEntry::by(
+            &principal,
+            trace_id,
+            "root_credential.rotate",
+            "control_credential",
+            successor.minted.id,
+        )
+        .before(json!({
+            "withdrawn_credential_id": successor.withdrawn_credential_id,
+        }))
+        .after(json!({
+            "credential_id": successor.minted.id,
+            "takes_over_from": credential_id,
+            "label_set": label.is_some(),
+        })),
     )
     .await
     {
@@ -749,10 +735,77 @@ async fn rotate_root_route(
         StatusCode::CREATED,
         trace_id,
         json!({
-            "credential_id": rotated.minted.id,
-            "secret": rotated.minted.secret,
-            "revoked_credential_id": rotated.revoked_credential_id,
+            "credential_id": successor.minted.id,
+            "secret": successor.minted.secret,
+            "takes_over_from": credential_id,
+            "withdrawn_credential_id": successor.withdrawn_credential_id,
             "operator_id": operator_id,
+        }),
+    )
+}
+
+/// `POST /control/v1/operator/root/rotate/commit` — the presented successor takes over.
+///
+/// Authenticated by the successor, which proves that its secret has arrived. The root it
+/// replaces is revoked, and with it every token of its mint lineage. Repeating the call
+/// changes nothing and says so (`committed: false`), and so does presenting a root that is
+/// not waiting to take over.
+async fn commit_root_rotation_route(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+) -> Response {
+    let trace_id = new_trace_id();
+    let principal = match authorize_root(&state, &headers, trace_id).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let Principal::OperatorRoot {
+        operator_id,
+        credential_id,
+    } = principal
+    else {
+        // authorize_root guarantees this variant; defensive only.
+        return Problem::of("internal-error", "unexpected principal")
+            .into_response_with(&state.config.problem_type_base, trace_id);
+    };
+
+    let mut txn = match state.pool.begin().await {
+        Ok(t) => t,
+        Err(e) => return engine_error(&state.config, trace_id, &e.into()),
+    };
+    let replaced = match commit_root_rotation(&mut *txn, operator_id, credential_id).await {
+        Ok(replaced) => replaced,
+        Err(e) => return engine_error(&state.config, trace_id, &e),
+    };
+    if let Some(replaced) = replaced {
+        if let Err(e) = audit::record(
+            &mut *txn,
+            &AuditEntry::by(
+                &principal,
+                trace_id,
+                "root_credential.rotate_commit",
+                "control_credential",
+                credential_id,
+            )
+            .before(json!({ "takes_over_from": replaced }))
+            .after(json!({ "revoked_credential_id": replaced })),
+        )
+        .await
+        {
+            return engine_error(&state.config, trace_id, &e);
+        }
+    }
+    if let Err(e) = txn.commit().await {
+        return engine_error(&state.config, trace_id, &e.into());
+    }
+
+    json_response(
+        StatusCode::OK,
+        trace_id,
+        json!({
+            "credential_id": credential_id,
+            "committed": replaced.is_some(),
+            "revoked_credential_id": replaced,
         }),
     )
 }
@@ -765,36 +818,34 @@ async fn rotate_root_route(
 async fn list_credentials_route(
     State(state): State<ControlState>,
     headers: HeaderMap,
-    Query(params): Query<ListParams>,
+    Params(params): Params<ListParams>,
 ) -> Response {
     let trace_id = new_trace_id();
     let principal = match authorize_operator(&state, &headers, trace_id).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
+    let operator_id = principal.operator_id();
+    let page = match params.page(&state.config, trace_id) {
+        Ok(page) => page,
         Err(resp) => return resp,
     };
-    let limit = clamp_limit(params.limit);
 
-    let credentials = match queries::list_credentials(&state.pool, operator_id, limit).await {
+    let credentials = match queries::list_credentials(&state.pool, operator_id, page).await {
         Ok(c) => c,
         Err(e) => return engine_error(&state.config, trace_id, &e),
     };
-    let data = credentials
-        .into_iter()
-        .map(|c| {
-            json!({
-                "credential_id": c.credential_id,
-                "kind": c.kind,
-                "label": c.label,
-                "created_at": c.created_at,
-                "revoked_at": c.revoked_at,
-            })
+    let page = credentials.map(|c| {
+        json!({
+            "credential_id": c.credential_id,
+            "kind": c.kind,
+            "label": c.label,
+            "takes_over_from": c.takes_over_from,
+            "created_at": c.created_at,
+            "revoked_at": c.revoked_at,
         })
-        .collect();
-    list_envelope(StatusCode::OK, trace_id, data)
+    });
+    page_envelope(trace_id, page)
 }
 
 /// `POST /control/v1/credentials/{credential_id}/revoke` — revoke a control
@@ -803,9 +854,8 @@ async fn list_credentials_route(
 /// Root-gated: a control credential is instance-level authority, so only the
 /// root retires one. Revocation cascades at resolve time to every token minted
 /// under the credential. The operator's LAST live root is refused (409
-/// `last-live-root`): revoking it would leave the tenant recoverable only by
-/// database surgery, and rotation covers that incident (it revokes just as
-/// immediately while minting the successor). Idempotent; a cross-tenant id is
+/// `last-live-root`): revoking it would leave the tenant without any, and a rotation
+/// replaces it instead. Idempotent; a cross-tenant id is
 /// an oracle-safe 404.
 async fn revoke_credential_route(
     State(state): State<ControlState>,
@@ -817,10 +867,7 @@ async fn revoke_credential_route(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
+    let operator_id = principal.operator_id();
     let credential_id = match parse_id(&state.config, trace_id, &credential_id) {
         Ok(id) => id,
         Err(resp) => return resp,
@@ -847,16 +894,15 @@ async fn revoke_credential_route(
     if revoked {
         if let Err(e) = audit::record(
             &mut *txn,
-            &AuditEntry {
-                actor_kind: ActorKind::Operator,
-                actor_id: Some(operator_id),
-                action: "credential.revoke".into(),
-                target_type: "control_credential".into(),
-                target_id: credential_id.to_string(),
-                prev_state: Some(json!({ "revoked_at": Value::Null })),
-                new_state: Some(json!({ "revoked": true })),
-                request_id: Some(trace_id),
-            },
+            &AuditEntry::by(
+                &principal,
+                trace_id,
+                "credential.revoke",
+                "control_credential",
+                credential_id,
+            )
+            .before(json!({ "revoked_at": Value::Null }))
+            .after(json!({ "revoked": true })),
         )
         .await
         {
@@ -881,38 +927,35 @@ async fn revoke_credential_route(
 async fn list_tokens_route(
     State(state): State<ControlState>,
     headers: HeaderMap,
-    Query(params): Query<ListParams>,
+    Params(params): Params<ListParams>,
 ) -> Response {
     let trace_id = new_trace_id();
     let principal = match authorize_operator(&state, &headers, trace_id).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
+    let operator_id = principal.operator_id();
+    let page = match params.page(&state.config, trace_id) {
+        Ok(page) => page,
         Err(resp) => return resp,
     };
-    let limit = clamp_limit(params.limit);
 
-    let tokens = match queries::list_access_tokens(&state.pool, operator_id, limit).await {
+    let tokens = match queries::list_access_tokens(&state.pool, operator_id, page).await {
         Ok(t) => t,
         Err(e) => return engine_error(&state.config, trace_id, &e),
     };
-    let data = tokens
-        .into_iter()
-        .map(|t| {
-            json!({
-                "token_id": t.token_id,
-                "account_id": t.account_id,
-                "scopes": t.scopes,
-                "minted_by": t.minted_by,
-                "expires_at": t.expires_at,
-                "created_at": t.created_at,
-                "revoked_at": t.revoked_at,
-            })
+    let page = tokens.map(|t| {
+        json!({
+            "token_id": t.token_id,
+            "account_id": t.account_id,
+            "scopes": t.scopes,
+            "minted_by": t.minted_by,
+            "expires_at": t.expires_at,
+            "created_at": t.created_at,
+            "revoked_at": t.revoked_at,
         })
-        .collect();
-    list_envelope(StatusCode::OK, trace_id, data)
+    });
+    page_envelope(trace_id, page)
 }
 
 /// `POST /control/v1/tokens/{token_id}/revoke` — revoke one access token.
@@ -935,10 +978,7 @@ async fn revoke_token_route(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
+    let operator_id = principal.operator_id();
     let token_id = match parse_id(&state.config, trace_id, &token_id) {
         Ok(id) => id,
         Err(resp) => return resp,
@@ -960,16 +1000,15 @@ async fn revoke_token_route(
     if revoked {
         if let Err(e) = audit::record(
             &mut *txn,
-            &AuditEntry {
-                actor_kind: ActorKind::Operator,
-                actor_id: Some(operator_id),
-                action: "access_token.revoke".into(),
-                target_type: "access_token".into(),
-                target_id: token_id.to_string(),
-                prev_state: Some(json!({ "revoked_at": Value::Null })),
-                new_state: Some(json!({ "revoked": true })),
-                request_id: Some(trace_id),
-            },
+            &AuditEntry::by(
+                &principal,
+                trace_id,
+                "access_token.revoke",
+                "access_token",
+                token_id,
+            )
+            .before(json!({ "revoked_at": Value::Null }))
+            .after(json!({ "revoked": true })),
         )
         .await
         {
@@ -991,86 +1030,158 @@ async fn revoke_token_route(
 // ---------------------------------------------------------------------------
 
 /// `POST /control/v1/accounts` — create an account under the operator.
-async fn create_account_route(State(state): State<ControlState>, headers: HeaderMap) -> Response {
-    let trace_id = new_trace_id();
-    let principal = match authorize_operator(&state, &headers, trace_id).await {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-    let operator_id = principal
-        .operator_id()
-        .expect("operator principal carries an operator id");
-
-    let account_id = match create_account(&state.pool, operator_id).await {
-        Ok(id) => id,
-        Err(e) => return engine_error(&state.config, trace_id, &e),
-    };
-
-    record_audit_best_effort(
-        &state.pool,
-        &AuditEntry {
-            actor_kind: ActorKind::Operator,
-            actor_id: Some(operator_id),
-            action: "account.create".into(),
-            target_type: "account".into(),
-            target_id: account_id.to_string(),
-            prev_state: None,
-            new_state: Some(json!({ "operator_id": operator_id, "status": "active" })),
-            request_id: Some(trace_id),
-        },
-    )
-    .await;
-
-    json_response(
-        StatusCode::CREATED,
-        trace_id,
-        json!({ "account_id": account_id, "status": "active" }),
-    )
-}
-
-/// Query parameters shared by the list endpoints.
+///
+/// Body (optional): `{ "idempotency_key": "<string>" }`. With a key the create is
+/// idempotent per operator: the first call mints the account (201) and every
+/// later call with the same key returns that same account (200) instead of
+/// minting another, so a caller that lost the response, or crashed before
+/// recording the id, retries into the account it already has. A natural key is
+/// the caller's own id for the user the account belongs to. Without a body (or a
+/// key) every call mints a fresh account. An unknown field and a `null` key are
+/// refused: a misspelled or unset key would otherwise cost the caller the
+/// idempotency it asked for.
 #[derive(Deserialize)]
-struct ListParams {
-    limit: Option<i64>,
+#[serde(deny_unknown_fields)]
+struct CreateAccountBody {
+    #[serde(default, deserialize_with = "present_string")]
+    idempotency_key: Option<String>,
 }
 
-/// `GET /control/v1/accounts` — list the operator's accounts.
-async fn list_accounts_route(
+/// Deserialize a field that may be left out but not sent as `null`.
+fn present_string<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Some)
+}
+
+async fn create_account_route(
     State(state): State<ControlState>,
     headers: HeaderMap,
-    Query(params): Query<ListParams>,
+    OptionalJson(body): OptionalJson<CreateAccountBody>,
 ) -> Response {
     let trace_id = new_trace_id();
     let principal = match authorize_operator(&state, &headers, trace_id).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = principal
-        .operator_id()
-        .expect("operator principal carries an operator id");
-    let limit = clamp_limit(params.limit);
+    let operator_id = principal.operator_id();
+    let idempotency_key = body.and_then(|b| b.idempotency_key);
 
-    let accounts = match queries::list_accounts(&state.pool, operator_id, limit).await {
+    let mut txn = match state.pool.begin().await {
+        Ok(t) => t,
+        Err(e) => return engine_error(&state.config, trace_id, &e.into()),
+    };
+    let creation = match create_account(&mut *txn, operator_id, idempotency_key.as_deref()).await {
+        Ok(c) => c,
+        Err(e) => return engine_error(&state.config, trace_id, &e),
+    };
+
+    // Only a create that minted an account is audited: a same-key replay changed
+    // nothing.
+    if creation.created {
+        if let Err(resp) = commit_audited(
+            &state,
+            trace_id,
+            txn,
+            &AuditEntry::by(
+                &principal,
+                trace_id,
+                "account.create",
+                "account",
+                creation.account_id,
+            )
+            .after(json!({
+                "operator_id": operator_id,
+                "status": creation.status.as_str(),
+                "idempotency_key": idempotency_key,
+            })),
+        )
+        .await
+        {
+            return resp;
+        }
+    }
+
+    json_response(
+        created_or_ok(creation.created),
+        trace_id,
+        json!({ "account_id": creation.account_id, "status": creation.status.as_str() }),
+    )
+}
+
+/// Query parameters shared by the list endpoints.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListParams {
+    limit: Option<i64>,
+    cursor: Option<String>,
+}
+
+impl ListParams {
+    /// The page that is asked for.
+    #[allow(clippy::result_large_err)]
+    fn page(&self, config: &ControlConfig, trace_id: Uuid) -> std::result::Result<Page, Response> {
+        Ok(Page {
+            limit: clamp_limit(self.limit),
+            after: parse_cursor(config, trace_id, self.cursor.as_deref())?,
+        })
+    }
+}
+
+/// `GET /control/v1/scopes` — the scopes a key or an account token can be issued with. The
+/// registry belongs to the deployment: a vendor adds scopes of its own to the core ones.
+async fn list_scopes_route(State(state): State<ControlState>, headers: HeaderMap) -> Response {
+    let trace_id = new_trace_id();
+    if let Err(resp) = authorize_operator(&state, &headers, trace_id).await {
+        return resp;
+    }
+    match scope::registered(&state.pool).await {
+        Ok(scopes) => list_envelope(
+            StatusCode::OK,
+            trace_id,
+            scopes.into_iter().map(|scope| json!(scope)).collect(),
+        ),
+        Err(e) => engine_error(&state.config, trace_id, &e),
+    }
+}
+
+/// `GET /control/v1/accounts` — list the operator's accounts.
+async fn list_accounts_route(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Params(params): Params<ListParams>,
+) -> Response {
+    let trace_id = new_trace_id();
+    let principal = match authorize_operator(&state, &headers, trace_id).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let operator_id = principal.operator_id();
+    let page = match params.page(&state.config, trace_id) {
+        Ok(page) => page,
+        Err(resp) => return resp,
+    };
+
+    let accounts = match queries::list_accounts(&state.pool, operator_id, page).await {
         Ok(a) => a,
         Err(e) => return engine_error(&state.config, trace_id, &e),
     };
-    let data = accounts
-        .into_iter()
-        .map(|a| {
-            json!({
-                "account_id": a.account_id,
-                "operator_id": a.operator_id,
-                "status": a.status,
-                "balance_usd_micros": a.balance_micros,
-                "created_at": a.created_at,
-            })
+    let page = accounts.map(|a| {
+        json!({
+            "account_id": a.account_id,
+            "operator_id": a.operator_id,
+            "status": a.status,
+            "balance_usd_micros": a.balance_micros,
+            "created_at": a.created_at,
         })
-        .collect();
-    list_envelope(StatusCode::OK, trace_id, data)
+    });
+    page_envelope(trace_id, page)
 }
 
 /// A body carrying an operator's free-text reason for a mutation.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReasonBody {
     #[serde(default)]
     reason: Option<String>,
@@ -1081,44 +1192,49 @@ async fn disable_account_route(
     State(state): State<ControlState>,
     Path(account_id): Path<String>,
     headers: HeaderMap,
-    body: Option<Json<ReasonBody>>,
+    OptionalJson(body): OptionalJson<ReasonBody>,
 ) -> Response {
     let trace_id = new_trace_id();
     let principal = match authorize_operator(&state, &headers, trace_id).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
+    let operator_id = principal.operator_id();
     let account_id = match parse_id(&state.config, trace_id, &account_id) {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let reason = body.and_then(|b| b.0.reason);
+    let reason = body.and_then(|b| b.reason);
 
-    let change = match disable_account(&state.pool, operator_id, account_id).await {
+    let mut txn = match state.pool.begin().await {
+        Ok(t) => t,
+        Err(e) => return engine_error(&state.config, trace_id, &e.into()),
+    };
+    let change = match disable_account(&mut *txn, operator_id, account_id).await {
         Ok(c) => c,
         Err(e) => return engine_error(&state.config, trace_id, &e),
     };
     let (changed, status) = match change {
         ScopedTransition::NotFound => return not_found(&state.config, trace_id),
         ScopedTransition::Changed { from, to } => {
-            record_audit_best_effort(
-                &state.pool,
-                &AuditEntry {
-                    actor_kind: ActorKind::Operator,
-                    actor_id: principal.actor_id(),
-                    action: "account.disable".into(),
-                    target_type: "account".into(),
-                    target_id: account_id.to_string(),
-                    prev_state: Some(json!({ "status": from.as_str() })),
-                    new_state: Some(json!({ "status": to.as_str(), "reason": reason })),
-                    request_id: Some(trace_id),
-                },
+            if let Err(resp) = commit_audited(
+                &state,
+                trace_id,
+                txn,
+                &AuditEntry::by(
+                    &principal,
+                    trace_id,
+                    "account.disable",
+                    "account",
+                    account_id,
+                )
+                .before(json!({ "status": from.as_str() }))
+                .after(json!({ "status": to.as_str(), "reason": reason })),
             )
-            .await;
+            .await
+            {
+                return resp;
+            }
             (true, to)
         }
         ScopedTransition::Unchanged { status } => (false, status),
@@ -1135,44 +1251,49 @@ async fn enable_account_route(
     State(state): State<ControlState>,
     Path(account_id): Path<String>,
     headers: HeaderMap,
-    body: Option<Json<ReasonBody>>,
+    OptionalJson(body): OptionalJson<ReasonBody>,
 ) -> Response {
     let trace_id = new_trace_id();
     let principal = match authorize_operator(&state, &headers, trace_id).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
+    let operator_id = principal.operator_id();
     let account_id = match parse_id(&state.config, trace_id, &account_id) {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let reason = body.and_then(|b| b.0.reason);
+    let reason = body.and_then(|b| b.reason);
 
-    let change = match enable_account(&state.pool, operator_id, account_id).await {
+    let mut txn = match state.pool.begin().await {
+        Ok(t) => t,
+        Err(e) => return engine_error(&state.config, trace_id, &e.into()),
+    };
+    let change = match enable_account(&mut *txn, operator_id, account_id).await {
         Ok(c) => c,
         Err(e) => return engine_error(&state.config, trace_id, &e),
     };
     let (changed, status) = match change {
         ScopedTransition::NotFound => return not_found(&state.config, trace_id),
         ScopedTransition::Changed { from, to } => {
-            record_audit_best_effort(
-                &state.pool,
-                &AuditEntry {
-                    actor_kind: ActorKind::Operator,
-                    actor_id: principal.actor_id(),
-                    action: "account.enable".into(),
-                    target_type: "account".into(),
-                    target_id: account_id.to_string(),
-                    prev_state: Some(json!({ "status": from.as_str() })),
-                    new_state: Some(json!({ "status": to.as_str(), "reason": reason })),
-                    request_id: Some(trace_id),
-                },
+            if let Err(resp) = commit_audited(
+                &state,
+                trace_id,
+                txn,
+                &AuditEntry::by(
+                    &principal,
+                    trace_id,
+                    "account.enable",
+                    "account",
+                    account_id,
+                )
+                .before(json!({ "status": from.as_str() }))
+                .after(json!({ "status": to.as_str(), "reason": reason })),
             )
-            .await;
+            .await
+            {
+                return resp;
+            }
             (true, to)
         }
         ScopedTransition::Unchanged { status } => (false, status),
@@ -1195,14 +1316,14 @@ async fn account_usage_route(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let principal = match authorize_account_scope(&state, &headers, trace_id, account_id).await {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
+    let principal =
+        match authorize_account_scope(&state, &headers, trace_id, account_id, SCOPE_ACCOUNT_READ)
+            .await
+        {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
+    let operator_id = principal.operator_id();
     let usage = match queries::account_usage(&state.pool, operator_id, account_id).await {
         Ok(Some(u)) => u,
         Ok(None) => return not_found(&state.config, trace_id),
@@ -1224,38 +1345,34 @@ async fn account_usage_route(
 
 /// `POST /control/v1/accounts/{account_id}/ledger-adjustment` — adjust a balance.
 ///
-/// An optional `ref` pins the entry's `(kind, ref)` idempotency key to the
-/// originating event (a Stripe payment intent, a welcome grant keyed by account
-/// id, ...), so a redelivered call collapses to a no-op rather than a second
-/// balance move. Omitted, the engine mints a fresh per-call ref.
+/// `ref` names the originating event (a payment, a welcome grant keyed by account id, ...)
+/// and is the entry's `(kind, ref)` idempotency key, so a call repeated after a lost answer
+/// collapses to a no-op rather than a second balance move.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AdjustmentBody {
     amount_usd_micros: i64,
     reason: String,
-    #[serde(default)]
-    r#ref: Option<String>,
+    r#ref: String,
 }
 
 async fn ledger_adjustment_route(
     State(state): State<ControlState>,
     Path(account_id): Path<String>,
     headers: HeaderMap,
-    body: Option<Json<AdjustmentBody>>,
+    OptionalJson(body): OptionalJson<AdjustmentBody>,
 ) -> Response {
     let trace_id = new_trace_id();
     let principal = match authorize_operator(&state, &headers, trace_id).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
+    let operator_id = principal.operator_id();
     let account_id = match parse_id(&state.config, trace_id, &account_id) {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let Some(Json(body)) = body else {
+    let Some(body) = body else {
         return Problem::of("invalid-body", "an adjustment body is required")
             .into_response_with(&state.config.problem_type_base, trace_id);
     };
@@ -1276,7 +1393,7 @@ async fn ledger_adjustment_route(
         body.amount_usd_micros,
         &body.reason,
         state.config.adjustment_cap_usd_micros,
-        body.r#ref.as_deref(),
+        &body.r#ref,
         Some(trace_id),
     )
     .await
@@ -1302,19 +1419,13 @@ async fn ledger_adjustment_route(
     if outcome == InsertOutcome::Inserted {
         if let Err(e) = audit::record(
             &mut *txn,
-            &AuditEntry {
-                actor_kind: ActorKind::Operator,
-                actor_id: principal.actor_id(),
-                action: "ledger.adjust".into(),
-                target_type: "ledger".into(),
-                target_id: account_id.to_string(),
-                prev_state: None,
-                new_state: Some(json!({
+            &AuditEntry::by(&principal, trace_id, "ledger.adjust", "ledger", account_id).after(
+                json!({
                     "amount_usd_micros": body.amount_usd_micros,
                     "reason": body.reason,
-                })),
-                request_id: Some(trace_id),
-            },
+                    "ref": body.r#ref,
+                }),
+            ),
         )
         .await
         {
@@ -1346,6 +1457,7 @@ async fn ledger_adjustment_route(
 /// originating clawback id); a redelivery returns the same debited amount with
 /// `applied = false`.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ClampDebitBody {
     amount_usd_micros: i64,
     reason: String,
@@ -1356,22 +1468,19 @@ async fn ledger_clamp_debit_route(
     State(state): State<ControlState>,
     Path(account_id): Path<String>,
     headers: HeaderMap,
-    body: Option<Json<ClampDebitBody>>,
+    OptionalJson(body): OptionalJson<ClampDebitBody>,
 ) -> Response {
     let trace_id = new_trace_id();
     let principal = match authorize_operator(&state, &headers, trace_id).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
+    let operator_id = principal.operator_id();
     let account_id = match parse_id(&state.config, trace_id, &account_id) {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let Some(Json(body)) = body else {
+    let Some(body) = body else {
         return Problem::of("invalid-body", "a clamp-debit body is required")
             .into_response_with(&state.config.problem_type_base, trace_id);
     };
@@ -1400,20 +1509,19 @@ async fn ledger_clamp_debit_route(
     if outcome.newly_applied {
         if let Err(e) = audit::record(
             &mut *txn,
-            &AuditEntry {
-                actor_kind: ActorKind::Operator,
-                actor_id: principal.actor_id(),
-                action: "ledger.clamp_debit".into(),
-                target_type: "ledger".into(),
-                target_id: account_id.to_string(),
-                prev_state: None,
-                new_state: Some(json!({
-                    "requested_usd_micros": body.amount_usd_micros,
-                    "debited_usd_micros": outcome.debited_micros,
-                    "reason": body.reason,
-                })),
-                request_id: Some(trace_id),
-            },
+            &AuditEntry::by(
+                &principal,
+                trace_id,
+                "ledger.clamp_debit",
+                "ledger",
+                account_id,
+            )
+            .after(json!({
+                "requested_usd_micros": body.amount_usd_micros,
+                "debited_usd_micros": outcome.debited_micros,
+                "reason": body.reason,
+                "ref": body.r#ref,
+            })),
         )
         .await
         {
@@ -1445,6 +1553,7 @@ async fn ledger_clamp_debit_route(
 /// `margin_pct` is a non-negative fraction (e.g. `0.25` = 25%). The upsert is
 /// idempotent. A target the operator does not own is an oracle-safe 404.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MarginBody {
     margin_pct: rust_decimal::Decimal,
 }
@@ -1453,48 +1562,52 @@ async fn set_margin_route(
     State(state): State<ControlState>,
     Path(account_id): Path<String>,
     headers: HeaderMap,
-    body: Option<Json<MarginBody>>,
+    OptionalJson(body): OptionalJson<MarginBody>,
 ) -> Response {
     let trace_id = new_trace_id();
     let principal = match authorize_operator(&state, &headers, trace_id).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
+    let operator_id = principal.operator_id();
     let account_id = match parse_id(&state.config, trace_id, &account_id) {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let Some(Json(body)) = body else {
+    let Some(body) = body else {
         return Problem::of("invalid-body", "a margin body is required")
             .into_response_with(&state.config.problem_type_base, trace_id);
     };
 
+    let mut txn = match state.pool.begin().await {
+        Ok(t) => t,
+        Err(e) => return engine_error(&state.config, trace_id, &e.into()),
+    };
     let outcome =
-        match set_margin_override(&state.pool, operator_id, account_id, body.margin_pct).await {
+        match set_margin_override(&mut *txn, operator_id, account_id, body.margin_pct).await {
             Ok(o) => o,
             Err(e) => return engine_error(&state.config, trace_id, &e),
         };
     match outcome {
         MarginOverrideOutcome::AccountNotFound => return not_found(&state.config, trace_id),
         MarginOverrideOutcome::Set => {
-            record_audit_best_effort(
-                &state.pool,
-                &AuditEntry {
-                    actor_kind: ActorKind::Operator,
-                    actor_id: principal.actor_id(),
-                    action: "account.margin.set".into(),
-                    target_type: "account".into(),
-                    target_id: account_id.to_string(),
-                    prev_state: None,
-                    new_state: Some(json!({ "margin_pct": body.margin_pct.to_string() })),
-                    request_id: Some(trace_id),
-                },
+            if let Err(resp) = commit_audited(
+                &state,
+                trace_id,
+                txn,
+                &AuditEntry::by(
+                    &principal,
+                    trace_id,
+                    "account.margin.set",
+                    "account",
+                    account_id,
+                )
+                .after(json!({ "margin_pct": body.margin_pct.to_string() })),
             )
-            .await;
+            .await
+            {
+                return resp;
+            }
         }
         // set_margin_override never reports Cleared / NotPresent.
         MarginOverrideOutcome::Cleared | MarginOverrideOutcome::NotPresent => {}
@@ -1526,16 +1639,17 @@ async fn clear_margin_route(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
+    let operator_id = principal.operator_id();
     let account_id = match parse_id(&state.config, trace_id, &account_id) {
         Ok(id) => id,
         Err(resp) => return resp,
     };
 
-    let outcome = match clear_margin_override(&state.pool, operator_id, account_id).await {
+    let mut txn = match state.pool.begin().await {
+        Ok(t) => t,
+        Err(e) => return engine_error(&state.config, trace_id, &e.into()),
+    };
+    let outcome = match clear_margin_override(&mut *txn, operator_id, account_id).await {
         Ok(o) => o,
         Err(e) => return engine_error(&state.config, trace_id, &e),
     };
@@ -1547,20 +1661,23 @@ async fn clear_margin_route(
         MarginOverrideOutcome::Set => true,
     };
     if cleared {
-        record_audit_best_effort(
-            &state.pool,
-            &AuditEntry {
-                actor_kind: ActorKind::Operator,
-                actor_id: principal.actor_id(),
-                action: "account.margin.clear".into(),
-                target_type: "account".into(),
-                target_id: account_id.to_string(),
-                prev_state: None,
-                new_state: Some(json!({ "cleared": true })),
-                request_id: Some(trace_id),
-            },
+        if let Err(resp) = commit_audited(
+            &state,
+            trace_id,
+            txn,
+            &AuditEntry::by(
+                &principal,
+                trace_id,
+                "account.margin.clear",
+                "account",
+                account_id,
+            )
+            .after(json!({ "cleared": true })),
         )
-        .await;
+        .await
+        {
+            return resp;
+        }
     }
 
     json_response(
@@ -1580,6 +1697,7 @@ async fn clear_margin_route(
 
 /// `POST /control/v1/accounts/{account_id}/keys` — create an api key.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreateKeyBody {
     /// The data-plane scopes the key carries. Must be non-empty and registered
     /// in the scope registry.
@@ -1598,22 +1716,22 @@ async fn create_key_route(
     State(state): State<ControlState>,
     Path(account_id): Path<String>,
     headers: HeaderMap,
-    body: Option<Json<CreateKeyBody>>,
+    OptionalJson(body): OptionalJson<CreateKeyBody>,
 ) -> Response {
     let trace_id = new_trace_id();
     let account_id = match parse_id(&state.config, trace_id, &account_id) {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let principal = match authorize_account_scope(&state, &headers, trace_id, account_id).await {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
-    let Some(Json(body)) = body else {
+    let principal =
+        match authorize_account_scope(&state, &headers, trace_id, account_id, SCOPE_KEYS_MANAGE)
+            .await
+        {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
+    let operator_id = principal.operator_id();
+    let Some(body) = body else {
         return Problem::of("invalid-body", "a key body is required")
             .into_response_with(&state.config.problem_type_base, trace_id);
     };
@@ -1641,6 +1759,7 @@ async fn create_key_route(
         &body.scopes,
         body.rate_limit_per_min,
         body.label.as_deref(),
+        principal.credential_row_id(),
     )
     .await
     {
@@ -1651,22 +1770,20 @@ async fn create_key_route(
 
     if let Err(e) = audit::record(
         &mut *txn,
-        &AuditEntry {
-            actor_kind: ActorKind::from_principal(&principal),
-            actor_id: principal.actor_id(),
-            action: "key.create".into(),
-            target_type: "api_key".into(),
-            target_id: created.key_id.to_string(),
-            prev_state: None,
-            new_state: Some(json!({
-                "account_id": account_id,
-                "prefix": created.prefix,
-                "scopes": created.scopes,
-                "rate_limit_per_min": created.rate_limit_per_min,
-                "label_set": body.label.is_some(),
-            })),
-            request_id: Some(trace_id),
-        },
+        &AuditEntry::by(
+            &principal,
+            trace_id,
+            "key.create",
+            "api_key",
+            created.key_id,
+        )
+        .after(json!({
+            "account_id": account_id,
+            "prefix": created.prefix,
+            "scopes": created.scopes,
+            "rate_limit_per_min": created.rate_limit_per_min,
+            "label_set": body.label.is_some(),
+        })),
     )
     .await
     {
@@ -1685,6 +1802,7 @@ async fn create_key_route(
             "prefix": created.prefix,
             "scopes": created.scopes,
             "rate_limit_per_min": created.rate_limit_per_min,
+            "issued_by": principal.credential_row_id(),
             "created_at": created.created_at,
         }),
     )
@@ -1695,43 +1813,44 @@ async fn list_keys_route(
     State(state): State<ControlState>,
     Path(account_id): Path<String>,
     headers: HeaderMap,
-    Query(params): Query<ListParams>,
+    Params(params): Params<ListParams>,
 ) -> Response {
     let trace_id = new_trace_id();
     let account_id = match parse_id(&state.config, trace_id, &account_id) {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let principal = match authorize_account_scope(&state, &headers, trace_id, account_id).await {
-        Ok(p) => p,
+    let principal =
+        match authorize_account_scope(&state, &headers, trace_id, account_id, SCOPE_KEYS_MANAGE)
+            .await
+        {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
+    let operator_id = principal.operator_id();
+    let page = match params.page(&state.config, trace_id) {
+        Ok(page) => page,
         Err(resp) => return resp,
     };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
-    let limit = clamp_limit(params.limit);
-    let keys = match queries::list_account_keys(&state.pool, operator_id, account_id, limit).await {
+    let keys = match queries::list_account_keys(&state.pool, operator_id, account_id, page).await {
         Ok(Some(k)) => k,
         Ok(None) => return not_found(&state.config, trace_id),
         Err(e) => return engine_error(&state.config, trace_id, &e),
     };
-    let data = keys
-        .into_iter()
-        .map(|k| {
-            json!({
-                "key_id": k.key_id,
-                "prefix": k.prefix,
-                "scopes": k.scopes,
-                "rate_limit_per_min": k.rate_limit_per_min,
-                "label": k.label,
-                "created_at": k.created_at,
-                "last_used_at": k.last_used_at,
-                "revoked_at": k.revoked_at,
-            })
+    let page = keys.map(|k| {
+        json!({
+            "key_id": k.key_id,
+            "prefix": k.prefix,
+            "scopes": k.scopes,
+            "rate_limit_per_min": k.rate_limit_per_min,
+            "label": k.label,
+            "issued_by": k.issued_by,
+            "created_at": k.created_at,
+            "last_used_at": k.last_used_at,
+            "revoked_at": k.revoked_at,
         })
-        .collect();
-    list_envelope(StatusCode::OK, trace_id, data)
+    });
+    page_envelope(trace_id, page)
 }
 
 /// `POST .../keys/{key_id}/revoke` — revoke an account's key.
@@ -1749,14 +1868,14 @@ async fn revoke_key_route(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let principal = match authorize_account_scope(&state, &headers, trace_id, account_id).await {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
+    let principal =
+        match authorize_account_scope(&state, &headers, trace_id, account_id, SCOPE_KEYS_MANAGE)
+            .await
+        {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
+    let operator_id = principal.operator_id();
 
     let mut txn = match state.pool.begin().await {
         Ok(t) => t,
@@ -1774,16 +1893,9 @@ async fn revoke_key_route(
     if changed {
         if let Err(e) = audit::record(
             &mut *txn,
-            &AuditEntry {
-                actor_kind: ActorKind::from_principal(&principal),
-                actor_id: principal.actor_id(),
-                action: "key.revoke".into(),
-                target_type: "api_key".into(),
-                target_id: key_id.to_string(),
-                prev_state: Some(json!({ "revoked_at": Value::Null })),
-                new_state: Some(json!({ "revoked": true })),
-                request_id: Some(trace_id),
-            },
+            &AuditEntry::by(&principal, trace_id, "key.revoke", "api_key", key_id)
+                .before(json!({ "revoked_at": Value::Null }))
+                .after(json!({ "revoked": true })),
         )
         .await
         {
@@ -1802,6 +1914,7 @@ async fn revoke_key_route(
 
 /// `POST .../keys/{key_id}/relabel` — rename an account's key.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RelabelBody {
     #[serde(default)]
     label: Option<String>,
@@ -1811,7 +1924,7 @@ async fn relabel_key_route(
     State(state): State<ControlState>,
     Path((account_id, key_id)): Path<(String, String)>,
     headers: HeaderMap,
-    body: Option<Json<RelabelBody>>,
+    OptionalJson(body): OptionalJson<RelabelBody>,
 ) -> Response {
     let trace_id = new_trace_id();
     let account_id = match parse_id(&state.config, trace_id, &account_id) {
@@ -1822,15 +1935,15 @@ async fn relabel_key_route(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let principal = match authorize_account_scope(&state, &headers, trace_id, account_id).await {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
-    let label = body.and_then(|b| b.0.label);
+    let principal =
+        match authorize_account_scope(&state, &headers, trace_id, account_id, SCOPE_KEYS_MANAGE)
+            .await
+        {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
+    let operator_id = principal.operator_id();
+    let label = body.and_then(|b| b.label);
 
     let mut txn = match state.pool.begin().await {
         Ok(t) => t,
@@ -1849,16 +1962,8 @@ async fn relabel_key_route(
     };
     if let Err(e) = audit::record(
         &mut *txn,
-        &AuditEntry {
-            actor_kind: ActorKind::from_principal(&principal),
-            actor_id: principal.actor_id(),
-            action: "key.relabel".into(),
-            target_type: "api_key".into(),
-            target_id: key_id.to_string(),
-            prev_state: None,
-            new_state: Some(json!({ "label_set": label.is_some() })),
-            request_id: Some(trace_id),
-        },
+        &AuditEntry::by(&principal, trace_id, "key.relabel", "api_key", key_id)
+            .after(json!({ "label_set": label.is_some() })),
     )
     .await
     {
@@ -1901,6 +2006,7 @@ async fn relabel_key_route(
 /// every operator/account; `operator` pins it to the registrar only; `account`
 /// pins it to a named account the registrar owns (requires `scope_account_id`).
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RegisterWalletBody {
     label: String,
     address: String,
@@ -1914,53 +2020,29 @@ struct RegisterWalletBody {
 async fn register_wallet_route(
     State(state): State<ControlState>,
     headers: HeaderMap,
-    body: Option<Json<RegisterWalletBody>>,
+    OptionalJson(body): OptionalJson<RegisterWalletBody>,
 ) -> Response {
     let trace_id = new_trace_id();
     let principal = match authorize_root(&state, &headers, trace_id).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = principal
-        .operator_id()
-        .expect("operator root principal carries an operator id");
-    let Some(Json(body)) = body else {
+    let operator_id = principal.operator_id();
+    let Some(body) = body else {
         return Problem::of("invalid-body", "a wallet body is required")
             .into_response_with(&state.config.problem_type_base, trace_id);
     };
     let network = match Network::parse(&body.network) {
         Ok(n) => n,
-        Err(_) => {
+        Err(e) => {
             return Problem::of(
                 "validation-failed",
                 "network must be mainnet, preprod, or preview",
             )
+            .caused_by(&e)
             .into_response_with(&state.config.problem_type_base, trace_id)
         }
     };
-
-    // Validate the address is a Cardano payment address on the requested network
-    // BEFORE creating any row: a malformed address, or one whose network-id does
-    // not match `network`, is a 422 rather than a row the signer can never back.
-    // The two test networks share a network id, so this catches a mainnet/testnet
-    // mix-up; the deployment's own network distinguishes preprod from preview.
-    match address_network_id(&body.address) {
-        Some(id) if id == network.network_id() => {}
-        Some(_) => {
-            return Problem::of(
-                "validation-failed",
-                "the address network does not match the requested network",
-            )
-            .into_response_with(&state.config.problem_type_base, trace_id)
-        }
-        None => {
-            return Problem::of(
-                "validation-failed",
-                "address is not a valid Cardano payment address",
-            )
-            .into_response_with(&state.config.problem_type_base, trace_id)
-        }
-    }
 
     // Confirm the instance physically holds a verified signer for this address
     // BEFORE writing a row. The keyring already derived the address from the signing
@@ -1970,27 +2052,42 @@ async fn register_wallet_route(
     // unsignable wallet is auto-granted, has externally-funded UTxOs ingested for
     // it, and is pickable by the scheduler, only for every submit to fail at
     // signing.
-    if !state.wallet_keys.iter().any(|k| k.address == body.address) {
-        return Problem::of(
-            "validation-failed",
-            "no verified Cardano signing key for this address is held by this instance",
-        )
-        .into_response_with(&state.config.problem_type_base, trace_id);
+    let held = state
+        .wallet_keys
+        .iter()
+        .find(|key| key.address == body.address);
+    let refusal = match held {
+        None => Some(
+            "no verified Cardano signing key for this address is held by this instance".to_string(),
+        ),
+        // Nothing would ever be published from it here.
+        Some(key) if key.network != network => Some(format!(
+            "this instance publishes on {}, not on {}",
+            key.network.as_str(),
+            network.as_str()
+        )),
+        Some(_) => None,
+    };
+    if let Some(refusal) = refusal {
+        return Problem::of("validation-failed", refusal)
+            .into_response_with(&state.config.problem_type_base, trace_id);
     }
 
     // Resolve the spend scope the registration grants: the body's `scope` when
     // present, else the instance default. An `account` scope must name an account
     // the registrar owns (a cross-operator account grant is forbidden).
-    let scope = match resolve_register_scope(
+    let default = state.config.default_wallet_scope.as_str();
+    let scope = match named_scope(
         &state,
         operator_id,
-        body.scope.as_deref(),
+        body.scope.as_deref().unwrap_or(default),
         body.scope_account_id.as_deref(),
+        "scope_account_id",
         trace_id,
     )
     .await
     {
-        Ok(scope) => scope,
+        Ok(scope) => scope.of_wallet(operator_id),
         Err(resp) => return resp,
     };
 
@@ -2002,8 +2099,12 @@ async fn register_wallet_route(
     // wallet on the next worker tick instead. The grant id is returned so the caller
     // can revoke this auto-issued grant without a second list call (mirrors the
     // storage source register response).
+    let mut txn = match state.pool.begin().await {
+        Ok(t) => t,
+        Err(e) => return engine_error(&state.config, trace_id, &e.into()),
+    };
     let (registered, grant_id) = match register_wallet_and_grant(
-        &state.pool,
+        &mut *txn,
         operator_id,
         &body.label,
         &body.address,
@@ -2030,30 +2131,33 @@ async fn register_wallet_route(
         Err(e) => return engine_error(&state.config, trace_id, &e),
     };
 
-    record_audit_best_effort(
-        &state.pool,
-        &AuditEntry {
-            actor_kind: ActorKind::Operator,
-            actor_id: Some(operator_id),
-            action: "wallet.register".into(),
-            target_type: "operator_wallet".into(),
-            target_id: registered.wallet_id.to_string(),
-            prev_state: None,
-            new_state: Some(json!({
-                "label": body.label,
-                "address": body.address,
-                "network": network.as_str(),
-                "inserted": registered.inserted,
-                "scope": grant_scope_kind(scope),
-                "grant_id": grant_id,
-            })),
-            request_id: Some(trace_id),
-        },
+    if let Err(resp) = commit_audited(
+        &state,
+        trace_id,
+        txn,
+        &AuditEntry::by(
+            &principal,
+            trace_id,
+            "wallet.register",
+            "operator_wallet",
+            registered.wallet_id,
+        )
+        .after(json!({
+            "label": body.label,
+            "address": body.address,
+            "network": network.as_str(),
+            "inserted": registered.inserted,
+            "scope": grant_scope_kind(scope),
+            "grant_id": grant_id,
+        })),
     )
-    .await;
+    .await
+    {
+        return resp;
+    }
 
     json_response(
-        StatusCode::CREATED,
+        created_or_ok(registered.inserted),
         trace_id,
         json!({
             "wallet_id": registered.wallet_id,
@@ -2063,54 +2167,71 @@ async fn register_wallet_route(
     )
 }
 
-/// Resolve the spend scope a registration confers, or a ready problem response.
+/// Whom a registration or a grant lets spend from a wallet or a storage source.
+#[derive(Clone, Copy)]
+enum NamedScope {
+    Service,
+    /// The operator that asks. It names no other one.
+    Operator,
+    Account(Uuid),
+}
+
+impl NamedScope {
+    fn of_wallet(self, operator_id: Uuid) -> GrantScope {
+        match self {
+            Self::Service => GrantScope::Service,
+            Self::Operator => GrantScope::Operator { operator_id },
+            Self::Account(account_id) => GrantScope::Account { account_id },
+        }
+    }
+
+    fn of_source(self, operator_id: Uuid) -> StorageGrantScope {
+        match self {
+            Self::Service => StorageGrantScope::Service,
+            Self::Operator => StorageGrantScope::Operator { operator_id },
+            Self::Account(account_id) => StorageGrantScope::Account { account_id },
+        }
+    }
+}
+
+/// The scope that a request names, or a ready problem response.
 ///
-/// An omitted `scope` uses the instance's `default_wallet_scope`. An explicit
-/// `service`/`operator` resolves directly (operator pins to the registrar). An
-/// `account` scope requires a `scope_account_id` the registrar owns: a
-/// cross-operator account grant is rejected (the account must belong to the
-/// registering operator), and a missing account is shaped like any not-found
-/// resource (no cross-tenant existence oracle).
+/// `account` goes with the account it is for, which `account_field` names, and with no other
+/// scope: a request that names an account is not carried out for more than that one. The
+/// account must be one of the operator's own, and is not found otherwise.
 #[allow(clippy::result_large_err)]
-async fn resolve_register_scope(
+async fn named_scope(
     state: &ControlState,
     operator_id: Uuid,
-    scope: Option<&str>,
-    scope_account_id: Option<&str>,
+    scope: &str,
+    account_id: Option<&str>,
+    account_field: &str,
     trace_id: Uuid,
-) -> std::result::Result<GrantScope, Response> {
-    let base = &state.config.problem_type_base;
-    match scope {
-        None => Ok(match state.config.default_wallet_scope {
-            DefaultWalletScope::Service => GrantScope::Service,
-            DefaultWalletScope::Operator => GrantScope::Operator { operator_id },
-        }),
-        Some("service") => Ok(GrantScope::Service),
-        Some("operator") => Ok(GrantScope::Operator { operator_id }),
-        Some("account") => {
-            let raw = scope_account_id.ok_or_else(|| {
-                Problem::of(
-                    "validation-failed",
-                    "an account scope requires scope_account_id",
-                )
-                .into_response_with(base, trace_id)
-            })?;
+) -> std::result::Result<NamedScope, Response> {
+    let refuse = |detail: String| {
+        Err(Problem::of("validation-failed", detail)
+            .into_response_with(&state.config.problem_type_base, trace_id))
+    };
+    let named = match scope {
+        "service" => NamedScope::Service,
+        "operator" => NamedScope::Operator,
+        "account" => {
+            let Some(raw) = account_id else {
+                return refuse(format!("an account scope requires {account_field}"));
+            };
             let account_id = parse_id(&state.config, trace_id, raw)?;
-            // The registrar may grant account scope only for an account it owns.
-            let owns = account_belongs_to_operator(&state.pool, operator_id, account_id)
-                .await
-                .map_err(|e| engine_error(&state.config, trace_id, &e))?;
-            if !owns {
-                return Err(not_found(&state.config, trace_id));
-            }
-            Ok(GrantScope::Account { account_id })
+            return match account_belongs_to_operator(&state.pool, operator_id, account_id).await {
+                Ok(true) => Ok(NamedScope::Account(account_id)),
+                Ok(false) => Err(not_found(&state.config, trace_id)),
+                Err(e) => Err(engine_error(&state.config, trace_id, &e)),
+            };
         }
-        Some(_) => Err(Problem::of(
-            "validation-failed",
-            "scope must be service, operator, or account",
-        )
-        .into_response_with(base, trace_id)),
+        _ => return refuse("scope must be service, operator, or account".into()),
+    };
+    if account_id.is_some() {
+        return refuse(format!("{account_field} goes with an account scope only"));
     }
+    Ok(named)
 }
 
 /// The wire token a [`GrantScope`] records on its audit row.
@@ -2126,39 +2247,40 @@ fn grant_scope_kind(scope: GrantScope) -> &'static str {
 async fn list_wallets_route(
     State(state): State<ControlState>,
     headers: HeaderMap,
-    Query(params): Query<ListParams>,
+    Params(params): Params<ListParams>,
 ) -> Response {
     let trace_id = new_trace_id();
     let principal = match authorize_operator(&state, &headers, trace_id).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = principal
-        .operator_id()
-        .expect("operator principal carries an operator id");
-    let limit = clamp_limit(params.limit);
+    let operator_id = principal.operator_id();
+    let page = match params.page(&state.config, trace_id) {
+        Ok(page) => page,
+        Err(resp) => return resp,
+    };
 
-    let wallets = match queries::list_wallets(&state.pool, operator_id, limit).await {
+    let wallets = match queries::list_wallets(&state.pool, operator_id, page).await {
         Ok(w) => w,
         Err(e) => return engine_error(&state.config, trace_id, &e),
     };
-    let data = wallets
-        .into_iter()
-        .map(|w| {
-            json!({
-                "wallet_id": w.wallet_id,
-                "operator_id": w.registrar_operator_id,
-                "label": w.label,
-                "address": w.address,
-                "network": w.network.as_str(),
-                "status": w.status.as_str(),
-                "available_utxos": w.available_utxos,
-                "canonical_utxos": w.canonical_utxos,
-                "created_at": w.created_at,
-            })
+    let page = wallets.map(|w| {
+        json!({
+            "wallet_id": w.wallet_id,
+            "operator_id": w.registrar_operator_id,
+            "label": w.label,
+            "address": w.address,
+            "network": w.network.as_str(),
+            "status": w.status.as_str(),
+            "available_utxos": w.available_utxos,
+            "canonical_utxos": w.canonical_utxos,
+            "available_lovelace": w.available_lovelace,
+            "canonical_lovelace": w.canonical_lovelace,
+            "split_fees_lovelace": w.split_fees_lovelace,
+            "created_at": w.created_at,
         })
-        .collect();
-    list_envelope(StatusCode::OK, trace_id, data)
+    });
+    page_envelope(trace_id, page)
 }
 
 /// `GET /control/v1/wallets/operator-balance` — the operator's live on-chain ADA
@@ -2182,22 +2304,24 @@ async fn list_wallets_route(
 async fn wallet_operator_balance_route(
     State(state): State<ControlState>,
     headers: HeaderMap,
-    Query(params): Query<ListParams>,
+    Params(params): Params<ListParams>,
 ) -> Response {
     let trace_id = new_trace_id();
     let principal = match authorize_operator(&state, &headers, trace_id).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = principal
-        .operator_id()
-        .expect("operator principal carries an operator id");
-    let limit = clamp_limit(params.limit);
+    let operator_id = principal.operator_id();
+    let page = match params.page(&state.config, trace_id) {
+        Ok(page) => page,
+        Err(resp) => return resp,
+    };
 
-    let wallets = match queries::list_wallets(&state.pool, operator_id, limit).await {
+    let wallets = match queries::list_wallets(&state.pool, operator_id, page).await {
         Ok(w) => w,
         Err(e) => return engine_error(&state.config, trace_id, &e),
     };
+    let (wallets, next) = (wallets.rows, wallets.next);
 
     let Some(chain) = state.chain.clone() else {
         // No chain seam wired (the test constructors): emit the wallet ids with the
@@ -2213,6 +2337,8 @@ async fn wallet_operator_balance_route(
                 "chain_configured": false,
                 "fetched_at": chrono::Utc::now(),
                 "balances": balances,
+                "has_more": next.is_some(),
+                "next_cursor": next,
             }),
         );
     };
@@ -2235,12 +2361,7 @@ async fn wallet_operator_balance_route(
         }
     };
     // Read each wallet's balance with bounded concurrency, then collect under an
-    // overall wall-clock budget. The per-wallet read is a single Koios
-    // `/address_utxos` page — the same read the coin selector trusts as the
-    // wallet's full UTxO set. Operator signing wallets are kept to a small
-    // canonical band that never approaches a page, so the lovelace sum is exact in
-    // practice; were a page ever truncated it could only under-report, the safe
-    // direction for a "top this up" signal.
+    // overall wall-clock budget.
     // Snapshot the fields each read needs as owned values so the concurrent futures
     // borrow nothing from the roster (a borrowed `&WalletSummary` can't satisfy the
     // handler's lifetime bound through the stream).
@@ -2253,17 +2374,16 @@ async fn wallet_operator_balance_route(
         futures_util::stream::iter(read_inputs.into_iter().map(|(idx, address, network)| {
             let client = client.clone();
             let koios = chain.koios.clone();
+            let egress = chain.egress.clone();
             async move {
                 let source = KoiosUtxoSource::with_client(
                     client,
                     koios.base_url_for(network),
                     koios.api_key.clone(),
+                    egress,
                 );
-                let outcome = match source.address_utxos(&address).await {
-                    Ok(utxos) => {
-                        let total: u128 = utxos.iter().map(|u| u128::from(u.lovelace)).sum();
-                        (Some(total.to_string()), None)
-                    }
+                let outcome = match source.address_lovelace(&address).await {
+                    Ok(total) => (Some(total.to_string()), None),
                     Err(e) => (None, Some(e.to_string())),
                 };
                 (idx, outcome)
@@ -2271,11 +2391,11 @@ async fn wallet_operator_balance_route(
         }))
         .buffer_unordered(WALLET_BALANCE_READ_CONCURRENCY);
 
-    // Drain into roster order. Any wallet still unread when the budget elapses stays
-    // `None` and is surfaced as a deadline error, so the response is bounded even if
-    // a full roster's reads all stall.
+    // Drain into roster order. Any wallet still unread when the time is up stays `None`
+    // and is surfaced as a deadline error: during an outage of the provider each read can
+    // stall for as long as its client waits.
     let mut outcomes: Vec<Option<(Option<String>, Option<String>)>> = vec![None; wallets.len()];
-    let deadline = tokio::time::Instant::now() + WALLET_BALANCE_READ_BUDGET;
+    let deadline = tokio::time::Instant::now() + chain.balance_read_budget;
     let mut reads = reads;
     while let Ok(Some((idx, outcome))) = tokio::time::timeout_at(deadline, reads.next()).await {
         outcomes[idx] = Some(outcome);
@@ -2298,6 +2418,8 @@ async fn wallet_operator_balance_route(
             "chain_configured": true,
             "fetched_at": chrono::Utc::now(),
             "balances": balances,
+            "has_more": next.is_some(),
+            "next_cursor": next,
         }),
     )
 }
@@ -2322,22 +2444,19 @@ async fn drain_wallet_route(
     State(state): State<ControlState>,
     Path(wallet_id): Path<String>,
     headers: HeaderMap,
-    body: Option<Json<ReasonBody>>,
+    OptionalJson(body): OptionalJson<ReasonBody>,
 ) -> Response {
     let trace_id = new_trace_id();
     let principal = match authorize_operator(&state, &headers, trace_id).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
+    let operator_id = principal.operator_id();
     let wallet_id = match parse_id(&state.config, trace_id, &wallet_id) {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let reason = body.and_then(|b| b.0.reason);
+    let reason = body.and_then(|b| b.reason);
 
     let mut txn = match state.pool.begin().await {
         Ok(t) => t,
@@ -2352,16 +2471,15 @@ async fn drain_wallet_route(
         ScopedTransition::Changed { from, to } => {
             if let Err(e) = audit::record(
                 &mut *txn,
-                &AuditEntry {
-                    actor_kind: ActorKind::Operator,
-                    actor_id: principal.actor_id(),
-                    action: "wallet.drain".into(),
-                    target_type: "operator_wallet".into(),
-                    target_id: wallet_id.to_string(),
-                    prev_state: Some(json!({ "status": from.as_str() })),
-                    new_state: Some(json!({ "status": to.as_str(), "reason": reason })),
-                    request_id: Some(trace_id),
-                },
+                &AuditEntry::by(
+                    &principal,
+                    trace_id,
+                    "wallet.drain",
+                    "operator_wallet",
+                    wallet_id,
+                )
+                .before(json!({ "status": from.as_str() }))
+                .after(json!({ "status": to.as_str(), "reason": reason })),
             )
             .await
             {
@@ -2386,22 +2504,19 @@ async fn reactivate_wallet_route(
     State(state): State<ControlState>,
     Path(wallet_id): Path<String>,
     headers: HeaderMap,
-    body: Option<Json<ReasonBody>>,
+    OptionalJson(body): OptionalJson<ReasonBody>,
 ) -> Response {
     let trace_id = new_trace_id();
     let principal = match authorize_operator(&state, &headers, trace_id).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
+    let operator_id = principal.operator_id();
     let wallet_id = match parse_id(&state.config, trace_id, &wallet_id) {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let reason = body.and_then(|b| b.0.reason);
+    let reason = body.and_then(|b| b.reason);
 
     let mut txn = match state.pool.begin().await {
         Ok(t) => t,
@@ -2416,16 +2531,15 @@ async fn reactivate_wallet_route(
         ScopedTransition::Changed { from, to } => {
             if let Err(e) = audit::record(
                 &mut *txn,
-                &AuditEntry {
-                    actor_kind: ActorKind::Operator,
-                    actor_id: principal.actor_id(),
-                    action: "wallet.reactivate".into(),
-                    target_type: "operator_wallet".into(),
-                    target_id: wallet_id.to_string(),
-                    prev_state: Some(json!({ "status": from.as_str() })),
-                    new_state: Some(json!({ "status": to.as_str(), "reason": reason })),
-                    request_id: Some(trace_id),
-                },
+                &AuditEntry::by(
+                    &principal,
+                    trace_id,
+                    "wallet.reactivate",
+                    "operator_wallet",
+                    wallet_id,
+                )
+                .before(json!({ "status": from.as_str() }))
+                .after(json!({ "status": to.as_str(), "reason": reason })),
             )
             .await
             {
@@ -2456,6 +2570,7 @@ async fn reactivate_wallet_route(
 /// `operator` (the registrar), or `account` (a named account the registrar
 /// owns). Issuing is idempotent per scope subject.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct IssueGrantBody {
     scope: String,
     #[serde(default)]
@@ -2466,22 +2581,19 @@ async fn issue_grant_route(
     State(state): State<ControlState>,
     Path(wallet_id): Path<String>,
     headers: HeaderMap,
-    body: Option<Json<IssueGrantBody>>,
+    OptionalJson(body): OptionalJson<IssueGrantBody>,
 ) -> Response {
     let trace_id = new_trace_id();
     let principal = match authorize_operator(&state, &headers, trace_id).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
+    let operator_id = principal.operator_id();
     let wallet_id = match parse_id(&state.config, trace_id, &wallet_id) {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let Some(Json(body)) = body else {
+    let Some(body) = body else {
         return Problem::of("invalid-body", "a grant body is required")
             .into_response_with(&state.config.problem_type_base, trace_id);
     };
@@ -2492,34 +2604,18 @@ async fn issue_grant_route(
     // grantee it explicitly names, which is out of this slice's scope and would
     // be a distinct, audited capability). `account` must name an account the
     // registrar owns.
-    let scope = match body.scope.as_str() {
-        "service" => GrantScope::Service,
-        "operator" => GrantScope::Operator { operator_id },
-        "account" => {
-            let raw = match body.account_id.as_deref() {
-                Some(raw) => raw,
-                None => {
-                    return Problem::of("validation-failed", "an account grant requires account_id")
-                        .into_response_with(&state.config.problem_type_base, trace_id)
-                }
-            };
-            let account_id = match parse_id(&state.config, trace_id, raw) {
-                Ok(id) => id,
-                Err(resp) => return resp,
-            };
-            match account_belongs_to_operator(&state.pool, operator_id, account_id).await {
-                Ok(true) => GrantScope::Account { account_id },
-                Ok(false) => return not_found(&state.config, trace_id),
-                Err(e) => return engine_error(&state.config, trace_id, &e),
-            }
-        }
-        _ => {
-            return Problem::of(
-                "validation-failed",
-                "scope must be service, operator, or account",
-            )
-            .into_response_with(&state.config.problem_type_base, trace_id)
-        }
+    let scope = match named_scope(
+        &state,
+        operator_id,
+        &body.scope,
+        body.account_id.as_deref(),
+        "account_id",
+        trace_id,
+    )
+    .await
+    {
+        Ok(scope) => scope.of_wallet(operator_id),
+        Err(resp) => return resp,
     };
 
     let mut txn = match state.pool.begin().await {
@@ -2539,19 +2635,17 @@ async fn issue_grant_route(
     if issued {
         if let Err(e) = audit::record(
             &mut *txn,
-            &AuditEntry {
-                actor_kind: ActorKind::Operator,
-                actor_id: Some(operator_id),
-                action: "wallet.grant.issue".into(),
-                target_type: "wallet_grant".into(),
-                target_id: grant_id.to_string(),
-                prev_state: None,
-                new_state: Some(json!({
-                    "wallet_id": wallet_id,
-                    "scope": grant_scope_kind(scope),
-                })),
-                request_id: Some(trace_id),
-            },
+            &AuditEntry::by(
+                &principal,
+                trace_id,
+                "wallet.grant.issue",
+                "wallet_grant",
+                grant_id,
+            )
+            .after(json!({
+                "wallet_id": wallet_id,
+                "scope": grant_scope_kind(scope),
+            })),
         )
         .await
         {
@@ -2562,7 +2656,7 @@ async fn issue_grant_route(
         return engine_error(&state.config, trace_id, &e.into());
     }
     json_response(
-        StatusCode::CREATED,
+        created_or_ok(issued),
         trace_id,
         json!({ "grant_id": grant_id, "wallet_id": wallet_id, "issued": issued }),
     )
@@ -2584,10 +2678,7 @@ async fn revoke_grant_route(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
+    let operator_id = principal.operator_id();
     let wallet_id = match parse_id(&state.config, trace_id, &wallet_id) {
         Ok(id) => id,
         Err(resp) => return resp,
@@ -2613,16 +2704,15 @@ async fn revoke_grant_route(
     if revoked {
         if let Err(e) = audit::record(
             &mut *txn,
-            &AuditEntry {
-                actor_kind: ActorKind::Operator,
-                actor_id: Some(operator_id),
-                action: "wallet.grant.revoke".into(),
-                target_type: "wallet_grant".into(),
-                target_id: grant_id.to_string(),
-                prev_state: Some(json!({ "revoked_at": Value::Null })),
-                new_state: Some(json!({ "wallet_id": wallet_id, "revoked": true })),
-                request_id: Some(trace_id),
-            },
+            &AuditEntry::by(
+                &principal,
+                trace_id,
+                "wallet.grant.revoke",
+                "wallet_grant",
+                grant_id,
+            )
+            .before(json!({ "revoked_at": Value::Null }))
+            .after(json!({ "wallet_id": wallet_id, "revoked": true })),
         )
         .await
         {
@@ -2675,9 +2765,11 @@ fn normalize_backend(raw: &str) -> Option<&'static str> {
 /// sign is unrepresentable. `scope` is the draw scope the registration confers;
 /// omitted, it defaults to the instance's `default_storage_scope`. The resolved
 /// scope is auto-issued as a grant, so the common case (register and use) needs no
-/// second call; a `service` scope is refused when the backend already has a live
-/// service grant (the single-source rule).
+/// second call. When another source of the operator serves that scope, this one is
+/// registered without a grant and the response names the other: that is how a rotation
+/// starts, and [`transfer_source_route`] is what moves the uploads over.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RegisterSourceBody {
     label: String,
     backend: String,
@@ -2691,17 +2783,15 @@ struct RegisterSourceBody {
 async fn register_source_route(
     State(state): State<ControlState>,
     headers: HeaderMap,
-    body: Option<Json<RegisterSourceBody>>,
+    OptionalJson(body): OptionalJson<RegisterSourceBody>,
 ) -> Response {
     let trace_id = new_trace_id();
     let principal = match authorize_root(&state, &headers, trace_id).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = principal
-        .operator_id()
-        .expect("operator root principal carries an operator id");
-    let Some(Json(body)) = body else {
+    let operator_id = principal.operator_id();
+    let Some(body) = body else {
         return Problem::of("invalid-body", "a funding source body is required")
             .into_response_with(&state.config.problem_type_base, trace_id);
     };
@@ -2732,21 +2822,27 @@ async fn register_source_route(
     // Resolve the draw scope the registration grants: the body's `scope` when
     // present, else the instance default. An `account` scope must name an account
     // the registrar owns (a cross-operator account grant is forbidden).
-    let scope = match resolve_register_storage_scope(
+    let default = state.config.default_storage_scope.as_str();
+    let scope = match named_scope(
         &state,
         operator_id,
-        body.scope.as_deref(),
+        body.scope.as_deref().unwrap_or(default),
         body.scope_account_id.as_deref(),
+        "scope_account_id",
         trace_id,
     )
     .await
     {
-        Ok(scope) => scope,
+        Ok(scope) => scope.of_source(operator_id),
         Err(resp) => return resp,
     };
 
+    let mut txn = match state.pool.begin().await {
+        Ok(t) => t,
+        Err(e) => return engine_error(&state.config, trace_id, &e.into()),
+    };
     let outcome = match register_source(
-        &state.pool,
+        &mut *txn,
         operator_id,
         &body.label,
         backend,
@@ -2774,14 +2870,16 @@ async fn register_source_route(
 
     // Auto-grant the resolved scope so the common case (register and use) needs no
     // second call. Idempotent per `(backend, scope subject)`: re-registering an
-    // existing source re-asserts the grant rather than duplicating it. A `service`
-    // scope for a backend that already has a live service grant converges on that
-    // existing grant (the single-source rule), so a second source cannot silently
-    // become a second service default.
-    let grant_id =
-        match issue_storage_grant(&state.pool, operator_id, registered.source_id, scope).await {
-            Ok(Some(StorageIssueOutcome::Issued { grant_id }))
-            | Ok(Some(StorageIssueOutcome::AlreadyGranted { grant_id })) => grant_id,
+    // existing source re-asserts the grant rather than duplicating it.
+    let (grant_id, serving_source_id) =
+        match issue_storage_grant(&mut *txn, operator_id, registered.source_id, scope).await {
+            Ok(Some(
+                StorageIssueOutcome::Issued { grant_id }
+                | StorageIssueOutcome::AlreadyGranted { grant_id },
+            )) => (Some(grant_id), Some(registered.source_id)),
+            Ok(Some(StorageIssueOutcome::HeldByOwnSource { source_id })) => (None, Some(source_id)),
+            // A source that was drained before is renamed, and stays out of service.
+            Ok(Some(StorageIssueOutcome::SourceNotActive)) => (None, None),
             // The backend's service default is already held by another operator. The
             // per-backend single-source rule allows exactly one live service grant, so
             // a second operator cannot register a second service default. Report the
@@ -2800,89 +2898,41 @@ async fn register_source_route(
             Err(e) => return engine_error(&state.config, trace_id, &e),
         };
 
-    record_audit_best_effort(
-        &state.pool,
-        &AuditEntry {
-            actor_kind: ActorKind::Operator,
-            actor_id: Some(operator_id),
-            action: "storage.register".into(),
-            target_type: "storage_funding_source".into(),
-            target_id: registered.source_id.to_string(),
-            prev_state: None,
-            new_state: Some(json!({
-                "label": body.label,
-                "backend": backend,
-                "address": body.address,
-                "inserted": registered.inserted,
-                "scope": storage_grant_scope_kind(scope),
-                "grant_id": grant_id,
-            })),
-            request_id: Some(trace_id),
-        },
+    if let Err(resp) = commit_audited(
+        &state,
+        trace_id,
+        txn,
+        &AuditEntry::by(
+            &principal,
+            trace_id,
+            "storage.register",
+            "storage_funding_source",
+            registered.source_id,
+        )
+        .after(json!({
+            "label": body.label,
+            "backend": backend,
+            "address": body.address,
+            "inserted": registered.inserted,
+            "scope": storage_grant_scope_kind(scope),
+            "grant_id": grant_id,
+        })),
     )
-    .await;
+    .await
+    {
+        return resp;
+    }
 
     json_response(
-        StatusCode::CREATED,
+        created_or_ok(registered.inserted),
         trace_id,
         json!({
             "source_id": registered.source_id,
             "created": registered.inserted,
             "grant_id": grant_id,
+            "serving_source_id": serving_source_id,
         }),
     )
-}
-
-/// Resolve the draw scope a source registration confers, or a ready problem
-/// response.
-///
-/// An omitted `scope` uses the instance's `default_storage_scope`. An explicit
-/// `service`/`operator` resolves directly (operator pins to the registrar). An
-/// `account` scope requires a `scope_account_id` the registrar owns: a
-/// cross-operator account grant is rejected, and a missing account is shaped like
-/// any not-found resource (no cross-tenant existence oracle). The owner-belongs
-/// check also lives in the engine `issue_grant`, so this is a fast-fail before the
-/// register write, not the only gate.
-#[allow(clippy::result_large_err)]
-async fn resolve_register_storage_scope(
-    state: &ControlState,
-    operator_id: Uuid,
-    scope: Option<&str>,
-    scope_account_id: Option<&str>,
-    trace_id: Uuid,
-) -> std::result::Result<StorageGrantScope, Response> {
-    let base = &state.config.problem_type_base;
-    match scope {
-        None => Ok(match state.config.default_storage_scope {
-            DefaultStorageScope::Service => StorageGrantScope::Service,
-            DefaultStorageScope::Operator => StorageGrantScope::Operator { operator_id },
-        }),
-        Some("service") => Ok(StorageGrantScope::Service),
-        Some("operator") => Ok(StorageGrantScope::Operator { operator_id }),
-        Some("account") => {
-            let raw = scope_account_id.ok_or_else(|| {
-                Problem::of(
-                    "validation-failed",
-                    "an account scope requires scope_account_id",
-                )
-                .into_response_with(base, trace_id)
-            })?;
-            let account_id = parse_id(&state.config, trace_id, raw)?;
-            // The registrar may grant account scope only for an account it owns.
-            let owns = account_belongs_to_operator(&state.pool, operator_id, account_id)
-                .await
-                .map_err(|e| engine_error(&state.config, trace_id, &e))?;
-            if !owns {
-                return Err(not_found(&state.config, trace_id));
-            }
-            Ok(StorageGrantScope::Account { account_id })
-        }
-        Some(_) => Err(Problem::of(
-            "validation-failed",
-            "scope must be service, operator, or account",
-        )
-        .into_response_with(base, trace_id)),
-    }
 }
 
 /// The wire token a [`StorageGrantScope`] records on its audit row.
@@ -2899,43 +2949,43 @@ fn storage_grant_scope_kind(scope: StorageGrantScope) -> &'static str {
 async fn list_sources_route(
     State(state): State<ControlState>,
     headers: HeaderMap,
-    Query(params): Query<ListParams>,
+    Params(params): Params<ListParams>,
 ) -> Response {
     let trace_id = new_trace_id();
     let principal = match authorize_operator(&state, &headers, trace_id).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = principal
-        .operator_id()
-        .expect("operator principal carries an operator id");
-    let limit = clamp_limit(params.limit);
+    let operator_id = principal.operator_id();
+    let page = match params.page(&state.config, trace_id) {
+        Ok(page) => page,
+        Err(resp) => return resp,
+    };
 
-    let sources = match list_sources(&state.pool, operator_id, limit).await {
+    let sources = match list_sources(&state.pool, operator_id, page).await {
         Ok(s) => s,
         Err(e) => return engine_error(&state.config, trace_id, &e),
     };
-    let data = sources
-        .into_iter()
-        .map(|s| {
-            json!({
-                "source_id": s.source_id,
-                "operator_id": s.owner_operator_id,
-                "label": s.label,
-                "backend": s.backend,
-                "arweave_address": s.arweave_address,
-                "status": s.status.as_str(),
-                "winc_balance": s.winc_balance.map(|w| w.to_string()),
-                "fundable_bytes": s.fundable_bytes,
-                "last_reconciled_at": s.last_reconciled_at,
-                "last_error": s.last_error,
-                // The cached balance is stale when a refresh failed; surface it so an
-                // operator does not read an unreconciled or errored balance as fresh.
-                "stale": s.last_error.is_some() || s.last_reconciled_at.is_none(),
-            })
+    let page = sources.map(|s| {
+        json!({
+            "source_id": s.source_id,
+            "operator_id": s.owner_operator_id,
+            "label": s.label,
+            "backend": s.backend,
+            "arweave_address": s.arweave_address,
+            "status": s.status.as_str(),
+            "live_grants": s.live_grants,
+            "unsettled_uploads": s.unsettled_uploads,
+            "winc_balance": s.winc_balance.map(|w| w.to_string()),
+            "fundable_bytes": s.fundable_bytes,
+            "last_reconciled_at": s.last_reconciled_at,
+            "last_error": s.last_error,
+            // The cached balance is stale when a refresh failed; surface it so an
+            // operator does not read an unreconciled or errored balance as fresh.
+            "stale": s.last_error.is_some() || s.last_reconciled_at.is_none(),
         })
-        .collect();
-    list_envelope(StatusCode::OK, trace_id, data)
+    });
+    page_envelope(trace_id, page)
 }
 
 /// `POST /control/v1/storage/sources/{source_id}/drain` — transition active ->
@@ -2944,22 +2994,19 @@ async fn drain_source_route(
     State(state): State<ControlState>,
     Path(source_id): Path<String>,
     headers: HeaderMap,
-    body: Option<Json<ReasonBody>>,
+    OptionalJson(body): OptionalJson<ReasonBody>,
 ) -> Response {
     let trace_id = new_trace_id();
     let principal = match authorize_operator(&state, &headers, trace_id).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
+    let operator_id = principal.operator_id();
     let source_id = match parse_id(&state.config, trace_id, &source_id) {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let reason = body.and_then(|b| b.0.reason);
+    let reason = body.and_then(|b| b.reason);
 
     let mut txn = match state.pool.begin().await {
         Ok(t) => t,
@@ -2970,20 +3017,19 @@ async fn drain_source_route(
         Err(e) => return engine_error(&state.config, trace_id, &e),
     };
     let (changed, status) = match change {
-        ScopedTransition::NotFound => return not_found(&state.config, trace_id),
-        ScopedTransition::Changed { from, to } => {
+        DrainOutcome::NotFound => return not_found(&state.config, trace_id),
+        DrainOutcome::InUse => {
+            return Problem::of(
+                "source-in-use",
+                "uploads draw from this source; transfer its grants to another source first, or revoke them",
+            )
+            .into_response_with(&state.config.problem_type_base, trace_id)
+        }
+        DrainOutcome::Drained => {
+            let to = SourceStatus::Draining;
             if let Err(e) = audit::record(
                 &mut *txn,
-                &AuditEntry {
-                    actor_kind: ActorKind::Operator,
-                    actor_id: principal.actor_id(),
-                    action: "storage.drain".into(),
-                    target_type: "storage_funding_source".into(),
-                    target_id: source_id.to_string(),
-                    prev_state: Some(json!({ "status": from.as_str() })),
-                    new_state: Some(json!({ "status": to.as_str(), "reason": reason })),
-                    request_id: Some(trace_id),
-                },
+                &AuditEntry::by(&principal, trace_id, "storage.drain", "storage_funding_source", source_id).before(json!({ "status": SourceStatus::Active.as_str() })).after(json!({ "status": to.as_str(), "reason": reason })),
             )
             .await
             {
@@ -2991,7 +3037,7 @@ async fn drain_source_route(
             }
             (true, to)
         }
-        ScopedTransition::Unchanged { status } => (false, status),
+        DrainOutcome::Unchanged { status } => (false, status),
     };
     if let Err(e) = txn.commit().await {
         return engine_error(&state.config, trace_id, &e.into());
@@ -3003,13 +3049,97 @@ async fn drain_source_route(
     )
 }
 
+/// `POST /control/v1/storage/sources/{source_id}/transfer` — move the uploads that draw from
+/// this source to another one: all its live grants, at once.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransferSourceBody {
+    to_source_id: String,
+}
+
+async fn transfer_source_route(
+    State(state): State<ControlState>,
+    Path(source_id): Path<String>,
+    headers: HeaderMap,
+    OptionalJson(body): OptionalJson<TransferSourceBody>,
+) -> Response {
+    let trace_id = new_trace_id();
+    let principal = match authorize_operator(&state, &headers, trace_id).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let operator_id = principal.operator_id();
+    let source_id = match parse_id(&state.config, trace_id, &source_id) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let refused = |code: &str, detail: &str| {
+        Problem::of(code, detail).into_response_with(&state.config.problem_type_base, trace_id)
+    };
+    let Some(body) = body else {
+        return refused("invalid-body", "a body with to_source_id is required");
+    };
+    let to_source_id = match parse_id(&state.config, trace_id, &body.to_source_id) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+
+    let mut txn = match state.pool.begin().await {
+        Ok(t) => t,
+        Err(e) => return engine_error(&state.config, trace_id, &e.into()),
+    };
+    let grants = match transfer_grants(&mut *txn, operator_id, source_id, to_source_id).await {
+        Ok(Some(TransferOutcome::Transferred { grants })) => grants,
+        Ok(Some(TransferOutcome::TargetNotActive)) => {
+            return refused(
+                "source-not-active",
+                "the source to transfer to is draining or retired",
+            )
+        }
+        Ok(Some(TransferOutcome::Incompatible)) => {
+            return refused(
+                "validation-failed",
+                "to_source_id must name another source of the same backend",
+            )
+        }
+        Ok(None) => return not_found(&state.config, trace_id),
+        Err(e) => return engine_error(&state.config, trace_id, &e),
+    };
+    if grants > 0 {
+        if let Err(e) = audit::record(
+            &mut *txn,
+            &AuditEntry::by(
+                &principal,
+                trace_id,
+                "storage.transfer",
+                "storage_funding_source",
+                source_id,
+            )
+            .after(json!({ "to_source_id": to_source_id, "grants": grants })),
+        )
+        .await
+        {
+            return engine_error(&state.config, trace_id, &e);
+        }
+    }
+    if let Err(e) = txn.commit().await {
+        return engine_error(&state.config, trace_id, &e.into());
+    }
+    json_response(
+        StatusCode::OK,
+        trace_id,
+        json!({ "source_id": source_id, "to_source_id": to_source_id, "grants": grants }),
+    )
+}
+
 /// `POST /control/v1/storage/sources/{source_id}/grants` — issue a draw grant.
 ///
 /// Only the source's owner may grant on it (a foreign or missing source is a 404, no
 /// cross-tenant existence oracle). The `scope` is `service` (every account),
 /// `operator` (the registrar), or `account` (a named account the registrar owns).
-/// Issuing is idempotent per `(backend, scope subject)`.
+/// Issuing is idempotent. A scope that another source serves is a conflict.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct IssueSourceGrantBody {
     scope: String,
     #[serde(default)]
@@ -3020,22 +3150,19 @@ async fn issue_source_grant_route(
     State(state): State<ControlState>,
     Path(source_id): Path<String>,
     headers: HeaderMap,
-    body: Option<Json<IssueSourceGrantBody>>,
+    OptionalJson(body): OptionalJson<IssueSourceGrantBody>,
 ) -> Response {
     let trace_id = new_trace_id();
     let principal = match authorize_operator(&state, &headers, trace_id).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
+    let operator_id = principal.operator_id();
     let source_id = match parse_id(&state.config, trace_id, &source_id) {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let Some(Json(body)) = body else {
+    let Some(body) = body else {
         return Problem::of("invalid-body", "a grant body is required")
             .into_response_with(&state.config.problem_type_base, trace_id);
     };
@@ -3044,34 +3171,18 @@ async fn issue_source_grant_route(
     // registrar cannot mint a grant for some other operator through this route).
     // `account` must name an account the registrar owns; the engine `issue_grant`
     // re-checks ownership, so this is a fast pre-check, not the only gate.
-    let scope = match body.scope.as_str() {
-        "service" => StorageGrantScope::Service,
-        "operator" => StorageGrantScope::Operator { operator_id },
-        "account" => {
-            let raw = match body.account_id.as_deref() {
-                Some(raw) => raw,
-                None => {
-                    return Problem::of("validation-failed", "an account grant requires account_id")
-                        .into_response_with(&state.config.problem_type_base, trace_id)
-                }
-            };
-            let account_id = match parse_id(&state.config, trace_id, raw) {
-                Ok(id) => id,
-                Err(resp) => return resp,
-            };
-            match account_belongs_to_operator(&state.pool, operator_id, account_id).await {
-                Ok(true) => StorageGrantScope::Account { account_id },
-                Ok(false) => return not_found(&state.config, trace_id),
-                Err(e) => return engine_error(&state.config, trace_id, &e),
-            }
-        }
-        _ => {
-            return Problem::of(
-                "validation-failed",
-                "scope must be service, operator, or account",
-            )
-            .into_response_with(&state.config.problem_type_base, trace_id)
-        }
+    let scope = match named_scope(
+        &state,
+        operator_id,
+        &body.scope,
+        body.account_id.as_deref(),
+        "account_id",
+        trace_id,
+    )
+    .await
+    {
+        Ok(scope) => scope.of_source(operator_id),
+        Err(resp) => return resp,
     };
 
     let mut txn = match state.pool.begin().await {
@@ -3087,6 +3198,17 @@ async fn issue_source_grant_route(
     let (grant_id, issued) = match outcome {
         StorageIssueOutcome::Issued { grant_id } => (grant_id, true),
         StorageIssueOutcome::AlreadyGranted { grant_id } => (grant_id, false),
+        StorageIssueOutcome::HeldByOwnSource { source_id } => {
+            return Problem::of(
+                "grant-held-by-another-source",
+                format!("source {source_id} serves this scope; transfer its grants or revoke this one there"),
+            )
+            .into_response_with(&state.config.problem_type_base, trace_id)
+        }
+        StorageIssueOutcome::SourceNotActive => {
+            return Problem::of("source-not-active", "the source is draining or retired")
+                .into_response_with(&state.config.problem_type_base, trace_id)
+        }
         // The backend's service default is already held by another operator. The
         // single-source rule allows exactly one live service grant per backend;
         // report the conflict WITHOUT the foreign grant id (it belongs to another
@@ -3102,19 +3224,17 @@ async fn issue_source_grant_route(
     if issued {
         if let Err(e) = audit::record(
             &mut *txn,
-            &AuditEntry {
-                actor_kind: ActorKind::Operator,
-                actor_id: Some(operator_id),
-                action: "storage.grant".into(),
-                target_type: "storage_grant".into(),
-                target_id: grant_id.to_string(),
-                prev_state: None,
-                new_state: Some(json!({
-                    "source_id": source_id,
-                    "scope": storage_grant_scope_kind(scope),
-                })),
-                request_id: Some(trace_id),
-            },
+            &AuditEntry::by(
+                &principal,
+                trace_id,
+                "storage.grant",
+                "storage_grant",
+                grant_id,
+            )
+            .after(json!({
+                "source_id": source_id,
+                "scope": storage_grant_scope_kind(scope),
+            })),
         )
         .await
         {
@@ -3125,7 +3245,7 @@ async fn issue_source_grant_route(
         return engine_error(&state.config, trace_id, &e.into());
     }
     json_response(
-        StatusCode::CREATED,
+        created_or_ok(issued),
         trace_id,
         json!({ "grant_id": grant_id, "source_id": source_id, "issued": issued }),
     )
@@ -3150,10 +3270,7 @@ async fn revoke_source_grant_route(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
+    let operator_id = principal.operator_id();
     let source_id = match parse_id(&state.config, trace_id, &source_id) {
         Ok(id) => id,
         Err(resp) => return resp,
@@ -3179,16 +3296,15 @@ async fn revoke_source_grant_route(
     if revoked {
         if let Err(e) = audit::record(
             &mut *txn,
-            &AuditEntry {
-                actor_kind: ActorKind::Operator,
-                actor_id: Some(operator_id),
-                action: "storage.revoke".into(),
-                target_type: "storage_grant".into(),
-                target_id: grant_id.to_string(),
-                prev_state: Some(json!({ "revoked_at": Value::Null })),
-                new_state: Some(json!({ "source_id": source_id, "revoked": true })),
-                request_id: Some(trace_id),
-            },
+            &AuditEntry::by(
+                &principal,
+                trace_id,
+                "storage.revoke",
+                "storage_grant",
+                grant_id,
+            )
+            .before(json!({ "revoked_at": Value::Null }))
+            .after(json!({ "source_id": source_id, "revoked": true })),
         )
         .await
         {
@@ -3219,15 +3335,11 @@ async fn storage_funding_route(State(state): State<ControlState>, headers: Heade
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = principal
-        .operator_id()
-        .expect("operator principal carries an operator id");
+    let operator_id = principal.operator_id();
 
     // Aggregate across every source the operator owns (not just `active`: a draining
-    // source still carries credit an operator must see). The cap is the same as the
-    // list page size: a single operator is not expected to own thousands of sources,
-    // and the aggregate is over the cached rows.
-    let sources = match list_sources(&state.pool, operator_id, MAX_LIST_LIMIT).await {
+    // source still carries credit an operator must see), over the cached rows.
+    let sources = match list_all_sources(&state.pool, operator_id).await {
         Ok(s) => s,
         Err(e) => return engine_error(&state.config, trace_id, &e),
     };
@@ -3309,17 +3421,17 @@ async fn storage_operator_balance_route(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = principal
-        .operator_id()
-        .expect("operator principal carries an operator id");
+    let operator_id = principal.operator_id();
 
     // The recent conversions are pure database rows, served regardless of the
     // storage configuration (the journal outlives a config change).
-    let recent = match list_operator_topups(&state.pool, operator_id, RECENT_TOPUP_LIMIT).await {
-        Ok(rows) => rows,
-        Err(e) => return engine_error(&state.config, trace_id, &e),
-    };
-    let recent_json: Vec<Value> = recent.iter().map(topup_json).collect();
+    let recent =
+        match list_operator_topups(&state.pool, operator_id, Page::first(RECENT_TOPUP_LIMIT)).await
+        {
+            Ok(rows) => rows,
+            Err(e) => return engine_error(&state.config, trace_id, &e),
+        };
+    let recent_json: Vec<Value> = recent.rows.iter().map(topup_json).collect();
 
     let Some(storage) = state.storage.clone() else {
         return json_response(
@@ -3338,7 +3450,7 @@ async fn storage_operator_balance_route(
 
     // The operator's own sources on this deployment's backend, with their cached
     // reconcile diagnostics.
-    let sources = match list_sources(&state.pool, operator_id, MAX_LIST_LIMIT).await {
+    let sources = match list_all_sources(&state.pool, operator_id).await {
         Ok(s) => s,
         Err(e) => return engine_error(&state.config, trace_id, &e),
     };
@@ -3418,7 +3530,7 @@ async fn storage_operator_balance_route(
                 Ok(balance) => json!({
                     "available": true,
                     "winc": balance.winc.to_string(),
-                    "fundable_bytes": balance.fundable_bytes,
+                    "fundable_bytes": balance.price.bytes_for(balance.winc),
                 }),
                 Err(e) => json!({
                     "available": false,
@@ -3497,6 +3609,7 @@ async fn storage_operator_balance_route(
 /// failure by re-signing; a failed broadcast/registration is recorded on the
 /// returned record and retried forward via the register route.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TopUpBody {
     ar_amount_winston: Value,
     #[serde(default)]
@@ -3508,18 +3621,15 @@ struct TopUpBody {
 async fn storage_topup_route(
     State(state): State<ControlState>,
     headers: HeaderMap,
-    body: Option<Json<TopUpBody>>,
+    OptionalJson(body): OptionalJson<TopUpBody>,
 ) -> Response {
     let trace_id = new_trace_id();
     let principal = match authorize_operator(&state, &headers, trace_id).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
-    let Some(Json(body)) = body else {
+    let operator_id = principal.operator_id();
+    let Some(body) = body else {
         return Problem::of("invalid-body", "a top-up body is required")
             .into_response_with(&state.config.problem_type_base, trace_id);
     };
@@ -3559,16 +3669,32 @@ async fn storage_topup_route(
 
     // Resolve the source being funded: the named one, or the operator's single
     // active source on this backend when unambiguous.
+    let sources = match list_all_sources(&state.pool, operator_id).await {
+        Ok(s) => s,
+        Err(e) => return engine_error(&state.config, trace_id, &e),
+    };
     let source_id = match body.funding_source_id.as_deref() {
-        Some(raw) => match parse_id(&state.config, trace_id, raw) {
-            Ok(id) => id,
-            Err(resp) => return resp,
-        },
-        None => {
-            let sources = match list_sources(&state.pool, operator_id, MAX_LIST_LIMIT).await {
-                Ok(s) => s,
-                Err(e) => return engine_error(&state.config, trace_id, &e),
+        Some(raw) => {
+            let id = match parse_id(&state.config, trace_id, raw) {
+                Ok(id) => id,
+                Err(resp) => return resp,
             };
+            // The transfer goes to the provider of this backend, which would not credit it to a
+            // source of another one.
+            let foreign = |s: &&SourceSummary| s.source_id == id && s.backend != storage.backend;
+            if let Some(source) = sources.iter().find(foreign) {
+                return Problem::of(
+                    "validation-failed",
+                    format!(
+                        "the funding source is on {}, and a top-up buys credits of {}",
+                        source.backend, storage.backend
+                    ),
+                )
+                .into_response_with(&state.config.problem_type_base, trace_id);
+            }
+            id
+        }
+        None => {
             let mut active = sources.into_iter().filter(|s| {
                 s.backend == storage.backend && s.status == crate::storage::SourceStatus::Active
             });
@@ -3600,7 +3726,7 @@ async fn storage_topup_route(
         Err(e) => return engine_error(&state.config, trace_id, &e),
     };
 
-    let outcome = match execute_topup(
+    let start = match start_topup(
         &state.pool,
         &storage.keyring,
         &node,
@@ -3612,37 +3738,37 @@ async fn storage_topup_route(
     )
     .await
     {
-        Ok(outcome) => outcome,
+        Ok(start) => start,
         Err(e) => return engine_error(&state.config, trace_id, &e),
     };
 
-    // One conversion, one `storage.topup` audit row: a same-key replay is its
-    // own action so the audit trail still counts real transfers exactly.
-    record_audit_best_effort(
-        &state.pool,
-        &AuditEntry {
-            actor_kind: ActorKind::Operator,
-            actor_id: Some(operator_id),
-            action: if outcome.created {
-                "storage.topup".into()
-            } else {
-                "storage.topup_replay".into()
-            },
-            target_type: "storage_topup".into(),
-            target_id: outcome.record.id.to_string(),
-            prev_state: None,
-            new_state: Some(topup_json(&outcome.record)),
-            request_id: Some(trace_id),
-        },
-    )
-    .await;
-
-    let status = if outcome.created {
-        StatusCode::CREATED
-    } else {
-        StatusCode::OK
+    // One conversion, one `storage.topup` audit row, written with the transfer before it is
+    // sent: a same-key replay is its own action, so the trail counts real transfers exactly.
+    let mut txn = match state.pool.begin().await {
+        Ok(t) => t,
+        Err(e) => return engine_error(&state.config, trace_id, &e.into()),
     };
-    json_response(status, trace_id, topup_json(&outcome.record))
+    let (topup, created) = match start {
+        TopUpStart::Known(topup) => (topup, false),
+        TopUpStart::Signed(signed) => match signed.record(&mut txn).await {
+            Ok(recorded) => recorded,
+            Err(e) => return engine_error(&state.config, trace_id, &e),
+        },
+    };
+    let entry = |action| AuditEntry::by(&principal, trace_id, action, "storage_topup", topup.id);
+    let entry = if created {
+        entry("storage.topup").after(topup_json(&topup))
+    } else {
+        entry("storage.topup_replay").before(topup_json(&topup))
+    };
+    if let Err(resp) = commit_audited(&state, trace_id, txn, &entry).await {
+        return resp;
+    }
+
+    match advance_topup(&state.pool, &node, &payment, topup).await {
+        Ok(topup) => json_response(created_or_ok(created), trace_id, topup_json(&topup)),
+        Err(e) => engine_error(&state.config, trace_id, &e),
+    }
 }
 
 /// `GET /control/v1/storage/top-ups` — the operator's conversion journal,
@@ -3650,27 +3776,23 @@ async fn storage_topup_route(
 async fn list_storage_topups_route(
     State(state): State<ControlState>,
     headers: HeaderMap,
-    Query(params): Query<ListParams>,
+    Params(params): Params<ListParams>,
 ) -> Response {
     let trace_id = new_trace_id();
     let principal = match authorize_operator(&state, &headers, trace_id).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = principal
-        .operator_id()
-        .expect("operator principal carries an operator id");
-    let limit = clamp_limit(params.limit);
-
-    let rows = match list_operator_topups(&state.pool, operator_id, limit).await {
-        Ok(rows) => rows,
-        Err(e) => return engine_error(&state.config, trace_id, &e),
+    let operator_id = principal.operator_id();
+    let page = match params.page(&state.config, trace_id) {
+        Ok(page) => page,
+        Err(resp) => return resp,
     };
-    list_envelope(
-        StatusCode::OK,
-        trace_id,
-        rows.iter().map(topup_json).collect(),
-    )
+
+    match list_operator_topups(&state.pool, operator_id, page).await {
+        Ok(topups) => page_envelope(trace_id, topups.map(|topup| topup_json(&topup))),
+        Err(e) => engine_error(&state.config, trace_id, &e),
+    }
 }
 
 /// `POST /control/v1/storage/top-ups/{topup_id}/register` — retry an unfinished
@@ -3688,10 +3810,7 @@ async fn register_storage_topup_route(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
+    let operator_id = principal.operator_id();
     let topup_id = match parse_id(&state.config, trace_id, &topup_id) {
         Ok(id) => id,
         Err(resp) => return resp,
@@ -3701,28 +3820,31 @@ async fn register_storage_topup_route(
         Err(resp) => return resp,
     };
 
-    let outcome = match register_topup(&state.pool, &node, &payment, operator_id, topup_id).await {
-        Ok(Some(outcome)) => outcome,
+    let topup = match load_topup_for_operator(&state.pool, operator_id, topup_id).await {
+        Ok(Some(topup)) => topup,
         Ok(None) => return not_found(&state.config, trace_id),
         Err(e) => return engine_error(&state.config, trace_id, &e),
     };
-
-    record_audit_best_effort(
-        &state.pool,
-        &AuditEntry {
-            actor_kind: ActorKind::Operator,
-            actor_id: Some(operator_id),
-            action: "storage.topup_register".into(),
-            target_type: "storage_topup".into(),
-            target_id: outcome.record.id.to_string(),
-            prev_state: None,
-            new_state: Some(topup_json(&outcome.record)),
-            request_id: Some(trace_id),
-        },
+    let txn = match state.pool.begin().await {
+        Ok(t) => t,
+        Err(e) => return engine_error(&state.config, trace_id, &e.into()),
+    };
+    let entry = AuditEntry::by(
+        &principal,
+        trace_id,
+        "storage.topup_register",
+        "storage_topup",
+        topup.id,
     )
-    .await;
+    .before(topup_json(&topup));
+    if let Err(resp) = commit_audited(&state, trace_id, txn, &entry).await {
+        return resp;
+    }
 
-    json_response(StatusCode::OK, trace_id, topup_json(&outcome.record))
+    match advance_topup(&state.pool, &node, &payment, topup).await {
+        Ok(topup) => json_response(StatusCode::OK, trace_id, topup_json(&topup)),
+        Err(e) => engine_error(&state.config, trace_id, &e),
+    }
 }
 
 /// Resolve the Turbo token-funding rail (the storage seam plus its node and
@@ -3801,6 +3923,7 @@ fn topup_json(t: &TopUpRecord) -> Value {
 
 /// Query parameters for the provider-usage window.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ProviderUsageParams {
     /// How many trailing UTC days to return (today inclusive). Defaults to 7,
     /// clamped to 1..=90.
@@ -3820,7 +3943,7 @@ struct ProviderUsageParams {
 async fn chain_provider_usage_route(
     State(state): State<ControlState>,
     headers: HeaderMap,
-    Query(params): Query<ProviderUsageParams>,
+    Params(params): Params<ProviderUsageParams>,
 ) -> Response {
     let trace_id = new_trace_id();
     if let Err(resp) = authorize_operator(&state, &headers, trace_id).await {
@@ -3857,6 +3980,225 @@ async fn chain_provider_usage_route(
     list_envelope(StatusCode::OK, trace_id, data)
 }
 
+/// `GET /control/v1/chain/transactions/stuck` — the transactions of the operator's
+/// wallets that are not on chain and show no sign of getting there, oldest first.
+async fn list_stuck_transactions_route(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Params(params): Params<ListParams>,
+) -> Response {
+    let trace_id = new_trace_id();
+    let principal = match authorize_operator(&state, &headers, trace_id).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let operator_id = principal.operator_id();
+    let page = match params.page(&state.config, trace_id) {
+        Ok(page) => page,
+        Err(resp) => return resp,
+    };
+    match list_stuck(&state.pool, operator_id, page).await {
+        Ok(stuck) => page_envelope(trace_id, stuck.map(|tx| stuck_transaction_json(&tx))),
+        Err(e) => engine_error(&state.config, trace_id, &e),
+    }
+}
+
+/// The JSON projection of a stuck transaction.
+fn stuck_transaction_json(stuck: &StuckTransaction) -> Value {
+    json!({
+        "attempt_id": stuck.attempt_id,
+        "poe_id": stuck.record_id.map(crate::api::ids::encode_poe_id),
+        "kind": stuck.kind,
+        "status": stuck.status,
+        "wallet_id": stuck.wallet_id,
+        "tx_hash": hex::encode(&stuck.tx_hash),
+        "fee_lovelace": stuck.fee_lovelace,
+        "created_at": stuck.created_at.to_rfc3339(),
+        "sent_at": stuck.mempool_entered_at.map(|t| t.to_rfc3339()),
+        "replacement_pending": stuck.replacement_pending,
+    })
+}
+
+/// `POST /control/v1/chain/transactions/{attempt_id}/replace` — publish the record of a
+/// stuck transaction by another transaction that spends one of the same inputs, so that
+/// at most one of the two can land. Moves no money.
+async fn replace_transaction_route(
+    State(state): State<ControlState>,
+    Path(attempt_id): Path<String>,
+    headers: HeaderMap,
+    OptionalJson(body): OptionalJson<ReasonBody>,
+) -> Response {
+    let trace_id = new_trace_id();
+    let principal = match authorize_operator(&state, &headers, trace_id).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let operator_id = principal.operator_id();
+    let attempt_id = match parse_id(&state.config, trace_id, &attempt_id) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let reason = body.and_then(|b| b.reason);
+
+    let mut txn = match state.pool.begin().await {
+        Ok(t) => t,
+        Err(e) => return engine_error(&state.config, trace_id, &e.into()),
+    };
+    let refused = |detail: &str| {
+        Problem::of("transaction-not-replaceable", detail)
+            .into_response_with(&state.config.problem_type_base, trace_id)
+    };
+    let poe_id = match replace_stuck_in_tx(&mut txn, operator_id, attempt_id).await {
+        Ok(ReplaceOutcome::Enqueued { record_id }) => crate::api::ids::encode_poe_id(record_id),
+        Ok(ReplaceOutcome::AlreadyPending) => {
+            return refused("a replacement of this transaction has been asked for already")
+        }
+        Ok(ReplaceOutcome::NoRecord) => {
+            return refused("this transaction splits the wallet's funds and publishes no record")
+        }
+        Ok(ReplaceOutcome::NotStuck) => {
+            return refused("no stuck transaction of your wallets has this id")
+        }
+        Err(e) => return engine_error(&state.config, trace_id, &e),
+    };
+    if let Err(e) = audit::record(
+        &mut *txn,
+        &AuditEntry::by(
+            &principal,
+            trace_id,
+            "transaction.replace",
+            "chain_attempt",
+            attempt_id,
+        )
+        .after(json!({ "poe_id": poe_id, "reason": reason })),
+    )
+    .await
+    {
+        return engine_error(&state.config, trace_id, &e);
+    }
+    if let Err(e) = txn.commit().await {
+        return engine_error(&state.config, trace_id, &e.into());
+    }
+    json_response(
+        StatusCode::ACCEPTED,
+        trace_id,
+        json!({ "attempt_id": attempt_id, "poe_id": poe_id, "replacement_pending": true }),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Unsettled uploads.
+// ---------------------------------------------------------------------------
+
+/// `GET /control/v1/storage/uploads/unsettled` — the uploads of the operator's accounts that
+/// are neither stored nor given up on, oldest first.
+async fn list_unsettled_uploads_route(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Params(params): Params<ListParams>,
+) -> Response {
+    let trace_id = new_trace_id();
+    let principal = match authorize_operator(&state, &headers, trace_id).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let operator_id = principal.operator_id();
+    let page = match params.page(&state.config, trace_id) {
+        Ok(page) => page,
+        Err(resp) => return resp,
+    };
+    match list_unsettled(&state.pool, operator_id, page).await {
+        Ok(unsettled) => page_envelope(
+            trace_id,
+            unsettled.map(|upload| unsettled_upload_json(&upload)),
+        ),
+        Err(e) => engine_error(&state.config, trace_id, &e),
+    }
+}
+
+/// The JSON projection of an unsettled upload.
+fn unsettled_upload_json(upload: &UnsettledUpload) -> Value {
+    json!({
+        "attempt_id": upload.attempt_id,
+        "account_id": upload.account_id,
+        "backend": upload.backend,
+        "sha256": hex::encode(&upload.sha256),
+        "bytes": upload.bytes,
+        "held_usd_micros": upload.held_usd_micros,
+        "data_item_id": upload.data_item_id,
+        "created_at": upload.created_at.to_rfc3339(),
+        "sending": upload.sending,
+        "sends": upload.sends,
+        "next_send_at": upload.next_send_at.map(|t| t.to_rfc3339()),
+        "last_error": upload.last_error,
+    })
+}
+
+/// `POST /control/v1/storage/uploads/{attempt_id}/close` — end an unsettled upload and return
+/// what was held for it.
+async fn close_upload_route(
+    State(state): State<ControlState>,
+    Path(attempt_id): Path<String>,
+    headers: HeaderMap,
+    OptionalJson(body): OptionalJson<ReasonBody>,
+) -> Response {
+    let trace_id = new_trace_id();
+    let principal = match authorize_operator(&state, &headers, trace_id).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let operator_id = principal.operator_id();
+    let attempt_id = match parse_id(&state.config, trace_id, &attempt_id) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let reason = body.and_then(|b| b.reason);
+
+    let mut txn = match state.pool.begin().await {
+        Ok(t) => t,
+        Err(e) => return engine_error(&state.config, trace_id, &e.into()),
+    };
+    let refused = |detail: &str| {
+        Problem::of("upload-not-closable", detail)
+            .into_response_with(&state.config.problem_type_base, trace_id)
+    };
+    let returned_usd_micros = match close_unsettled(&mut txn, operator_id, attempt_id).await {
+        Ok(CloseOutcome::Closed {
+            returned_usd_micros,
+        }) => returned_usd_micros,
+        Ok(CloseOutcome::Sending) => {
+            return refused("the content is being sent right now and may be stored any moment")
+        }
+        Ok(CloseOutcome::NotUnsettled) => {
+            return refused("no unsettled upload of your accounts has this id")
+        }
+        Err(e) => return engine_error(&state.config, trace_id, &e),
+    };
+    if let Err(e) = audit::record(
+        &mut *txn,
+        &AuditEntry::by(
+            &principal,
+            trace_id,
+            "upload.close",
+            "storage_upload_attempt",
+            attempt_id,
+        )
+        .after(json!({ "returned_usd_micros": returned_usd_micros, "reason": reason })),
+    )
+    .await
+    {
+        return engine_error(&state.config, trace_id, &e);
+    }
+    if let Err(e) = txn.commit().await {
+        return engine_error(&state.config, trace_id, &e.into());
+    }
+    json_response(
+        StatusCode::OK,
+        trace_id,
+        json!({ "attempt_id": attempt_id, "returned_usd_micros": returned_usd_micros }),
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Live FX snapshot.
 // ---------------------------------------------------------------------------
@@ -3870,7 +4212,7 @@ const BYTES_PER_MIB: i64 = 1_048_576;
 /// publish from, plus how fresh it is.
 ///
 /// Surfaces the newest `cw_core.fx_rate` row (the FX refresh loop is the only
-/// writer) so an operator can see the conversion rates a quote is built on and
+/// writer), or the rates that the configuration of a test network fixes, so an operator can see the conversion rates a quote is built on and
 /// catch a stale or wrong oracle BEFORE it mis-prices users. The staleness verdict
 /// uses the SAME freshness ceiling the live pricing seam refuses a quote past, so
 /// the console and the quote path agree on when a snapshot has gone stale.
@@ -3889,18 +4231,26 @@ async fn pricing_fx_route(State(state): State<ControlState>, headers: HeaderMap)
     let ceiling = state.config.fx_freshness_ceiling_seconds;
     let margin_pct = state.config.operator_default_margin_pct;
 
-    // The newest snapshot, or none on a cold start before the refresh loop has
-    // written its first row. A pure cached read; no oracle is consulted.
-    let row: Option<(i64, i64, chrono::DateTime<chrono::Utc>, String)> = match sqlx::query_as(
-        "SELECT ada_usd_micros, ar_usd_per_byte_femto, fetched_at, source \
-         FROM cw_core.fx_rate ORDER BY id DESC LIMIT 1",
-    )
-    .fetch_optional(&state.pool)
-    .await
-    {
-        Ok(row) => row,
-        Err(e) => return engine_error(&state.config, trace_id, &e.into()),
-    };
+    // What the configuration fixes holds now. Else it is the newest snapshot, or none on a
+    // cold start before the refresh loop has written its first row. A pure cached read; no
+    // oracle is consulted.
+    let row: Option<(i64, i64, chrono::DateTime<chrono::Utc>, String)> =
+        if let Some(fixed) = &state.config.fixed_rates {
+            let source = fixed.source.clone();
+            let (ada, ar) = (fixed.ada_usd_micros, fixed.ar_usd_per_byte_femto);
+            Some((ada, ar, chrono::Utc::now(), source))
+        } else {
+            match sqlx::query_as(
+                "SELECT ada_usd_micros, ar_usd_per_byte_femto, fetched_at, source \
+                 FROM cw_core.fx_rate ORDER BY id DESC LIMIT 1",
+            )
+            .fetch_optional(&state.pool)
+            .await
+            {
+                Ok(row) => row,
+                Err(e) => return engine_error(&state.config, trace_id, &e.into()),
+            }
+        };
 
     let Some((ada_usd_micros, ar_usd_per_byte_femto, fetched_at, source)) = row else {
         // No snapshot yet: report unavailable rather than 500. The absence is the
@@ -3963,45 +4313,42 @@ async fn pricing_fx_route(State(state): State<ControlState>, headers: HeaderMap)
 /// account-scoped subscription under an account the operator owns. For each it
 /// surfaces the failure population (dead/pending deliveries, the oldest pending
 /// instants, the auto-disable accumulator, the last success) so a degrading or dead
-/// endpoint is observable without scanning its deliveries list. Endpoints sort
-/// worst-first. A read of the live `webhook_health` view: cached aggregate only, no
-/// delivery is attempted.
+/// endpoint is observable without scanning its deliveries list. A read of the live
+/// `webhook_health` view: no delivery is attempted.
 async fn webhook_health_route(
     State(state): State<ControlState>,
     headers: HeaderMap,
-    Query(params): Query<ListParams>,
+    Params(params): Params<ListParams>,
 ) -> Response {
     let trace_id = new_trace_id();
     let principal = match authorize_operator(&state, &headers, trace_id).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = principal
-        .operator_id()
-        .expect("operator principal carries an operator id");
-    let limit = clamp_limit(params.limit);
+    let operator_id = principal.operator_id();
+    let page = match params.page(&state.config, trace_id) {
+        Ok(page) => page,
+        Err(resp) => return resp,
+    };
 
-    let summaries = match queries::webhook_health(&state.pool, operator_id, limit).await {
+    let summaries = match queries::webhook_health(&state.pool, operator_id, page).await {
         Ok(s) => s,
         Err(e) => return engine_error(&state.config, trace_id, &e),
     };
-    let data = summaries
-        .into_iter()
-        .map(|h| {
-            json!({
-                "endpoint_id": h.endpoint_id,
-                "scope_kind": h.scope_kind,
-                "status": h.status,
-                "consecutive_failures": h.consecutive_failures,
-                "last_success_at": h.last_success_at,
-                "dead_deliveries": h.dead_deliveries,
-                "pending_deliveries": h.pending_deliveries,
-                "oldest_pending_due": h.oldest_pending_due,
-                "oldest_pending_at": h.oldest_pending_at,
-            })
+    let page = summaries.map(|h| {
+        json!({
+            "endpoint_id": h.endpoint_id,
+            "scope_kind": h.scope_kind,
+            "status": h.status,
+            "consecutive_failures": h.consecutive_failures,
+            "last_success_at": h.last_success_at,
+            "dead_deliveries": h.dead_deliveries,
+            "pending_deliveries": h.pending_deliveries,
+            "oldest_pending_due": h.oldest_pending_due,
+            "oldest_pending_at": h.oldest_pending_at,
         })
-        .collect();
-    list_envelope(StatusCode::OK, trace_id, data)
+    });
+    page_envelope(trace_id, page)
 }
 
 // ---------------------------------------------------------------------------
@@ -4034,125 +4381,14 @@ fn require_webhook(
     })
 }
 
-/// The `POST /control/v1/webhooks` request body.
-#[derive(Deserialize)]
-struct CreateWebhookBody {
-    /// The HTTPS delivery target.
-    url: String,
-    /// The wire event names to deliver; omitted/empty = all.
-    #[serde(default)]
-    enabled_events: Vec<String>,
-    /// An optional human label.
-    #[serde(default)]
-    label: Option<String>,
-}
-
-/// The `PATCH /control/v1/webhooks/{id}` request body. Every field is optional; an
-/// absent field is left untouched. A JSON `null` `label` clears it.
-#[derive(Deserialize)]
-struct PatchWebhookBody {
-    #[serde(default)]
-    status: Option<String>,
-    #[serde(default)]
-    enabled_events: Option<Vec<String>>,
-    #[serde(default)]
-    url: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_optional_label")]
-    label: OptionalLabel,
-}
-
-/// A tri-state PATCH label: absent (leave), present-null (clear), present-value
-/// (set).
-#[derive(Default)]
-enum OptionalLabel {
-    /// The field was absent from the body.
-    #[default]
-    Absent,
-    /// The field was present and null (clear it).
-    Null,
-    /// The field was present with a value (set it).
-    Value(String),
-}
-
-/// Deserialize a present `label` as `Null` or `Value`; an absent key stays `Absent`
-/// via `#[serde(default)]` on the field.
-fn deserialize_optional_label<'de, D>(
-    deserializer: D,
-) -> std::result::Result<OptionalLabel, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let opt = Option::<String>::deserialize(deserializer)?;
-    Ok(match opt {
-        Some(v) => OptionalLabel::Value(v),
-        None => OptionalLabel::Null,
-    })
-}
-
 /// The query parameters of the operator deliveries list (page size only).
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DeliveryListParams {
     limit: Option<i64>,
-}
-
-/// Validate every requested event name against the published wire vocabulary,
-/// returning the (possibly empty) filter on success.
-#[allow(clippy::result_large_err)]
-fn validate_webhook_events(
-    config: &ControlConfig,
-    trace_id: Uuid,
-    requested: &[String],
-) -> std::result::Result<Vec<String>, Response> {
-    for name in requested {
-        if !is_wire_event_name(name) {
-            return Err(Problem::of(
-                "invalid-event-filter",
-                format!("{name:?} is not a published wire event type"),
-            )
-            .into_response_with(&config.problem_type_base, trace_id));
-        }
-    }
-    Ok(requested.to_vec())
-}
-
-/// Validate a delivery URL through the SDK's SSRF guard (blocking DNS resolution on
-/// a blocking task). Maps every unsafe reason onto the single `invalid-webhook-url`
-/// problem so a caller cannot use the distinct reasons as a network-probe oracle.
-#[allow(clippy::result_large_err)]
-async fn validate_webhook_url(
-    config: &ControlConfig,
-    trace_id: Uuid,
-    webhook: &WebhookState,
-    url: &str,
-) -> std::result::Result<(), Response> {
-    let url = url.to_string();
-    // The knobs reach the guard through the one mapping shared with the delivery
-    // worker (`EgressConfig::assert_options`), where they stay independent axes:
-    // `allow_insecure_http` never loosens the SSRF range-block.
-    let egress = webhook.egress_config();
-    let result = tokio::task::spawn_blocking(move || {
-        assert_webhook_url_safe(&url, &egress.assert_options()).map(|_| ())
-    })
-    .await;
-
-    let base = &config.problem_type_base;
-    match result {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(unsafe_url)) => Err(webhook_url_problem(base, trace_id, &unsafe_url)),
-        Err(_) => Err(Problem::of("service-unavailable", "URL validation failed")
-            .into_response_with(base, trace_id)),
-    }
-}
-
-/// Map an SSRF-guard rejection onto the `invalid-webhook-url` problem. The human
-/// detail names the reason; the machine code stays one value so the distinct reasons
-/// are not a probe oracle.
-fn webhook_url_problem(base: &str, trace_id: Uuid, err: &WebhookUrlUnsafeError) -> Response {
-    Problem::of(
-        "invalid-webhook-url",
-        format!("delivery URL rejected: {}", err.reason.as_str()),
-    )
-    .into_response_with(base, trace_id)
+    cursor: Option<String>,
+    /// Constrain to the deliveries in one state.
+    state: Option<DeliveryState>,
 }
 
 /// The 404 a webhook firehose route returns for an absent / cross-operator /
@@ -4161,89 +4397,6 @@ fn webhook_url_problem(base: &str, trace_id: Uuid, err: &WebhookUrlUnsafeError) 
 fn webhook_not_found(config: &ControlConfig, trace_id: Uuid) -> Response {
     Problem::of("not-found", "no such webhook subscription")
         .into_response_with(&config.problem_type_base, trace_id)
-}
-
-/// The metadata projection of an operator firehose subscription (fingerprint only,
-/// never the secret).
-fn webhook_view_json(view: &EndpointView) -> Value {
-    let mut obj = serde_json::Map::new();
-    obj.insert("id".into(), json!(view.id.to_string()));
-    obj.insert("url".into(), json!(view.url));
-    obj.insert("enabled_events".into(), json!(view.enabled_events));
-    obj.insert("status".into(), json!(view.status.as_str()));
-    if let Some(reason) = &view.disabled_reason {
-        obj.insert("disabled_reason".into(), json!(reason));
-    }
-    obj.insert("secret_fp".into(), json!(hex::encode(&view.secret_fp)));
-    if let Some(next_fp) = &view.secret_next_fp {
-        obj.insert("secret_next_fp".into(), json!(hex::encode(next_fp)));
-    }
-    obj.insert(
-        "consecutive_failures".into(),
-        json!(view.consecutive_failures),
-    );
-    obj.insert("dead_deliveries".into(), json!(view.dead_deliveries));
-    obj.insert(
-        "last_success_at".into(),
-        view.last_success_at
-            .map(|t| json!(t.to_rfc3339()))
-            .unwrap_or(Value::Null),
-    );
-    obj.insert(
-        "label".into(),
-        view.label.clone().map(Value::String).unwrap_or(Value::Null),
-    );
-    obj.insert("created_at".into(), json!(view.created_at.to_rfc3339()));
-    obj.insert("updated_at".into(), json!(view.updated_at.to_rfc3339()));
-    Value::Object(obj)
-}
-
-/// The projection of one delivery row the operator deliveries list returns (the
-/// frozen body is omitted: large, and it is what the receiver already received).
-fn webhook_delivery_json(view: &DeliveryView) -> Value {
-    json!({
-        "id": view.id.to_string(),
-        "webhook_id": view.dedupe_key,
-        "subject_kind": view.subject_kind,
-        "subject_id": view.subject_id,
-        "subject_seq": view.subject_seq,
-        "event_type": view.event_type,
-        "state": view.state,
-        "attempts": view.attempts,
-        "max_attempts": view.max_attempts,
-        "next_attempt_at": view.next_attempt_at.to_rfc3339(),
-        "delivered_at": view.delivered_at.map(|t| t.to_rfc3339()),
-        "last_status": view.last_status,
-        "last_error": view.last_error,
-        "created_at": view.created_at.to_rfc3339(),
-    })
-}
-
-/// The create response: the row metadata plus the one-time plaintext secret.
-fn webhook_created_json(created: &CreatedEndpoint) -> Value {
-    json!({
-        "id": created.id.to_string(),
-        "url": created.url,
-        "enabled_events": created.enabled_events,
-        "status": created.status.as_str(),
-        "label": created.label,
-        "created_at": created.created_at.to_rfc3339(),
-        // The signing secret, returned exactly once. It is never retrievable again;
-        // only its fingerprint appears in later reads.
-        "secret": created.secret,
-    })
-}
-
-/// The rotate-secret response: the successor secret shown once plus both active
-/// fingerprints (the window is now open).
-fn webhook_rotated_json(rotated: &RotatedSecret) -> Value {
-    json!({
-        "id": rotated.id.to_string(),
-        "secret_fp": hex::encode(&rotated.secret_fp),
-        "secret_next_fp": hex::encode(&rotated.secret_next_fp),
-        // The successor signing secret, returned exactly once.
-        "secret_next": rotated.secret_next,
-    })
 }
 
 /// `POST /control/v1/webhooks` — register an operator-scoped firehose subscription.
@@ -4256,70 +4409,70 @@ fn webhook_rotated_json(rotated: &RotatedSecret) -> Value {
 async fn create_webhook_route(
     State(state): State<ControlState>,
     headers: HeaderMap,
-    body: Option<Json<CreateWebhookBody>>,
+    OptionalJson(body): OptionalJson<webhook_wire::CreateBody>,
 ) -> Response {
     let trace_id = new_trace_id();
     let principal = match authorize_operator(&state, &headers, trace_id).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
+    let operator_id = principal.operator_id();
     let webhook = match require_webhook(&state, trace_id) {
         Ok(w) => w,
         Err(resp) => return resp,
     };
-    let Some(Json(body)) = body else {
+    let Some(body) = body else {
         return Problem::of("invalid-body", "a webhook body is required")
             .into_response_with(&state.config.problem_type_base, trace_id);
     };
 
-    let enabled_events =
-        match validate_webhook_events(&state.config, trace_id, &body.enabled_events) {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
-    if let Err(resp) = validate_webhook_url(&state.config, trace_id, webhook, &body.url).await {
-        return resp;
-    }
-
-    let input = NewEndpoint {
-        scope: EndpointScope::Operator(operator_id),
-        url: body.url,
-        enabled_events,
-        label: body.label,
+    let scope = EndpointScope::Operator(operator_id);
+    let input = match body.validate(scope, webhook).await {
+        Ok(input) => input,
+        Err(problem) => {
+            return problem.into_response_with(&state.config.problem_type_base, trace_id)
+        }
+    };
+    let mut txn = match state.pool.begin().await {
+        Ok(t) => t,
+        Err(e) => return engine_error(&state.config, trace_id, &e.into()),
     };
     let created =
-        match registration::create_endpoint(&state.pool, webhook.secret_wrap(), &input).await {
-            Ok(c) => c,
+        match registration::create_endpoint(&mut *txn, webhook.secret_wrap(), &input).await {
+            Ok(Some(created)) => created,
+            Ok(None) => {
+                return webhook_wire::too_many()
+                    .into_response_with(&state.config.problem_type_base, trace_id)
+            }
             Err(e) => return engine_error(&state.config, trace_id, &e),
         };
 
-    record_audit_best_effort(
-        &state.pool,
-        &AuditEntry {
-            actor_kind: ActorKind::Operator,
-            actor_id: Some(operator_id),
-            action: "webhook.create".into(),
-            target_type: "webhook_endpoint".into(),
-            target_id: created.id.to_string(),
-            prev_state: None,
-            new_state: Some(json!({
-                "scope": "operator",
-                "url": created.url,
-                "enabled_events": created.enabled_events,
-            })),
-            request_id: Some(trace_id),
-        },
+    if let Err(resp) = commit_audited(
+        &state,
+        trace_id,
+        txn,
+        &AuditEntry::by(
+            &principal,
+            trace_id,
+            "webhook.create",
+            "webhook_endpoint",
+            created.id,
+        )
+        .after(json!({
+            "scope": "operator",
+            "origin": webhook_wire::origin(&created.url),
+            "enabled_events": created.enabled_events,
+        })),
     )
-    .await;
+    .await
+    {
+        return resp;
+    }
 
     json_response(
         StatusCode::CREATED,
         trace_id,
-        webhook_created_json(&created),
+        webhook_wire::created_json(&created),
     )
 }
 
@@ -4333,10 +4486,7 @@ async fn list_webhooks_route(State(state): State<ControlState>, headers: HeaderM
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
+    let operator_id = principal.operator_id();
     if let Err(resp) = require_webhook(&state, trace_id) {
         return resp;
     }
@@ -4347,7 +4497,7 @@ async fn list_webhooks_route(State(state): State<ControlState>, headers: HeaderM
             Ok(v) => v,
             Err(e) => return engine_error(&state.config, trace_id, &e),
         };
-    let data = views.iter().map(webhook_view_json).collect();
+    let data = views.iter().map(webhook_wire::view_json).collect();
     list_envelope(StatusCode::OK, trace_id, data)
 }
 
@@ -4367,10 +4517,7 @@ async fn get_webhook_route(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
+    let operator_id = principal.operator_id();
     if let Err(resp) = require_webhook(&state, trace_id) {
         return resp;
     }
@@ -4380,10 +4527,29 @@ async fn get_webhook_route(
     };
 
     match registration::get_endpoint(&state.pool, EndpointScope::Operator(operator_id), id).await {
-        Ok(Some(view)) => json_response(StatusCode::OK, trace_id, webhook_view_json(&view)),
+        Ok(Some(view)) => json_response(StatusCode::OK, trace_id, webhook_wire::view_json(&view)),
         Ok(None) => webhook_not_found(&state.config, trace_id),
         Err(e) => engine_error(&state.config, trace_id, &e),
     }
+}
+
+/// What a patch sets, for the audit row. A field that it leaves alone is absent, and of the
+/// URL only the origin is told.
+fn patch_json(patch: &registration::EndpointPatch) -> Value {
+    let mut set = serde_json::Map::new();
+    if let Some(status) = patch.status {
+        set.insert("status".into(), json!(status.as_str()));
+    }
+    if let Some(url) = &patch.url {
+        set.insert("origin".into(), json!(webhook_wire::origin(url)));
+    }
+    if let Some(events) = &patch.enabled_events {
+        set.insert("enabled_events".into(), json!(events));
+    }
+    if let Some(label) = &patch.label {
+        set.insert("label".into(), json!(label));
+    }
+    Value::Object(set)
 }
 
 /// `PATCH /control/v1/webhooks/{id}` — update one of the operator's firehose
@@ -4397,17 +4563,14 @@ async fn patch_webhook_route(
     State(state): State<ControlState>,
     Path(id): Path<String>,
     headers: HeaderMap,
-    body: Option<Json<PatchWebhookBody>>,
+    OptionalJson(body): OptionalJson<webhook_wire::PatchBody>,
 ) -> Response {
     let trace_id = new_trace_id();
     let principal = match authorize_operator(&state, &headers, trace_id).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
+    let operator_id = principal.operator_id();
     let webhook = match require_webhook(&state, trace_id) {
         Ok(w) => w,
         Err(resp) => return resp,
@@ -4416,77 +4579,44 @@ async fn patch_webhook_route(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let body = body.map(|b| b.0).unwrap_or(PatchWebhookBody {
-        status: None,
-        enabled_events: None,
-        url: None,
-        label: OptionalLabel::Absent,
-    });
-
-    let status = match body.status.as_deref() {
-        None => None,
-        Some("active") => Some(EndpointStatus::Active),
-        Some("paused") => Some(EndpointStatus::Paused),
-        Some(other) => {
-            return Problem::of(
-                "validation-failed",
-                format!("status must be \"active\" or \"paused\", got {other:?}"),
-            )
-            .into_response_with(&state.config.problem_type_base, trace_id)
+    let patch = match body.unwrap_or_default().validate(webhook).await {
+        Ok(patch) => patch,
+        Err(problem) => {
+            return problem.into_response_with(&state.config.problem_type_base, trace_id)
         }
     };
-    let enabled_events = match body.enabled_events {
-        None => None,
-        Some(list) => match validate_webhook_events(&state.config, trace_id, &list) {
-            Ok(v) => Some(v),
-            Err(resp) => return resp,
-        },
+    let mut txn = match state.pool.begin().await {
+        Ok(t) => t,
+        Err(e) => return engine_error(&state.config, trace_id, &e.into()),
     };
-    if let Some(url) = &body.url {
-        if let Err(resp) = validate_webhook_url(&state.config, trace_id, webhook, url).await {
-            return resp;
-        }
-    }
-    let label = match body.label {
-        OptionalLabel::Absent => None,
-        OptionalLabel::Null => Some(None),
-        OptionalLabel::Value(v) => Some(Some(v)),
-    };
-
-    let patch = EndpointPatch {
-        status,
-        enabled_events,
-        url: body.url,
-        label,
-    };
-    match registration::patch_endpoint(
-        &state.pool,
-        EndpointScope::Operator(operator_id),
-        id,
-        &patch,
-    )
-    .await
+    match registration::patch_endpoint(&mut *txn, EndpointScope::Operator(operator_id), id, &patch)
+        .await
     {
         Ok(EndpointChange::Changed) => {
-            record_audit_best_effort(
-                &state.pool,
-                &AuditEntry {
-                    actor_kind: ActorKind::Operator,
-                    actor_id: Some(operator_id),
-                    action: "webhook.patch".into(),
-                    target_type: "webhook_endpoint".into(),
-                    target_id: id.to_string(),
-                    prev_state: None,
-                    new_state: Some(json!({ "patched": true })),
-                    request_id: Some(trace_id),
-                },
+            if let Err(resp) = commit_audited(
+                &state,
+                trace_id,
+                txn,
+                &AuditEntry::by(
+                    &principal,
+                    trace_id,
+                    "webhook.patch",
+                    "webhook_endpoint",
+                    id,
+                )
+                .after(patch_json(&patch)),
             )
-            .await;
+            .await
+            {
+                return resp;
+            }
             // Re-read so the response reflects the persisted state.
             match registration::get_endpoint(&state.pool, EndpointScope::Operator(operator_id), id)
                 .await
             {
-                Ok(Some(view)) => json_response(StatusCode::OK, trace_id, webhook_view_json(&view)),
+                Ok(Some(view)) => {
+                    json_response(StatusCode::OK, trace_id, webhook_wire::view_json(&view))
+                }
                 _ => webhook_not_found(&state.config, trace_id),
             }
         }
@@ -4510,10 +4640,7 @@ async fn delete_webhook_route(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
+    let operator_id = principal.operator_id();
     if let Err(resp) = require_webhook(&state, trace_id) {
         return resp;
     }
@@ -4522,24 +4649,31 @@ async fn delete_webhook_route(
         Err(resp) => return resp,
     };
 
-    match registration::soft_delete_endpoint(&state.pool, EndpointScope::Operator(operator_id), id)
+    let mut txn = match state.pool.begin().await {
+        Ok(t) => t,
+        Err(e) => return engine_error(&state.config, trace_id, &e.into()),
+    };
+    match registration::soft_delete_endpoint(&mut *txn, EndpointScope::Operator(operator_id), id)
         .await
     {
         Ok(EndpointChange::Changed) => {
-            record_audit_best_effort(
-                &state.pool,
-                &AuditEntry {
-                    actor_kind: ActorKind::Operator,
-                    actor_id: Some(operator_id),
-                    action: "webhook.delete".into(),
-                    target_type: "webhook_endpoint".into(),
-                    target_id: id.to_string(),
-                    prev_state: None,
-                    new_state: Some(json!({ "deleted": true })),
-                    request_id: Some(trace_id),
-                },
+            if let Err(resp) = commit_audited(
+                &state,
+                trace_id,
+                txn,
+                &AuditEntry::by(
+                    &principal,
+                    trace_id,
+                    "webhook.delete",
+                    "webhook_endpoint",
+                    id,
+                )
+                .after(json!({ "deleted": true })),
             )
-            .await;
+            .await
+            {
+                return resp;
+            }
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(EndpointChange::NotFound) => webhook_not_found(&state.config, trace_id),
@@ -4563,10 +4697,7 @@ async fn rotate_webhook_secret_route(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
+    let operator_id = principal.operator_id();
     let webhook = match require_webhook(&state, trace_id) {
         Ok(w) => w,
         Err(resp) => return resp,
@@ -4576,8 +4707,12 @@ async fn rotate_webhook_secret_route(
         Err(resp) => return resp,
     };
 
+    let mut txn = match state.pool.begin().await {
+        Ok(t) => t,
+        Err(e) => return engine_error(&state.config, trace_id, &e.into()),
+    };
     match registration::rotate_secret(
-        &state.pool,
+        &mut *txn,
         webhook.secret_wrap(),
         EndpointScope::Operator(operator_id),
         id,
@@ -4585,21 +4720,28 @@ async fn rotate_webhook_secret_route(
     .await
     {
         Ok(Some(rotated)) => {
-            record_audit_best_effort(
-                &state.pool,
-                &AuditEntry {
-                    actor_kind: ActorKind::Operator,
-                    actor_id: Some(operator_id),
-                    action: "webhook.rotate-secret".into(),
-                    target_type: "webhook_endpoint".into(),
-                    target_id: id.to_string(),
-                    prev_state: None,
-                    new_state: Some(json!({ "rotation_window": "open" })),
-                    request_id: Some(trace_id),
-                },
+            if let Err(resp) = commit_audited(
+                &state,
+                trace_id,
+                txn,
+                &AuditEntry::by(
+                    &principal,
+                    trace_id,
+                    "webhook.rotate-secret",
+                    "webhook_endpoint",
+                    id,
+                )
+                .after(json!({ "rotation_window": "open" })),
             )
-            .await;
-            json_response(StatusCode::OK, trace_id, webhook_rotated_json(&rotated))
+            .await
+            {
+                return resp;
+            }
+            json_response(
+                StatusCode::OK,
+                trace_id,
+                webhook_wire::rotated_json(&rotated),
+            )
         }
         Ok(None) => webhook_not_found(&state.config, trace_id),
         Err(e) => engine_error(&state.config, trace_id, &e),
@@ -4622,10 +4764,7 @@ async fn commit_webhook_rotation_route(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
+    let operator_id = principal.operator_id();
     if let Err(resp) = require_webhook(&state, trace_id) {
         return resp;
     }
@@ -4634,27 +4773,36 @@ async fn commit_webhook_rotation_route(
         Err(resp) => return resp,
     };
 
-    match registration::commit_rotation(&state.pool, EndpointScope::Operator(operator_id), id).await
-    {
+    let mut txn = match state.pool.begin().await {
+        Ok(t) => t,
+        Err(e) => return engine_error(&state.config, trace_id, &e.into()),
+    };
+    match registration::commit_rotation(&mut *txn, EndpointScope::Operator(operator_id), id).await {
         Ok(EndpointChange::Changed) => {
-            record_audit_best_effort(
-                &state.pool,
-                &AuditEntry {
-                    actor_kind: ActorKind::Operator,
-                    actor_id: Some(operator_id),
-                    action: "webhook.rotate-secret.commit".into(),
-                    target_type: "webhook_endpoint".into(),
-                    target_id: id.to_string(),
-                    prev_state: Some(json!({ "rotation_window": "open" })),
-                    new_state: Some(json!({ "rotation_window": "closed" })),
-                    request_id: Some(trace_id),
-                },
+            if let Err(resp) = commit_audited(
+                &state,
+                trace_id,
+                txn,
+                &AuditEntry::by(
+                    &principal,
+                    trace_id,
+                    "webhook.rotate-secret.commit",
+                    "webhook_endpoint",
+                    id,
+                )
+                .before(json!({ "rotation_window": "open" }))
+                .after(json!({ "rotation_window": "closed" })),
             )
-            .await;
+            .await
+            {
+                return resp;
+            }
             match registration::get_endpoint(&state.pool, EndpointScope::Operator(operator_id), id)
                 .await
             {
-                Ok(Some(view)) => json_response(StatusCode::OK, trace_id, webhook_view_json(&view)),
+                Ok(Some(view)) => {
+                    json_response(StatusCode::OK, trace_id, webhook_wire::view_json(&view))
+                }
                 _ => webhook_not_found(&state.config, trace_id),
             }
         }
@@ -4666,8 +4814,8 @@ async fn commit_webhook_rotation_route(
 /// `GET /control/v1/webhooks/{id}/deliveries` — list a firehose subscription's
 /// deliveries (the dead-letter view).
 ///
-/// Requires operator authority. Returns every delivery state (`pending`,
-/// `delivered`, `failed`), newest first, so the operator sees both what is in flight
+/// Requires operator authority. Newest first, in every state (`pending`, `delivered`,
+/// `failed`) or the one that `state` names, so the operator sees both what is in flight
 /// and what was dropped after exhausting attempts. The endpoint is the single
 /// ownership gate: a foreign, soft-deleted, or absent endpoint reports 404
 /// identically.
@@ -4675,17 +4823,14 @@ async fn webhook_deliveries_route(
     State(state): State<ControlState>,
     Path(id): Path<String>,
     headers: HeaderMap,
-    Query(params): Query<DeliveryListParams>,
+    Params(params): Params<DeliveryListParams>,
 ) -> Response {
     let trace_id = new_trace_id();
     let principal = match authorize_operator(&state, &headers, trace_id).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
+    let operator_id = principal.operator_id();
     if let Err(resp) = require_webhook(&state, trace_id) {
         return resp;
     }
@@ -4693,23 +4838,28 @@ async fn webhook_deliveries_route(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let limit = params
-        .limit
-        .unwrap_or(DEFAULT_DELIVERY_LIMIT)
-        .clamp(1, MAX_DELIVERY_LIMIT);
+    let limit = params.limit.unwrap_or(DEFAULT_DELIVERY_LIMIT);
+    let page = match parse_cursor(&state.config, trace_id, params.cursor.as_deref()) {
+        Ok(after) => Page {
+            limit: limit.clamp(1, MAX_DELIVERY_LIMIT),
+            after,
+        },
+        Err(resp) => return resp,
+    };
 
     match registration::list_deliveries(
         &state.pool,
         EndpointScope::Operator(operator_id),
         id,
-        limit,
+        params.state,
+        page,
     )
     .await
     {
-        Ok(Some(views)) => {
-            let data = views.iter().map(webhook_delivery_json).collect();
-            list_envelope(StatusCode::OK, trace_id, data)
-        }
+        Ok(Some(deliveries)) => page_envelope(
+            trace_id,
+            deliveries.map(|delivery| webhook_wire::delivery_json(&delivery)),
+        ),
         Ok(None) => webhook_not_found(&state.config, trace_id),
         Err(e) => engine_error(&state.config, trace_id, &e),
     }
@@ -4733,10 +4883,7 @@ async fn retry_webhook_delivery_route(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
+    let operator_id = principal.operator_id();
     if let Err(resp) = require_webhook(&state, trace_id) {
         return resp;
     }
@@ -4749,8 +4896,12 @@ async fn retry_webhook_delivery_route(
         Err(resp) => return resp,
     };
 
+    let mut txn = match state.pool.begin().await {
+        Ok(t) => t,
+        Err(e) => return engine_error(&state.config, trace_id, &e.into()),
+    };
     match registration::retry_delivery(
-        &state.pool,
+        &mut *txn,
         EndpointScope::Operator(operator_id),
         id,
         delivery_id,
@@ -4758,20 +4909,24 @@ async fn retry_webhook_delivery_route(
     .await
     {
         Ok(RedriveOutcome::Redriven) => {
-            record_audit_best_effort(
-                &state.pool,
-                &AuditEntry {
-                    actor_kind: ActorKind::Operator,
-                    actor_id: Some(operator_id),
-                    action: "webhook.delivery.redrive".into(),
-                    target_type: "webhook_delivery".into(),
-                    target_id: delivery_id.to_string(),
-                    prev_state: Some(json!({ "state": "failed" })),
-                    new_state: Some(json!({ "state": "pending" })),
-                    request_id: Some(trace_id),
-                },
+            if let Err(resp) = commit_audited(
+                &state,
+                trace_id,
+                txn,
+                &AuditEntry::by(
+                    &principal,
+                    trace_id,
+                    "webhook.delivery.redrive",
+                    "webhook_delivery",
+                    delivery_id,
+                )
+                .before(json!({ "state": "failed" }))
+                .after(json!({ "state": "pending" })),
             )
-            .await;
+            .await
+            {
+                return resp;
+            }
             json_response(
                 StatusCode::OK,
                 trace_id,
@@ -4794,29 +4949,29 @@ async fn retry_webhook_delivery_route(
 
 /// Query parameters for the audit read.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AuditParams {
     actor_kind: Option<String>,
     action: Option<String>,
     target_type: Option<String>,
     target_id: Option<String>,
+    credential_id: Option<String>,
     limit: Option<i64>,
+    cursor: Option<String>,
 }
 
 /// `GET /control/v1/audit` — the filterable administrative audit log.
 async fn list_audit_route(
     State(state): State<ControlState>,
     headers: HeaderMap,
-    Query(params): Query<AuditParams>,
+    Params(params): Params<AuditParams>,
 ) -> Response {
     let trace_id = new_trace_id();
     let principal = match authorize_operator(&state, &headers, trace_id).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let operator_id = match operator_binding(&state.config, trace_id, &principal) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
+    let operator_id = principal.operator_id();
 
     let actor_kind = match params.actor_kind.as_deref() {
         None => None,
@@ -4832,64 +4987,57 @@ async fn list_audit_route(
         }
     };
 
+    let credential_id = match params.credential_id.as_deref() {
+        None => None,
+        Some(raw) => match parse_id(&state.config, trace_id, raw) {
+            Ok(id) => Some(id),
+            Err(resp) => return resp,
+        },
+    };
+
+    let after = match parse_cursor(&state.config, trace_id, params.cursor.as_deref()) {
+        Ok(after) => after,
+        Err(resp) => return resp,
+    };
+
     let query = AuditQuery {
         operator_id,
         actor_kind,
         action: params.action,
         target_type: params.target_type,
         target_id: params.target_id,
-        limit: clamp_limit(params.limit),
+        credential_id,
+        page: Page {
+            limit: clamp_limit(params.limit),
+            after,
+        },
     };
 
     let rows = match audit::list(&state.pool, &query).await {
         Ok(r) => r,
         Err(e) => return engine_error(&state.config, trace_id, &e),
     };
-    let data = rows
-        .into_iter()
-        .map(|r| {
-            json!({
-                "id": r.id,
-                "actor_kind": r.actor_kind,
-                "actor_id": r.actor_id,
-                "action": r.action,
-                "target_type": r.target_type,
-                "target_id": r.target_id,
-                "prev_state": r.prev_state,
-                "new_state": r.new_state,
-                "request_id": r.request_id,
-                "occurred_at": r.occurred_at,
-            })
+    let page = rows.map(|r| {
+        json!({
+            "id": r.id,
+            "actor_kind": r.actor_kind,
+            "actor_id": r.actor_id,
+            "credential_id": r.credential_id,
+            "action": r.action,
+            "target_type": r.target_type,
+            "target_id": r.target_id,
+            "prev_state": r.prev_state,
+            "new_state": r.new_state,
+            "request_id": r.request_id,
+            "occurred_at": r.occurred_at,
         })
-        .collect();
-    list_envelope(StatusCode::OK, trace_id, data)
-}
-
-impl ActorKind {
-    /// The audit actor class a principal records its actions under.
-    fn from_principal(principal: &Principal) -> Self {
-        if principal.is_operator() {
-            ActorKind::Operator
-        } else {
-            ActorKind::Account
-        }
-    }
+    });
+    page_envelope(trace_id, page)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn served_control_routes_are_unique() {
-        let mut seen = std::collections::HashSet::new();
-        for entry in SERVED_CONTROL_ROUTES {
-            assert!(
-                seen.insert(entry),
-                "duplicate served control route {entry:?}"
-            );
-        }
-    }
 
     #[test]
     fn clamp_limit_bounds_the_page_size() {

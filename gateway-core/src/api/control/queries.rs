@@ -15,6 +15,7 @@
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+use crate::page::{Listed, Page};
 use crate::wallet::config::Network;
 use crate::wallet::operator::WalletStatus;
 use crate::Result;
@@ -34,7 +35,7 @@ pub struct AccountSummary {
     pub created_at: DateTime<Utc>,
 }
 
-/// List the accounts under an operator, newest-first, up to `limit`.
+/// List the accounts under an operator, newest first.
 ///
 /// Joins the account anchor, its satellite (for the status), and the materialised
 /// balance (a missing balance row reads as zero). Soft-deleted accounts are
@@ -42,8 +43,8 @@ pub struct AccountSummary {
 pub async fn list_accounts(
     pool: &sqlx::PgPool,
     operator_id: Uuid,
-    limit: i64,
-) -> Result<Vec<AccountSummary>> {
+    page: Page,
+) -> Result<Listed<AccountSummary>> {
     let rows: Vec<AccountRow> = sqlx::query_as(
         "SELECT a.id, d.operator_id, d.status, \
                 COALESCE(b.balance_micros, 0) AS balance_micros, a.created_at \
@@ -51,15 +52,17 @@ pub async fn list_accounts(
          JOIN cw_core.account_detail d ON d.account_id = a.id \
          LEFT JOIN cw_core.balance b ON b.account_id = a.id \
          WHERE d.operator_id = $1 AND a.deleted_at IS NULL \
+           AND ($3::uuid IS NULL OR a.id < $3) \
          ORDER BY a.id DESC \
          LIMIT $2",
     )
     .bind(operator_id)
-    .bind(limit)
+    .bind(page.probe())
+    .bind(page.after)
     .fetch_all(pool)
     .await?;
 
-    Ok(rows
+    let rows = rows
         .into_iter()
         .map(|r| AccountSummary {
             account_id: r.id,
@@ -68,7 +71,8 @@ pub async fn list_accounts(
             balance_micros: r.balance_micros,
             created_at: r.created_at,
         })
-        .collect())
+        .collect();
+    Ok(page.cut(rows, |account: &AccountSummary| account.account_id))
 }
 
 /// The usage counters for one account.
@@ -143,6 +147,8 @@ pub struct ApiKeySummary {
     pub rate_limit_per_min: Option<i32>,
     /// The operator label, when set.
     pub label: Option<String>,
+    /// The credential the key was issued with. `None` for a key older than this record.
+    pub issued_by: Option<Uuid>,
     /// When the key was created.
     pub created_at: DateTime<Utc>,
     /// When the key was last used, when ever.
@@ -151,7 +157,7 @@ pub struct ApiKeySummary {
     pub revoked_at: Option<DateTime<Utc>>,
 }
 
-/// List an account's api keys under `operator_id`, newest-first, up to `limit`.
+/// List an account's api keys under `operator_id`, newest first.
 ///
 /// Gated on the account belonging to the operator: an account that is absent or
 /// owned by another operator returns `None` (the route renders a 404), never an
@@ -163,8 +169,8 @@ pub async fn list_account_keys(
     pool: &sqlx::PgPool,
     operator_id: Uuid,
     account_id: Uuid,
-    limit: i64,
-) -> Result<Option<Vec<ApiKeySummary>>> {
+    page: Page,
+) -> Result<Option<Listed<ApiKeySummary>>> {
     // Confirm ownership first: a separate, cheap existence check so a missing
     // account is reported as absent rather than as an empty key list.
     if !crate::ledger::account::account_belongs_to_operator(pool, operator_id, account_id).await? {
@@ -172,34 +178,37 @@ pub async fn list_account_keys(
     }
 
     let rows: Vec<KeyRow> = sqlx::query_as(
-        "SELECT k.id, k.prefix, k.scopes, k.rate_limit_per_min, k.label, \
+        "SELECT k.id, k.prefix, k.scopes, k.rate_limit_per_min, k.label, k.issued_by, \
                 k.created_at, k.last_used_at, k.revoked_at \
          FROM cw_core.api_key k \
          JOIN cw_core.account_detail d ON d.account_id = k.account_id \
          WHERE k.account_id = $1 AND d.operator_id = $2 \
+           AND ($4::uuid IS NULL OR k.id < $4) \
          ORDER BY k.id DESC \
          LIMIT $3",
     )
     .bind(account_id)
     .bind(operator_id)
-    .bind(limit)
+    .bind(page.probe())
+    .bind(page.after)
     .fetch_all(pool)
     .await?;
 
-    Ok(Some(
-        rows.into_iter()
-            .map(|r| ApiKeySummary {
-                key_id: r.id,
-                prefix: r.prefix,
-                scopes: r.scopes,
-                rate_limit_per_min: r.rate_limit_per_min,
-                label: r.label,
-                created_at: r.created_at,
-                last_used_at: r.last_used_at,
-                revoked_at: r.revoked_at,
-            })
-            .collect(),
-    ))
+    let rows = rows
+        .into_iter()
+        .map(|r| ApiKeySummary {
+            key_id: r.id,
+            prefix: r.prefix,
+            scopes: r.scopes,
+            rate_limit_per_min: r.rate_limit_per_min,
+            label: r.label,
+            issued_by: r.issued_by,
+            created_at: r.created_at,
+            last_used_at: r.last_used_at,
+            revoked_at: r.revoked_at,
+        })
+        .collect();
+    Ok(Some(page.cut(rows, |key: &ApiKeySummary| key.key_id)))
 }
 
 /// One wallet row in the operator's wallet roster, with its UTxO statistics.
@@ -222,47 +231,63 @@ pub struct WalletSummary {
     /// The number of `available` UTxOs that are also `canonical` (the band-shaped
     /// outputs the quote prices and the scheduler counts).
     pub canonical_utxos: i64,
+    /// What the `available` UTxOs hold.
+    pub available_lovelace: i64,
+    /// What the `canonical` ones hold: the part a publish can spend right away.
+    pub canonical_lovelace: i64,
+    /// What the wallet has paid in fees for regrouping its own funds.
+    pub split_fees_lovelace: i64,
     /// When the wallet was registered.
     pub created_at: DateTime<Utc>,
 }
 
-/// List the wallets an operator registered, with per-wallet UTxO statistics, in
-/// stable id order up to `limit`.
+/// List the wallets an operator registered, with per-wallet UTxO statistics, oldest
+/// first.
 ///
 /// Scoped to the wallets this operator administers (its `registrar_operator_id`),
 /// so the roster is the operator's own wallets, not every wallet a grant may let
-/// it spend. The two UTxO counts come from a correlated aggregate over
-/// `cw_core.wallet_utxo`: `available_utxos` counts spendable outputs,
-/// `canonical_utxos` the band-shaped subset the quote relies on. A wallet with no
-/// tracked UTxOs reports zero for both.
+/// it spend. The UTxO statistics come from aggregates over `cw_core.wallet_utxo`:
+/// `available` ones are the wallet's unspent outputs, `canonical` ones the band-shaped
+/// subset the quote relies on. A wallet with no tracked UTxOs reports zeros.
 pub async fn list_wallets(
     pool: &sqlx::PgPool,
     operator_id: Uuid,
-    limit: i64,
-) -> Result<Vec<WalletSummary>> {
+    page: Page,
+) -> Result<Listed<WalletSummary>> {
     let rows: Vec<WalletRow> = sqlx::query_as(
         "SELECT w.id, w.registrar_operator_id, w.label, w.address, w.network, w.status, \
                 w.created_at, \
                 COALESCE(u.available_utxos, 0) AS available_utxos, \
-                COALESCE(u.canonical_utxos, 0) AS canonical_utxos \
+                COALESCE(u.canonical_utxos, 0) AS canonical_utxos, \
+                COALESCE(u.available_lovelace, 0)::bigint AS available_lovelace, \
+                COALESCE(u.canonical_lovelace, 0)::bigint AS canonical_lovelace, \
+                COALESCE(( \
+                    SELECT sum(a.fee_lovelace) FROM cw_core.chain_attempt a \
+                    WHERE a.wallet_id = w.id AND a.kind = 'split' AND a.status = 'confirmed' \
+                ), 0)::bigint AS split_fees_lovelace \
          FROM cw_core.operator_wallet w \
          LEFT JOIN ( \
              SELECT wallet_id, \
                     count(*) FILTER (WHERE state = 'available') AS available_utxos, \
-                    count(*) FILTER (WHERE state = 'available' AND canonical) AS canonical_utxos \
+                    count(*) FILTER (WHERE state = 'available' AND canonical) AS canonical_utxos, \
+                    sum(lovelace) FILTER (WHERE state = 'available') AS available_lovelace, \
+                    sum(lovelace) FILTER (WHERE state = 'available' AND canonical) \
+                        AS canonical_lovelace \
              FROM cw_core.wallet_utxo \
              GROUP BY wallet_id \
          ) u ON u.wallet_id = w.id \
-         WHERE w.registrar_operator_id = $1 \
+         WHERE w.registrar_operator_id = $1 AND ($3::uuid IS NULL OR w.id > $3) \
          ORDER BY w.id \
          LIMIT $2",
     )
     .bind(operator_id)
-    .bind(limit)
+    .bind(page.probe())
+    .bind(page.after)
     .fetch_all(pool)
     .await?;
 
-    rows.into_iter()
+    let rows = rows
+        .into_iter()
         .map(|r| {
             Ok(WalletSummary {
                 wallet_id: r.id,
@@ -273,10 +298,14 @@ pub async fn list_wallets(
                 status: r.status,
                 available_utxos: r.available_utxos,
                 canonical_utxos: r.canonical_utxos,
+                available_lovelace: r.available_lovelace,
+                canonical_lovelace: r.canonical_lovelace,
+                split_fees_lovelace: r.split_fees_lovelace,
                 created_at: r.created_at,
             })
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    Ok(page.cut(rows, |wallet: &WalletSummary| wallet.wallet_id))
 }
 
 /// One control credential in the operator's credential roster. Ids and
@@ -290,13 +319,15 @@ pub struct CredentialSummary {
     pub kind: String,
     /// The operator's free-text label, when one was set.
     pub label: Option<String>,
+    /// The root that this one is to replace, while the rotation is not committed.
+    pub takes_over_from: Option<Uuid>,
     /// When the credential was minted.
     pub created_at: DateTime<Utc>,
     /// When the credential was revoked, or `None` while live.
     pub revoked_at: Option<DateTime<Utc>>,
 }
 
-/// List an operator's control credentials, newest-first up to `limit`.
+/// List an operator's control credentials, newest first.
 ///
 /// The enumeration half of the credential lifecycle: an operator responding to
 /// an incident reads this roster to find the credential id to rotate or revoke.
@@ -305,30 +336,35 @@ pub struct CredentialSummary {
 pub async fn list_credentials(
     pool: &sqlx::PgPool,
     operator_id: Uuid,
-    limit: i64,
-) -> Result<Vec<CredentialSummary>> {
+    page: Page,
+) -> Result<Listed<CredentialSummary>> {
     let rows: Vec<CredentialRow> = sqlx::query_as(
-        "SELECT id, kind, label, created_at, revoked_at \
+        "SELECT id, kind, label, takes_over_from, created_at, revoked_at \
          FROM cw_core.control_credential \
-         WHERE operator_id = $1 \
+         WHERE operator_id = $1 AND ($3::uuid IS NULL OR id < $3) \
          ORDER BY id DESC \
          LIMIT $2",
     )
     .bind(operator_id)
-    .bind(limit)
+    .bind(page.probe())
+    .bind(page.after)
     .fetch_all(pool)
     .await?;
 
-    Ok(rows
+    let rows = rows
         .into_iter()
         .map(|r| CredentialSummary {
             credential_id: r.id,
             kind: r.kind,
             label: r.label,
+            takes_over_from: r.takes_over_from,
             created_at: r.created_at,
             revoked_at: r.revoked_at,
         })
-        .collect())
+        .collect();
+    Ok(page.cut(rows, |credential: &CredentialSummary| {
+        credential.credential_id
+    }))
 }
 
 /// One access token in the operator's token roster. Ids and lifecycle only —
@@ -352,30 +388,31 @@ pub struct AccessTokenSummary {
     pub revoked_at: Option<DateTime<Utc>>,
 }
 
-/// List an operator's access tokens, newest-first up to `limit`.
+/// List an operator's access tokens, newest first.
 ///
 /// The enumeration half of the targeted token kill switch: an operator hunting
 /// a leaked token reads this roster (mint time, account binding, lineage) to
-/// pick the id to revoke. Expired and revoked tokens stay listed within the
-/// page so the roster shows recent history, not just the live set.
+/// pick the id to revoke. Expired and revoked tokens stay listed, so the roster
+/// shows recent history, not just the live set.
 pub async fn list_access_tokens(
     pool: &sqlx::PgPool,
     operator_id: Uuid,
-    limit: i64,
-) -> Result<Vec<AccessTokenSummary>> {
+    page: Page,
+) -> Result<Listed<AccessTokenSummary>> {
     let rows: Vec<AccessTokenRow> = sqlx::query_as(
         "SELECT id, account_id, scopes, minted_by, expires_at, created_at, revoked_at \
          FROM cw_core.access_token \
-         WHERE operator_id = $1 \
+         WHERE operator_id = $1 AND ($3::uuid IS NULL OR id < $3) \
          ORDER BY id DESC \
          LIMIT $2",
     )
     .bind(operator_id)
-    .bind(limit)
+    .bind(page.probe())
+    .bind(page.after)
     .fetch_all(pool)
     .await?;
 
-    Ok(rows
+    let rows = rows
         .into_iter()
         .map(|r| AccessTokenSummary {
             token_id: r.id,
@@ -386,7 +423,8 @@ pub async fn list_access_tokens(
             created_at: r.created_at,
             revoked_at: r.revoked_at,
         })
-        .collect())
+        .collect();
+    Ok(page.cut(rows, |token: &AccessTokenSummary| token.token_id))
 }
 
 /// The columns the account-roster query reads back.
@@ -417,6 +455,7 @@ struct KeyRow {
     scopes: Vec<String>,
     rate_limit_per_min: Option<i32>,
     label: Option<String>,
+    issued_by: Option<Uuid>,
     created_at: DateTime<Utc>,
     last_used_at: Option<DateTime<Utc>>,
     revoked_at: Option<DateTime<Utc>>,
@@ -428,6 +467,7 @@ struct CredentialRow {
     id: Uuid,
     kind: String,
     label: Option<String>,
+    takes_over_from: Option<Uuid>,
     created_at: DateTime<Utc>,
     revoked_at: Option<DateTime<Utc>>,
 }
@@ -456,6 +496,9 @@ struct WalletRow {
     created_at: DateTime<Utc>,
     available_utxos: i64,
     canonical_utxos: i64,
+    available_lovelace: i64,
+    canonical_lovelace: i64,
+    split_fees_lovelace: i64,
 }
 
 /// One endpoint's webhook health row in the operator's health summary.
@@ -510,13 +553,13 @@ struct WebhookHealthRow {
 /// operator (joined through `account_detail`), and an operator-scoped firehose
 /// counts when its `operator_id` is the operator's. A degrading endpoint owned by
 /// another operator is never visible, so the summary cannot leak another tenant's
-/// failure population. Ordered worst-first by the dead-then-pending population so
-/// the endpoints that need attention sort to the top, up to `limit`.
+/// failure population. Newest endpoint first: the delivery counts change while the pages are
+/// read, so they are no order to page by.
 pub async fn webhook_health(
     pool: &sqlx::PgPool,
     operator_id: Uuid,
-    limit: i64,
-) -> Result<Vec<WebhookHealthSummary>> {
+    page: Page,
+) -> Result<Listed<WebhookHealthSummary>> {
     let rows: Vec<WebhookHealthRow> = sqlx::query_as(
         "SELECT h.endpoint_id, h.scope_kind, h.status, h.consecutive_failures, \
                 h.last_success_at, h.dead_deliveries, h.pending_deliveries, \
@@ -524,18 +567,19 @@ pub async fn webhook_health(
          FROM cw_core.webhook_health h \
          JOIN cw_core.webhook_endpoint e ON e.id = h.endpoint_id \
          LEFT JOIN cw_core.account_detail ad ON ad.account_id = e.account_id \
-         WHERE (e.scope_kind = 'operator' AND e.operator_id = $1) \
-            OR (e.scope_kind = 'account'  AND ad.operator_id = $1) \
-         ORDER BY h.dead_deliveries DESC, h.pending_deliveries DESC, h.endpoint_id \
-         LIMIT $2",
+         WHERE ((e.scope_kind = 'operator' AND e.operator_id = $1) \
+                OR (e.scope_kind = 'account' AND ad.operator_id = $1)) \
+           AND ($3::uuid IS NULL OR h.endpoint_id < $3) \
+         ORDER BY h.endpoint_id DESC LIMIT $2",
     )
     .bind(operator_id)
-    .bind(limit)
+    .bind(page.probe())
+    .bind(page.after)
     .fetch_all(pool)
     .await?;
 
-    Ok(rows
-        .into_iter()
+    Ok(page
+        .cut(rows, |r| r.endpoint_id)
         .map(|r| WebhookHealthSummary {
             endpoint_id: r.endpoint_id,
             scope_kind: r.scope_kind,
@@ -546,6 +590,5 @@ pub async fn webhook_health(
             pending_deliveries: r.pending_deliveries,
             oldest_pending_due: r.oldest_pending_due,
             oldest_pending_at: r.oldest_pending_at,
-        })
-        .collect())
+        }))
 }

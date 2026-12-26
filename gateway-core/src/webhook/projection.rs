@@ -34,7 +34,7 @@ use uuid::Uuid;
 use crate::api::ids::encode_poe_id;
 use crate::api::sse::{balance_snapshot, poe_snapshot};
 use crate::api::wire::is_wire_event_name;
-use crate::chain::confirm::REFUND_INTENT_EVENT_TYPE;
+use crate::chain::confirm::{RefundReason, REFUND_INTENT_EVENT_TYPE};
 use crate::webhook::fanout::ClaimedOutboxRow;
 use crate::webhook::owner::kind;
 
@@ -43,9 +43,9 @@ use crate::webhook::owner::kind;
 ///
 /// Most events are visible to both an account and its operator firehose. A PoE
 /// refund-intent is a billing-hook event the operator drives, so it is
-/// operator-only even though it rides an account-owned `poe_record` subject; a
-/// storage refund-intent rides an operator-only subject and is operator-only by
-/// construction. The fan-out matcher consults this so an account subscription is
+/// operator-only even though it rides an account-owned `poe_record` subject; an
+/// alert about a storage funding source is about something only the operator has.
+/// The fan-out matcher consults this so an account subscription is
 /// never offered an operator-only event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireVisibility {
@@ -95,12 +95,7 @@ pub fn project_event(subject_kind: &str, event_type: &str, payload: &Value) -> O
     match subject_kind {
         kind::POE_RECORD => Some(project_poe_event(event_type, payload)),
         kind::ACCOUNT => Some(project_account_event(event_type)),
-        kind::STORAGE_FUNDING_SOURCE => Some(WireEvent {
-            name: "storage_refund_intent".to_string(),
-            // A storage refund-intent rides an operator-only subject; an account
-            // subscription can never match it.
-            visibility: WireVisibility::OperatorOnly,
-        }),
+        kind::STORAGE_FUNDING_SOURCE => project_funding_source_event(event_type),
         // An operator subject carries an operator-scoped endpoint's administrative
         // events; only the auto-disable rides it today, and it is operator-only.
         kind::OPERATOR if event_type == WEBHOOK_ENDPOINT_DISABLED_EVENT => Some(WireEvent {
@@ -109,6 +104,22 @@ pub fn project_event(subject_kind: &str, event_type: &str, payload: &Value) -> O
         }),
         _ => None,
     }
+}
+
+/// Project an event about a storage funding source. The source is the operator's, so no
+/// account ever sees one. An unknown type has no wire form: there is no general name it could
+/// go under without saying something that did not happen.
+fn project_funding_source_event(event_type: &str) -> Option<WireEvent> {
+    let name = match event_type {
+        crate::storage::CREDIT_LOW_EVENT => "storage_credit_low",
+        crate::storage::CREDIT_DRIFT_EVENT => "storage_credit_drift",
+        crate::storage::ATTEMPT_STUCK_EVENT => "storage_upload_stuck",
+        _ => return None,
+    };
+    Some(WireEvent {
+        name: name.to_string(),
+        visibility: WireVisibility::OperatorOnly,
+    })
 }
 
 /// Project a `poe_record` event type to its wire name and visibility.
@@ -154,15 +165,12 @@ fn project_account_event(event_type: &str) -> WireEvent {
     }
 }
 
-/// Whether a `permanent_failure` payload carries a terminal Cardano submit reason
-/// (a build or byte-budget error raised on the submit path) rather than, say, a
-/// post-confirm reorg.
+/// Whether a `permanent_failure` payload carries a terminal Cardano submit reason: any but
+/// that of a transaction that was in a block and was rolled back too often.
 fn terminal_submit_reason(payload: &Value) -> bool {
-    payload
-        .get("reason")
-        .and_then(|r| r.as_str())
-        .map(|reason| matches!(reason, "tx_build_failed" | "byte_budget_exceeded"))
-        .unwrap_or(false)
+    let rolled_back = RefundReason::RollbackRetriesExhausted.as_str();
+    let reason = payload.get("reason").and_then(Value::as_str);
+    reason.is_some_and(|reason| reason != rolled_back)
 }
 
 /// The per-delivery `Webhook-Id` / `webhook_delivery.dedupe_key`:
@@ -269,9 +277,8 @@ async fn build_data(pool: &sqlx::PgPool, row: &ClaimedOutboxRow) -> crate::Resul
             }
             Err(_) => Ok(json!({ "id": row.subject_id })),
         },
-        // A storage funding-source subject (refund-intent) has no live snapshot to
-        // re-project; the event payload itself is the data the operator's billing
-        // integration consumes.
+        // An event about a storage funding source has no live snapshot: its payload is
+        // the data.
         _ => Ok(row.payload.clone()),
     }
 }
@@ -315,8 +322,8 @@ pub(crate) async fn build_poe_event_data(
 /// the triggering ledger entry recorded. A `storage.upload.failed` projects the
 /// failed upload's identity (the attempt id, content hash, byte count, backend, and
 /// reason) straight from the event payload, since the client must know which upload
-/// to re-send, not its current balance. Any other account event carries the bare
-/// balance snapshot.
+/// to re-send, not its current balance. A `webhook.endpoint_disabled` says which endpoint
+/// and why. Any other account event carries the bare balance snapshot.
 pub(crate) async fn build_account_event_data(
     pool: &sqlx::PgPool,
     account_id: Uuid,
@@ -325,6 +332,9 @@ pub(crate) async fn build_account_event_data(
 ) -> crate::Result<Value> {
     if event_type == crate::storage::STORAGE_UPLOAD_FAILED_EVENT {
         return Ok(project_upload_failure(payload));
+    }
+    if event_type == WEBHOOK_ENDPOINT_DISABLED_EVENT {
+        return Ok(payload.clone());
     }
 
     let mut snapshot = balance_snapshot(pool, account_id).await?;
@@ -392,11 +402,17 @@ mod tests {
 
     #[test]
     fn terminal_submit_failure_projects_to_submission_failed() {
-        for reason in ["tx_build_failed", "byte_budget_exceeded"] {
+        for reason in [
+            RefundReason::TxBuildFailed,
+            RefundReason::ByteBudgetExceeded,
+            RefundReason::ReplacementInputsMissing,
+            RefundReason::ReplacementDoesNotConflict,
+            RefundReason::NodeRejected,
+        ] {
             let ev = project_wire_event(&row(
                 kind::POE_RECORD,
                 "permanent_failure",
-                json!({ "reason": reason }),
+                json!({ "reason": reason.as_str() }),
             ))
             .unwrap();
             assert_eq!(ev.name, "cardano_submission_failed");
@@ -440,15 +456,20 @@ mod tests {
     }
 
     #[test]
-    fn storage_funding_source_refund_intent_is_operator_only() {
-        let ev = project_wire_event(&row(
-            kind::STORAGE_FUNDING_SOURCE,
-            "storage.refund-intent",
-            json!({}),
-        ))
-        .unwrap();
-        assert_eq!(ev.name, "storage_refund_intent");
-        assert_eq!(ev.visibility, WireVisibility::OperatorOnly);
+    fn an_event_about_a_funding_source_goes_to_the_operator_under_its_own_name() {
+        for (event_type, name) in [
+            ("storage.credit.low", "storage_credit_low"),
+            ("storage.credit.drift", "storage_credit_drift"),
+            ("storage.attempt.stuck", "storage_upload_stuck"),
+        ] {
+            let ev = project_wire_event(&row(kind::STORAGE_FUNDING_SOURCE, event_type, json!({})))
+                .unwrap();
+            assert_eq!(ev.name, name);
+            assert_eq!(ev.visibility, WireVisibility::OperatorOnly);
+            assert!(is_filterable(name), "{name} can be subscribed to");
+        }
+        let unknown = row(kind::STORAGE_FUNDING_SOURCE, "storage.other", json!({}));
+        assert_eq!(project_wire_event(&unknown), None);
     }
 
     #[test]
@@ -502,11 +523,6 @@ mod tests {
             project_wire_event(&row(kind::POE_RECORD, "poe.refund-intent", json!({}))),
             project_wire_event(&row(kind::ACCOUNT, "balance.changed", json!({}))),
             project_wire_event(&row(kind::ACCOUNT, "storage.upload.failed", json!({}))),
-            project_wire_event(&row(
-                kind::STORAGE_FUNDING_SOURCE,
-                "storage.refund-intent",
-                json!({}),
-            )),
         ] {
             let ev = ev.expect("a known kind projects");
             assert!(is_filterable(&ev.name), "{} must be filterable", ev.name);
@@ -537,7 +553,7 @@ mod tests {
             (kind::ACCOUNT, "storage.upload.failed", json!({})),
             (
                 kind::STORAGE_FUNDING_SOURCE,
-                "storage.refund-intent",
+                "storage.credit.low",
                 json!({}),
             ),
             (kind::OPERATOR, WEBHOOK_ENDPOINT_DISABLED_EVENT, json!({})),

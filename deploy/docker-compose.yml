@@ -20,7 +20,9 @@ services:
       # Sourced from a .env file beside this compose (gitignored). See README.md.
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
     volumes:
-      - gateway-db:/var/lib/postgresql/data
+      # The parent directory, not `…/data`: from 18 on the image keeps the cluster in a
+      # directory per major version and does not start on a volume mounted at the old path.
+      - gateway-db:/var/lib/postgresql
     healthcheck:
       test: ['CMD-SHELL', 'pg_isready -U gateway -d gateway']
       interval: 10s
@@ -35,6 +37,8 @@ services:
       context: ..
       dockerfile: Dockerfile
     restart: unless-stopped
+    # A stop gives the publishes and requests under way 30 seconds to end.
+    stop_grace_period: 40s
     depends_on:
       postgres:
         condition: service_healthy
@@ -59,9 +63,8 @@ services:
       # The operating config, copied from gateway.example.toml and edited.
       # Read-only: a config change is a redeploy, not a container write.
       - ./gateway.toml:/etc/gateway/gateway.toml:ro
-      # Upload staging (scratch + durable) on a named volume so in-flight
-      # resumable-upload sessions and crash-recoverable staged content survive
-      # container recreation.
+      # Upload staging on a named volume so in-flight resumable-upload sessions and
+      # crash-recoverable staged content survive container recreation.
       - gateway-staging:/var/lib/gateway
     # Pin each secret to the image's non-root runtime user (uid/gid 1001),
     # read-only. The short secret form would land them root-owned and

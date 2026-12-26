@@ -1,72 +1,63 @@
-//! The crash-recovery sweep over stranded chain-attempt records.
+//! The recovery sweep over chain attempts that have not landed.
 //!
 //! The submission pipeline records a `chain_attempt` row (`status='recorded'`)
-//! BEFORE it broadcasts, so a crashed or never-delivered broadcast can be
-//! re-broadcast from durable bytes rather than lost. The confirm authority drives
-//! every attempt that REACHED the wire (a `broadcast`/`stuck` attempt, with
-//! `mempool_entered_at` stamped) toward a terminal state. But an attempt whose
-//! broadcast failed BEFORE the projection learned it reached a node — a provider
-//! 429 storm, a transport error, a malformed provider response, a crash between
-//! record-before-broadcast and the broadcast — stays `recorded` with
-//! `mempool_entered_at IS NULL`, and the submit job that owned it completes after
-//! its retry budget without ever landing the transaction. Nothing keys off a
-//! `recorded`+NULL-mempool attempt: the confirm loop's mempool reconcile keys off
-//! `mempool_entered_at` (NULL here), and the only [`crate::chain::submit::SUBMIT_QUEUE`]
-//! enqueue at publish time is gone once that job completes. Such a record is
-//! stranded: the account was debited, no transaction is on chain, and no path
-//! recovers it.
+//! BEFORE it broadcasts, so a crashed or never-delivered broadcast can be sent
+//! again from durable bytes rather than lost. The submit job that owns the attempt
+//! tries for a few minutes and is done, and the confirm authority only watches the
+//! chain. This sweep does the rest of the sending, so that no attempt is left to
+//! chance:
 //!
-//! This sweep owns every such stranded attempt and drives it toward a terminal
-//! state, so a record never sits SILENTLY in `submitting` forever.
+//! - a `recorded` attempt, whose transaction no node is known to have taken (a
+//!   provider 429 storm, a transport error, a crash before the broadcast), is sent
+//!   again until a node takes it;
+//! - a `broadcast` or `stuck` one, which a node took, is sent again now and then
+//!   until it lands. Mempools forget transactions (a restart, a rollback, a full
+//!   pool), and nobody else would tell them.
 //!
-//! # Why the sweep never refunds on age
+//! It also owns the record that no attempt or submit job sees to. One whose submit job
+//! died on the last try (a crash, a database error) before a transaction was recorded has
+//! nothing on chain, so it is given a new submit job, or refunded once it has waited out
+//! [`crate::chain::submit::WALLET_WAIT_LIMIT`]. One that was to be replaced and never was
+//! goes back to its original transaction.
+//!
+//! # Why the sweep never refunds an attempt on age
 //!
 //! A Proof-of-Existence transaction carries NO validity interval, so it can land
 //! at any later block. The submit path classifies a transport failure, a malformed
 //! provider response, or a 5xx/429 as AMBIGUOUS: the body may already have reached
 //! a node and be sitting in a mempool, so it is never abandoned on age or absence
-//! (only a deterministic node reject or a settlement-deep conflicting spend proves
-//! death). A `recorded`+NULL-mempool attempt is exactly such an ambiguous case:
-//! age does not prove the body never reached a node. So the sweep MUST NOT abandon
-//! the attempt, restore its inputs, or refund the record on age — doing so would
-//! double-spend the restored inputs and double-pay the account if the transaction
-//! later lands. The attempt's inputs stay reserved (`pending_spent`) until a real
-//! proof of death exists, exactly as for any other in-flight attempt.
+//! (only the refusal of its very first copy or a settlement-deep conflicting spend proves
+//! death). So the sweep MUST NOT abandon an attempt, restore its inputs, or refund the
+//! record on age — doing so would double-spend the restored inputs and double-pay the
+//! account if the transaction later lands.
 //!
-//! # The two horizons
+//! # The horizons
 //!
-//! - **grace** — how long an attempt must have been `recorded` (and never reached
-//!   the wire) before the sweep re-enqueues a submit for it. Set ABOVE the submit
-//!   job's own retry window (its five attempts at the fixed backoff), so the sweep
-//!   only acts once the job that owned the attempt has finished and genuinely
-//!   abandoned it. A still-in-flight submit is never raced. The re-enqueue is the
-//!   safe recovery action: the submit path re-broadcasts the EXACT recorded bytes
-//!   idempotently (the node dedupes by tx id), so a recoverable transaction lands
-//!   (then the confirm authority owns it) or hits a deterministic node reject (then
-//!   the submit path's existing abandon+refund arm fires on real proof). The
-//!   re-enqueue keeps applying every pass, including past the alert horizon, so a
-//!   recoverable transaction always gets another chance to land.
-//! - **alert** — the horizon past which a still-stranded attempt raises a ONE-SHOT
+//! - **grace** — how long nothing must have happened to a `recorded` attempt before the
+//!   sweep has it sent again. A submit job that is still trying is never raced: an attempt
+//!   with a live job is left to it whatever its age.
+//! - **resend** ([`RESEND_AFTER`]) — the same for an attempt a node has taken.
+//! - Both grow with the age of the attempt, to at most [`RESEND_AT_LEAST_EVERY`]: what has
+//!   not landed for hours is unlikely to for being sent once more, and each send takes the
+//!   lock of its wallet and a request to the provider from those that can.
+//! - **alert** — the horizon past which a still-`recorded` attempt raises a ONE-SHOT
 //!   operator alert ([`CHAIN_RECOVER_STRANDED_EVENT`]) so a genuinely wedged record
 //!   is never SILENTLY stuck. The alert is the operator's signal to resolve the
-//!   record with a cancelling replacement
-//!   ([`crate::chain::confirm::ConfirmHandler::issue_cancelling_replacement`]),
-//!   which re-spends the stranded attempt's inputs and, on its settlement-deep
-//!   confirmation, terminalises the original through the existing proof-gated
-//!   abandon+refund. The alert NEVER moves money or inputs itself.
+//!   record with a cancelling replacement ([`crate::chain::replace`]), which
+//!   publishes it by another transaction on the stranded attempt's inputs. The
+//!   alert NEVER moves money or inputs itself, and the sending goes on past it.
 //!
 //! # The terminal guarantee
 //!
 //! A stranded record always reaches a terminal state through a REAL proof, never an
-//! age timer: it lands (confirm), the re-broadcast hits a deterministic reject
-//! (refund on proof), or an operator (cued by the alert) issues a cancelling
-//! replacement whose settlement-deep confirmation abandons the original and refunds
-//! the record only if it never landed. "Never infinite limbo" is delivered as
+//! age timer: it lands (confirm), or an operator (cued by the alert) has it replaced
+//! by a transaction that lands. "Never infinite limbo" is delivered as
 //! "never SILENT limbo": a wedged record is always either recovering or
 //! operator-alerted, and every refund is gated on proof.
 //!
-//! The sweep is a bounded, indexed query with no per-tick external calls: it only
-//! enqueues submit jobs and appends operator alerts. The re-broadcast itself
+//! The sweep is a few bounded, indexed queries with no per-tick external calls: it
+//! enqueues submit jobs, refunds records that never got an attempt, and appends
+//! operator alerts. The re-broadcast itself
 //! happens on the submit queue, not here.
 
 use std::collections::HashSet;
@@ -77,8 +68,10 @@ use uuid::Uuid;
 
 use crate::chain::attempt::{AttemptInput, AttemptKind};
 use crate::chain::confirm::CHAIN_ATTEMPT_SUBJECT_KIND;
-use crate::chain::submit::{forced_inputs_from_attempt, SplitResumeJob, SubmitJob, SUBMIT_QUEUE};
-use crate::runtime::enqueue::{enqueue_dedupe, EnqueueOptions};
+use crate::chain::submit::{
+    forced_inputs_from_attempt, refund_if_waited_out, SplitResumeJob, SubmitJob, SUBMIT_QUEUE,
+};
+use crate::runtime::enqueue::{enqueue, EnqueueOptions};
 use crate::runtime::{Backoff, JobContext, JobHandler, JobOutcome};
 use crate::Result;
 
@@ -90,12 +83,20 @@ pub const CHAIN_RECOVER_QUEUE: &str = "cardano_recover";
 /// deployment overrides the cadence via the chain configuration.
 pub const DEFAULT_CHAIN_RECOVER_SCHEDULE: &str = "0 * * * * *";
 
-/// How long an attempt must have been `recorded` (never on the wire) before the
-/// sweep re-enqueues a submit. Set ABOVE the submit job's own retry window so the
-/// sweep never races a still-in-flight submit: the job runs five attempts at the
-/// fixed 30s backoff (~2.5 minutes of broadcast retries), so three minutes leaves
-/// margin for the last attempt to finish before the sweep adopts the attempt.
+/// How long nothing must have happened to a `recorded` attempt (never on the wire)
+/// before the sweep has it sent again. Set ABOVE the submit job's own retry window: the
+/// job runs five attempts at the fixed 30s backoff (~2.5 minutes of broadcast retries),
+/// so three minutes leaves margin for the last attempt to finish before the sweep adopts
+/// the attempt.
 pub const DEFAULT_RECOVER_GRACE: Duration = Duration::from_secs(180);
+
+/// How long after the last send a transaction that a node took, and that has not landed,
+/// is sent again. Many blocks, so one on its way to the chain is hardly ever sent twice;
+/// yet several times over before it counts as stuck and an operator is asked to act.
+pub const RESEND_AFTER: Duration = Duration::from_secs(10 * 60);
+
+/// The longest a transaction that has not landed is left alone, however old it is.
+pub const RESEND_AT_LEAST_EVERY: Duration = Duration::from_secs(60 * 60);
 
 /// The horizon past which a still-stranded `recorded` attempt raises a one-shot
 /// operator alert. Well beyond the grace and the mempool proof-of-death (two
@@ -112,20 +113,27 @@ pub const RECOVER_BATCH_LIMIT: i64 = 500;
 /// The operator-facing reconcile alert raised on the attempt subject when a
 /// `recorded` attempt has been stranded (never on the wire) past the alert horizon.
 /// It is a queryable reconcile state, NOT a refund: the attempt's inputs stay
-/// reserved and the transaction can still land. The operator resolution is to issue
-/// a cancelling replacement
-/// ([`crate::chain::confirm::ConfirmHandler::issue_cancelling_replacement`]); only
-/// the settlement-deep confirmation of that replacement moves money or restores
-/// inputs. Mirrors the confirm loop's mempool presumed-dead alert for an attempt
+/// reserved and the transaction can still land. The operator resolution is to have it
+/// replaced ([`crate::chain::replace`]). Mirrors the confirm loop's mempool presumed-dead alert for an attempt
 /// that DID reach the wire.
 pub const CHAIN_RECOVER_STRANDED_EVENT: &str = "chain.attempt.stranded";
+
+/// The operator-facing alert raised on the operator subject when publishes have been
+/// accepted and paid for but not sent for [`WAITING_ALERT_AFTER`]: no wallet can take
+/// them, which most often means the wallets need funds. The records keep waiting, and
+/// are refunded if nothing changes ([`crate::chain::submit::WALLET_WAIT_LIMIT`]).
+pub const CHAIN_PUBLISH_WAITING_EVENT: &str = "chain.publish.waiting";
+
+/// How long a publish may wait to be sent before the operator is alerted. Longer than
+/// the change of a transaction takes to confirm, which frees a drained wallet by itself.
+pub const WAITING_ALERT_AFTER: Duration = Duration::from_secs(10 * 60);
 
 /// The sweep's tuning, read from config so a deployment can override the horizons
 /// without a code change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChainRecoverConfig {
-    /// How long an attempt must have been `recorded` (never on the wire) before the
-    /// sweep re-enqueues a submit for it. Set above the submit job's retry window.
+    /// How long nothing must have happened to a `recorded` attempt (never on the wire)
+    /// before the sweep has it sent again. Set above the submit job's retry window.
     pub grace: Duration,
     /// The horizon past which a still-stranded `recorded` attempt raises a one-shot
     /// operator alert.
@@ -144,122 +152,204 @@ impl Default for ChainRecoverConfig {
 /// The aggregate result of one sweep pass.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ChainRecoverSummary {
-    /// Stranded attempts for which a submit was re-enqueued this pass.
+    /// Stranded attempts and records for which a submit was re-enqueued this pass.
     pub re_enqueued: usize,
-    /// Re-enqueues suppressed because a submit job was already in flight for the
-    /// record (the dedupe no-op).
-    pub already_in_flight: usize,
+    /// Records with neither an attempt nor a submit job that were refunded this pass.
+    pub refunded: usize,
     /// Stranded attempts that raised a one-shot operator alert this pass (past the
     /// alert horizon, not previously alerted in this process).
     pub alerted: usize,
 }
 
-/// One stranded attempt the sweep must process, read past the grace.
+/// An attempt whose transaction is to be sent again.
 #[derive(sqlx::FromRow)]
-struct StrandedAttempt {
+struct UnlandedAttempt {
     id: Uuid,
     /// The record a publish/replacement serves; `None` for a split (which serves
     /// only its wallet and has no record).
     record_id: Option<Uuid>,
     kind: String,
-    wallet_id: Uuid,
-    tx_hash: Vec<u8>,
     replaces_tx_hash: Option<Vec<u8>>,
     spent_inputs: serde_json::Value,
     request_id: Option<String>,
-    /// True when the record is live but no longer points at this attempt (an ORPHAN):
-    /// a rollback handoff cleared the record's pointer to enqueue a cancelling
-    /// replacement, but that replacement never recorded (it exhausted wallet
-    /// contention), so the original sits `recorded`+NULL-mempool unpointed. The sweep
-    /// re-points the record at it before re-broadcasting, so it cannot strand.
-    orphaned: bool,
-    /// True when the attempt is past the alert horizon.
-    past_alert: bool,
 }
 
-/// Read the stranded attempts past the grace: a `recorded` attempt that never
-/// reached the wire (`mempool_entered_at IS NULL`) and is past the grace.
+/// An attempt that has gone unsent past the alert horizon.
+#[derive(sqlx::FromRow)]
+struct StrandedAttempt {
+    id: Uuid,
+    record_id: Option<Uuid>,
+    kind: String,
+    wallet_id: Uuid,
+    tx_hash: Vec<u8>,
+}
+
+/// An SQL condition: no submit job names `$id` under `$key`. The submit queue is bound
+/// to `$queue`.
+macro_rules! no_live_submit_job {
+    ($key:literal, $id:literal, $queue:literal) => {
+        concat!(
+            "NOT EXISTS (SELECT 1 FROM cw_core.job j \
+                         WHERE j.queue = ",
+            $queue,
+            " AND j.state IN ('available', 'running') AND j.payload->>'",
+            $key,
+            "' = ",
+            $id,
+            "::text)"
+        )
+    };
+}
+
+/// Give every record whose replacement never came back to its live original.
 ///
-/// All three attempt kinds can strand the same way (recorded before broadcast, the
-/// broadcast never reaching the wire), and all three are recovered the same way: an
-/// idempotent re-broadcast of the durable signed bytes. So the sweep covers them
-/// all, with a per-kind liveness predicate:
+/// A handover ([`crate::chain::replace`]) takes the record off its original and leaves it
+/// to the submit job that is to record the replacement. When that job dies first (it
+/// waited out a busy wallet, a wallet without funds, a provider that was down), nobody
+/// owns the record: the original can still land, but is neither sent again nor
+/// replaceable, since a replacement appears to be on its way. A record has at most one
+/// active attempt, so the one to return it to is never in question. A record with a
+/// submit job is left to that job, and one whose original is being settled right now to the
+/// next pass.
 ///
-///   - a publish/replacement the record still rides (`r.current_attempt_id = a.id`)
-///     and the record still live (`submitting`/`submitted`), so a record already
-///     terminalised by another path is not raced;
-///   - an ORPHANED publish/replacement: a `recorded`+NULL-mempool attempt whose live
-///     record no longer points at any attempt (`r.current_attempt_id IS NULL`) and
-///     which has no genuine competing live sibling. This is the state a rollback
-///     handoff leaves when it cleared the record's pointer to enqueue a cancelling
-///     replacement that then never recorded (it exhausted wallet contention): the
-///     attempt sits unpointed, never on the wire, and no other path owns it. The sweep
-///     re-points the record at it (guarded on the pointer still being NULL) before
-///     re-broadcasting, so the charged record cannot strand. A "competing live sibling"
-///     is an active broadcaster (`recorded`/`broadcast`/`stuck`) or a `superseded`
-///     sibling from a DIFFERENT chain — but NOT the very original THIS attempt
-///     superseded (a `superseded` sibling with `superseded_by = a.id`), which is this
-///     replacement's own cancelled predecessor, not a competitor. Without that
-///     carve-out an orphaned recorded REPLACEMENT, which always sits behind its own
-///     superseded original, would be wrongly blocked and strand its charged record;
-///   - a split has no record (the LEFT JOIN yields a NULL record), so it is included
-///     purely on its own `recorded`+NULL-mempool+past-grace state. Re-broadcasting
-///     its recorded bytes is always safe (the node dedupes by tx id), and on a
-///     deterministic reject the submit path abandons it and restores its source,
-///     closing the strand that would otherwise leave the source `pending_spent`
-///     forever.
+/// The operator is told of each.
+async fn return_unreplaced(pool: &sqlx::PgPool) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let returned: Vec<(Uuid, Uuid)> = sqlx::query_as(concat!(
+        "WITH original AS ( \
+            SELECT a.id, a.record_id FROM cw_core.chain_attempt a \
+            JOIN cw_core.poe_record r ON r.id = a.record_id \
+            WHERE a.status IN ('recorded', 'broadcast', 'stuck') \
+              AND r.current_attempt_id IS NULL AND r.status IN ('submitting', 'submitted') \
+              AND ",
+        no_live_submit_job!("record_id", "r.id", "$1"),
+        " FOR NO KEY UPDATE OF a SKIP LOCKED) \
+         UPDATE cw_core.poe_record r SET current_attempt_id = original.id FROM original \
+         WHERE r.id = original.record_id AND r.current_attempt_id IS NULL \
+           AND r.status IN ('submitting', 'submitted') \
+         RETURNING original.id, r.id",
+    ))
+    .bind(SUBMIT_QUEUE)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (attempt_id, record_id) in returned {
+        tracing::warn!(
+            attempt_id = %attempt_id,
+            record_id = %record_id,
+            "a replacement was never made; the transaction stays live"
+        );
+        crate::events::append_subject_event(
+            &mut *tx,
+            crate::chain::confirm::CHAIN_ATTEMPT_SUBJECT_KIND,
+            &attempt_id.to_string(),
+            crate::chain::confirm::REPLACEMENT_FAILED_EVENT,
+            &serde_json::json!({ "reason": "replacement_never_made" }),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Take up to `limit` attempts to send again: the active ones that are not on chain, that
+/// no submit job is seeing to, and that nothing has happened to for `grace` (never on the
+/// wire) or [`RESEND_AFTER`] (taken by a node), and for a tenth of their age, though never
+/// for longer than [`RESEND_AT_LEAST_EVERY`]. One that serves a record is among them only
+/// while the live record rides it; a split has no record and is included on its own state.
 ///
-/// The `past_alert` flag is computed in the database against the same clock the
-/// grace cut uses, so the two horizons are consistent within a row.
-async fn stranded_attempts(
+/// Taking an attempt counts as something happening to it. So the longest neglected come
+/// first, and one that cannot be sent goes to the back instead of keeping the rest waiting.
+async fn take_unlanded_attempts(
     pool: &sqlx::PgPool,
     grace: Duration,
+    limit: i64,
+) -> Result<Vec<UnlandedAttempt>> {
+    let unlanded = sqlx::query_as(concat!(
+        "WITH due AS ( \
+            SELECT a.id, r.request_id \
+            FROM cw_core.chain_attempt a \
+            LEFT JOIN cw_core.poe_record r ON r.id = a.record_id \
+            WHERE a.status IN ('recorded', 'broadcast', 'stuck') \
+              AND a.block_height IS NULL \
+              AND a.updated_at < now() - greatest( \
+                    make_interval(secs => CASE a.status WHEN 'recorded' THEN $1 ELSE $2 END), \
+                    least((now() - a.created_at) / 10, make_interval(secs => $5))) \
+              AND ((r.current_attempt_id = a.id \
+                    AND r.status IN ('submitting', 'submitted') AND ",
+        no_live_submit_job!("record_id", "r.id", "$4"),
+        ") OR (a.kind = 'split' AND ",
+        no_live_submit_job!("split_attempt_id", "a.id", "$4"),
+        ")) \
+            ORDER BY a.updated_at \
+            LIMIT $3 \
+            FOR NO KEY UPDATE OF a SKIP LOCKED) \
+         UPDATE cw_core.chain_attempt a SET updated_at = now() \
+         FROM due WHERE a.id = due.id \
+         RETURNING a.id, a.record_id, a.kind, a.replaces_tx_hash, a.spent_inputs, \
+                   due.request_id",
+    ))
+    .bind(grace.as_secs_f64())
+    .bind(RESEND_AFTER.as_secs_f64())
+    .bind(limit)
+    .bind(SUBMIT_QUEUE)
+    .bind(RESEND_AT_LEAST_EVERY.as_secs_f64())
+    .fetch_all(pool)
+    .await?;
+    Ok(unlanded)
+}
+
+/// The attempts that have stayed `recorded` past the alert horizon, whether or not one is
+/// being sent again at the moment.
+async fn stranded_attempts(
+    pool: &sqlx::PgPool,
     alert_after: Duration,
     limit: i64,
 ) -> Result<Vec<StrandedAttempt>> {
-    let grace_secs = grace.as_secs_f64();
-    let alert_secs = alert_after.as_secs_f64();
-    let rows = sqlx::query_as::<_, StrandedAttempt>(
-        "SELECT a.id, a.record_id, a.kind, a.wallet_id, a.tx_hash, a.replaces_tx_hash, \
-                a.spent_inputs, r.request_id, \
-                (a.kind IN ('publish', 'replacement') \
-                 AND r.current_attempt_id IS NULL) AS orphaned, \
-                (a.created_at < now() - make_interval(secs => $2)) AS past_alert \
+    let stranded = sqlx::query_as(
+        "SELECT a.id, a.record_id, a.kind, a.wallet_id, a.tx_hash \
          FROM cw_core.chain_attempt a \
          LEFT JOIN cw_core.poe_record r ON r.id = a.record_id \
          WHERE a.status = 'recorded' \
            AND a.mempool_entered_at IS NULL \
            AND a.created_at < now() - make_interval(secs => $1) \
-           AND ( \
-                 (a.kind IN ('publish', 'replacement') \
-                  AND r.status IN ('submitting', 'submitted') \
-                  AND ( \
-                        r.current_attempt_id = a.id \
-                     OR ( \
-                          r.current_attempt_id IS NULL \
-                          AND NOT EXISTS ( \
-                                SELECT 1 FROM cw_core.chain_attempt sib \
-                                WHERE sib.record_id = a.record_id \
-                                  AND sib.id <> a.id \
-                                  AND ( \
-                                        sib.status IN ('recorded', 'broadcast', 'stuck') \
-                                     OR (sib.status = 'superseded' \
-                                         AND sib.superseded_by IS DISTINCT FROM a.id) \
-                                      ) \
-                              ) \
-                        ) \
-                      )) \
-              OR (a.kind = 'split') \
-               ) \
+           AND (a.kind = 'split' \
+                OR (r.current_attempt_id = a.id AND r.status IN ('submitting', 'submitted'))) \
          ORDER BY a.created_at \
-         LIMIT $3",
+         LIMIT $2",
     )
-    .bind(grace_secs)
-    .bind(alert_secs)
+    .bind(alert_after.as_secs_f64())
     .bind(limit)
     .fetch_all(pool)
     .await?;
-    Ok(rows)
+    Ok(stranded)
+}
+
+/// The records past the grace that wait to be sent with no submit job to send them, and
+/// their request ids. One with an attempt that is not dead is not among them: that
+/// attempt may land.
+async fn jobless_records(
+    pool: &sqlx::PgPool,
+    grace: Duration,
+    limit: i64,
+) -> Result<Vec<(Uuid, Option<String>)>> {
+    let records = sqlx::query_as(concat!(
+        "SELECT r.id, r.request_id FROM cw_core.poe_record r \
+         WHERE r.status = 'submitting' AND r.current_attempt_id IS NULL \
+           AND r.created_at < now() - make_interval(secs => $1) \
+           AND NOT EXISTS ( \
+                 SELECT 1 FROM cw_core.chain_attempt a \
+                 WHERE a.record_id = r.id AND a.status <> 'abandoned') \
+           AND ",
+        no_live_submit_job!("record_id", "r.id", "$2"),
+        " ORDER BY r.created_at \
+         LIMIT $3",
+    ))
+    .bind(grace.as_secs_f64())
+    .bind(SUBMIT_QUEUE)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(records)
 }
 
 /// The chain-attempt recovery sweep handler.
@@ -267,7 +357,7 @@ async fn stranded_attempts(
 /// Register it on the runtime against [`CHAIN_RECOVER_QUEUE`] with
 /// [`chain_recover_policy`] and [`chain_recover_schedule`]. It owns its pool and the
 /// two horizons; it takes no gateway (the re-broadcast happens on the submit queue)
-/// and no keyring (it moves no money and no chain bytes). Every action is idempotent
+/// and no keyring (it moves no chain bytes). Every action is idempotent
 /// on the record id, so the runtime's at-least-once delivery is harmless.
 ///
 /// The one-shot stranded-alert is deduped in memory on the handler. The sweep is a
@@ -280,8 +370,8 @@ async fn stranded_attempts(
 pub struct ChainRecoverHandler {
     pool: sqlx::PgPool,
     config: ChainRecoverConfig,
-    /// Attempt ids already alerted this process, so the stranded alert fires once
-    /// per attempt rather than every pass.
+    /// The attempts and operators already alerted this process, so an alert fires once
+    /// rather than every pass.
     alerted: Mutex<HashSet<Uuid>>,
 }
 
@@ -296,155 +386,106 @@ impl ChainRecoverHandler {
         }
     }
 
-    /// Run one sweep pass over every stranded attempt past the grace and return its
-    /// summary. Used by the handler and by integration tests that drive the sweep
-    /// directly. A single attempt's error does not abort the pass: it is logged and
-    /// the sweep moves on, so one bad attempt never starves the rest.
+    /// Run one sweep pass and return its summary. Used by the handler and by integration
+    /// tests that drive the sweep directly. A single attempt's error does not abort the
+    /// pass: it is logged and the sweep moves on, so one bad attempt never starves the
+    /// rest.
     pub async fn run_once(&self) -> Result<ChainRecoverSummary> {
-        let stranded = stranded_attempts(
-            &self.pool,
-            self.config.grace,
-            self.config.alert_after,
-            RECOVER_BATCH_LIMIT,
-        )
-        .await?;
         let mut summary = ChainRecoverSummary::default();
-        let mut seen: Vec<Uuid> = Vec::with_capacity(stranded.len());
-        for attempt in &stranded {
-            seen.push(attempt.id);
-            match self.converge(attempt, &mut summary).await {
-                Ok(()) => {}
-                Err(e) => {
-                    tracing::warn!(
-                        attempt_id = %attempt.id,
-                        record_id = ?attempt.record_id,
-                        kind = %attempt.kind,
-                        error = %e,
-                        "chain recovery sweep skipped a stranded attempt after an error"
-                    );
-                }
+        return_unreplaced(&self.pool).await?;
+        for attempt in
+            take_unlanded_attempts(&self.pool, self.config.grace, RECOVER_BATCH_LIMIT).await?
+        {
+            if let Err(e) = self.send_again(&attempt, &mut summary).await {
+                tracing::warn!(
+                    attempt_id = %attempt.id,
+                    record_id = ?attempt.record_id,
+                    kind = %attempt.kind,
+                    error = %e,
+                    "chain recovery sweep skipped a stranded attempt after an error"
+                );
             }
         }
-        // Drop the alerted markers for attempts no longer in the stranded set (they
-        // landed, terminalised, or were superseded), so the set does not grow without
-        // bound and a recurrence after a genuine resolution re-alerts.
+        for (record_id, request_id) in
+            jobless_records(&self.pool, self.config.grace, RECOVER_BATCH_LIMIT).await?
+        {
+            if let Err(e) = self
+                .revive_record(record_id, request_id, &mut summary)
+                .await
+            {
+                tracing::warn!(
+                    record_id = %record_id,
+                    error = %e,
+                    "chain recovery sweep skipped a record without a submit job after an error"
+                );
+            }
+        }
+        let mut seen = self.alert_stranded(&mut summary).await?;
+        self.alert_waiting(&mut seen, &mut summary).await?;
+        // Drop the alerted markers of what is no longer wrong (an attempt landed,
+        // terminalised, or was superseded; an operator's publishes went out), so the
+        // set does not grow without bound and a recurrence after a genuine resolution
+        // re-alerts.
         self.retain_alerted(&seen);
         Ok(summary)
     }
 
-    /// Converge a single stranded attempt: re-adopt an orphaned original onto its
-    /// record, always re-enqueue a submit (the safe recovery action), and additionally
-    /// raise a one-shot operator alert once it is past the alert horizon.
-    async fn converge(
+    /// Give a record without a submit job a new one, or refund it if its time is up.
+    async fn revive_record(
         &self,
-        attempt: &StrandedAttempt,
+        record_id: Uuid,
+        request_id: Option<String>,
         summary: &mut ChainRecoverSummary,
     ) -> Result<()> {
-        // An orphaned original (its record's pointer was cleared by a rollback handoff
-        // whose replacement never recorded) is re-adopted FIRST: re-point the record at
-        // it so the submit path's resume preamble (which keys on
-        // `current_attempt_id = a.id`) re-broadcasts it. Guarded on the pointer still
-        // being NULL and the record live, so a replacement that recorded in the
-        // meantime (claiming the pointer) wins and the re-adopt no-ops.
-        if attempt.orphaned {
-            self.readopt_orphan(attempt).await?;
-        }
-        // The re-enqueue applies every pass, including past the alert horizon, so a
-        // recoverable transaction always gets another chance to land while the alert
-        // cues the operator in parallel.
-        self.re_enqueue_submit(attempt, summary).await?;
-        if attempt.past_alert {
-            self.alert_stranded(attempt, summary).await?;
-        }
-        Ok(())
-    }
-
-    /// Re-point a live record at its orphaned original so the submit path's resume
-    /// preamble re-broadcasts it.
-    ///
-    /// Guarded on `current_attempt_id IS NULL` and the record still live, and on the
-    /// attempt still being a `recorded` non-superseded original: if a cancelling
-    /// replacement recorded in the meantime it has already claimed the pointer and
-    /// superseded this original, so the guarded update affects zero rows and the
-    /// re-adopt is a safe no-op (the replacement owns the record). Setting the pointer
-    /// back makes the orphan the record's current attempt again, which the re-enqueued
-    /// submit then resumes; the one-active-per-record unique index still holds because a
-    /// `recorded` original is the single active broadcaster once it is re-adopted.
-    async fn readopt_orphan(&self, attempt: &StrandedAttempt) -> Result<()> {
-        let Some(record_id) = attempt.record_id else {
+        if refund_if_waited_out(&self.pool, record_id).await? {
+            summary.refunded += 1;
             return Ok(());
+        }
+        let job = SubmitJob {
+            request_id: request_id.unwrap_or_default(),
+            record_id,
+            replacement_for: None,
+            forced_inputs: Vec::new(),
         };
-        sqlx::query(
-            "UPDATE cw_core.poe_record \
-             SET current_attempt_id = $2 \
-             WHERE id = $1 \
-               AND current_attempt_id IS NULL \
-               AND status IN ('submitting', 'submitted') \
-               AND EXISTS ( \
-                     SELECT 1 FROM cw_core.chain_attempt a \
-                     WHERE a.id = $2 AND a.status = 'recorded' \
-                   )",
-        )
-        .bind(record_id)
-        .bind(attempt.id)
-        .execute(&self.pool)
-        .await?;
+        self.enqueue_submit(&job, summary).await
+    }
+
+    /// Enqueue a job on the submit queue, whose handler holds the gateway and takes the
+    /// wallet lock a send needs.
+    async fn enqueue_submit(
+        &self,
+        job: &(impl serde::Serialize + Sync),
+        summary: &mut ChainRecoverSummary,
+    ) -> Result<()> {
+        enqueue(&self.pool, SUBMIT_QUEUE, job, EnqueueOptions::default()).await?;
+        summary.re_enqueued += 1;
         Ok(())
     }
 
-    /// Re-enqueue a re-broadcast for a stranded attempt, deduped so two sweep passes
-    /// (or a sweep racing the steady cron) enqueue at most one job. The job is
-    /// reconstructed to match the attempt's kind so the submit path resumes THIS
-    /// recorded attempt and re-broadcasts the exact recorded bytes idempotently —
-    /// never minting a second transaction:
+    /// Have an attempt's recorded bytes sent again, never a second transaction made. The
+    /// job matches the attempt's kind, so that the submit path resumes THIS attempt:
     ///
-    ///   - a publish/replacement re-enqueues a record-keyed [`SubmitJob`] whose resume
-    ///     preamble adopts the attempt the record rides (a replacement carries its
-    ///     `replacement_for` + forced inputs; a publish carries neither);
-    ///   - a split has no record, so it re-enqueues an attempt-keyed
-    ///     [`SplitResumeJob`] the submit handler resumes by attempt id.
-    ///
-    /// Both ride [`SUBMIT_QUEUE`], so they share the already-registered submit handler
-    /// (which holds the gateway and the wallet lock the re-broadcast needs); the sweep
-    /// itself never broadcasts.
-    async fn re_enqueue_submit(
+    ///   - a publish/replacement gets a record-keyed [`SubmitJob`], which resumes the
+    ///     attempt the record rides (a replacement carries its `replacement_for` + forced
+    ///     inputs; a publish carries neither);
+    ///   - a split has no record, so it gets an attempt-keyed [`SplitResumeJob`].
+    async fn send_again(
         &self,
-        attempt: &StrandedAttempt,
+        attempt: &UnlandedAttempt,
         summary: &mut ChainRecoverSummary,
     ) -> Result<()> {
-        let kind = AttemptKind::parse(&attempt.kind)?;
-        // A per-subject singleton key, scoped to the recovery sweep, so two recovery
-        // re-enqueues for one subject collapse to one job. It is distinct from the
-        // confirm-loop's rollback enqueue (which carries no singleton key), so the
-        // recovery dedupe never suppresses a legitimate cancelling replacement. A
-        // split keys on its attempt id (it has no record); a record kind keys on the
-        // record id.
-        let enqueued = match kind {
+        match AttemptKind::parse(&attempt.kind)? {
             AttemptKind::Split => {
                 let job = SplitResumeJob {
                     split_attempt_id: attempt.id,
                 };
-                let opts = EnqueueOptions {
-                    singleton_key: Some(format!("chain_recover_split:{}", attempt.id)),
-                    ..EnqueueOptions::default()
-                };
-                enqueue_dedupe(&self.pool, SUBMIT_QUEUE, &job, opts).await?
+                self.enqueue_submit(&job, summary).await
             }
-            AttemptKind::Publish | AttemptKind::Replacement => {
+            kind => {
                 let job = self.record_submit_job_for(kind, attempt)?;
-                let record_id = job.record_id;
-                let opts = EnqueueOptions {
-                    singleton_key: Some(format!("chain_recover:{record_id}")),
-                    ..EnqueueOptions::default()
-                };
-                enqueue_dedupe(&self.pool, SUBMIT_QUEUE, &job, opts).await?
+                self.enqueue_submit(&job, summary).await
             }
-        };
-        match enqueued {
-            Some(_) => summary.re_enqueued += 1,
-            None => summary.already_in_flight += 1,
         }
-        Ok(())
     }
 
     /// Reconstruct the record-keyed submit job a stranded publish/replacement
@@ -454,7 +495,7 @@ impl ChainRecoverHandler {
     fn record_submit_job_for(
         &self,
         kind: AttemptKind,
-        attempt: &StrandedAttempt,
+        attempt: &UnlandedAttempt,
     ) -> Result<SubmitJob> {
         let request_id = attempt.request_id.clone().unwrap_or_default();
         let record_id = attempt.record_id.ok_or_else(|| {
@@ -496,51 +537,88 @@ impl ChainRecoverHandler {
         Ok(job)
     }
 
-    /// Raise the one-shot operator alert for a stranded attempt past the alert
-    /// horizon, deduped in memory so it fires once per attempt per process. The alert
-    /// moves NO money and NO inputs: it surfaces the wedged record so an operator can
-    /// resolve it with a cancelling replacement (the only path that produces the
-    /// settlement-deep-conflict proof a refund is gated on).
-    async fn alert_stranded(
+    /// Alert the operator of each attempt stranded past the alert horizon, once per
+    /// attempt per process, and return the attempts. The alert moves NO money and NO
+    /// inputs: it surfaces the wedged record so an operator can resolve it with a
+    /// cancelling replacement.
+    async fn alert_stranded(&self, summary: &mut ChainRecoverSummary) -> Result<Vec<Uuid>> {
+        let stranded =
+            stranded_attempts(&self.pool, self.config.alert_after, RECOVER_BATCH_LIMIT).await?;
+        for attempt in &stranded {
+            if !self.is_news(attempt.id) {
+                continue;
+            }
+            crate::events::append_subject_event(
+                &self.pool,
+                CHAIN_ATTEMPT_SUBJECT_KIND,
+                &attempt.id.to_string(),
+                CHAIN_RECOVER_STRANDED_EVENT,
+                &serde_json::json!({
+                    "attempt_id": attempt.id,
+                    "kind": attempt.kind,
+                    // A split carries no record; the field is null for it.
+                    "record_id": attempt.record_id,
+                    "wallet_id": attempt.wallet_id,
+                    "tx_hash": hex::encode(&attempt.tx_hash),
+                }),
+            )
+            .await?;
+            summary.alerted += 1;
+        }
+        Ok(stranded.iter().map(|attempt| attempt.id).collect())
+    }
+
+    /// Whether an attempt or operator has not been alerted about yet; it counts as alerted
+    /// from here on. The singleton-loop policy keeps one pass in flight, so the set is
+    /// never raced.
+    fn is_news(&self, id: Uuid) -> bool {
+        self.alerted.lock().expect("alerted lock").insert(id)
+    }
+
+    /// Alert each operator whose publishes have been waiting to be sent for too long,
+    /// once until none is. Adds the operators to `seen`.
+    async fn alert_waiting(
         &self,
-        attempt: &StrandedAttempt,
+        seen: &mut Vec<Uuid>,
         summary: &mut ChainRecoverSummary,
     ) -> Result<()> {
-        // Fire once per attempt per process. A first-seen attempt is inserted and
-        // alerted; a re-seen attempt is suppressed. The singleton-loop policy keeps
-        // one pass in flight, so the set is never raced.
-        let first_time = self
-            .alerted
-            .lock()
-            .expect("alerted lock")
-            .insert(attempt.id);
-        if !first_time {
-            return Ok(());
-        }
-        crate::events::append_subject_event(
-            &self.pool,
-            CHAIN_ATTEMPT_SUBJECT_KIND,
-            &attempt.id.to_string(),
-            CHAIN_RECOVER_STRANDED_EVENT,
-            &serde_json::json!({
-                "attempt_id": attempt.id,
-                "kind": attempt.kind,
-                // A split carries no record; the field is null for it.
-                "record_id": attempt.record_id,
-                "wallet_id": attempt.wallet_id,
-                "tx_hash": hex::encode(&attempt.tx_hash),
-            }),
+        let waiting: Vec<(Uuid, i64, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+            "SELECT operator_id, count(*), min(created_at) FROM cw_core.poe_record \
+             WHERE status = 'submitting' AND current_attempt_id IS NULL \
+               AND created_at < now() - make_interval(secs => $1) \
+             GROUP BY operator_id",
         )
+        .bind(WAITING_ALERT_AFTER.as_secs_f64())
+        .fetch_all(&self.pool)
         .await?;
-        summary.alerted += 1;
+        for (operator_id, records, oldest) in waiting {
+            seen.push(operator_id);
+            if !self.is_news(operator_id) {
+                continue;
+            }
+            tracing::warn!(
+                operator_id = %operator_id,
+                records,
+                oldest = %oldest,
+                "publishes are waiting for a wallet that can take them"
+            );
+            crate::events::append_subject_event(
+                &self.pool,
+                crate::webhook::owner::kind::OPERATOR,
+                &operator_id.to_string(),
+                CHAIN_PUBLISH_WAITING_EVENT,
+                &serde_json::json!({ "records": records, "oldest": oldest }),
+            )
+            .await?;
+            summary.alerted += 1;
+        }
         Ok(())
     }
 
-    /// Drop the alerted markers for attempts no longer in the stranded set, so the
-    /// set does not accumulate entries for resolved attempts and a genuine recurrence
-    /// re-alerts.
-    fn retain_alerted(&self, still_stranded: &[Uuid]) {
-        let live: HashSet<Uuid> = still_stranded.iter().copied().collect();
+    /// Drop the alerted markers of everything not in `still_wrong`, so the set does not
+    /// accumulate resolved entries and a genuine recurrence re-alerts.
+    fn retain_alerted(&self, still_wrong: &[Uuid]) {
+        let live: HashSet<Uuid> = still_wrong.iter().copied().collect();
         self.alerted
             .lock()
             .expect("alerted lock")
@@ -583,7 +661,7 @@ impl JobHandler for ChainRecoverHandler {
             Ok(summary) => {
                 tracing::info!(
                     re_enqueued = summary.re_enqueued,
-                    already_in_flight = summary.already_in_flight,
+                    refunded = summary.refunded,
                     alerted = summary.alerted,
                     "chain attempt-recovery sweep pass complete"
                 );

@@ -1,7 +1,7 @@
 //! End-to-end coverage of the content-upload slice against a real Postgres.
 //!
 //! Gated behind `pg-tests` so the default `cargo test` never needs a database.
-//! Three layers are exercised: the receipt-ledger primitives (`persist_receipt` /
+//! Three layers are exercised: the receipt-ledger primitives (`commit_attempt` /
 //! `lookup_receipt`, including dedup convergence) directly against the DB; the full
 //! `/api/v1/poe/uploads` route booted over the real data-plane router with a
 //! recording mock backend AND a real keyring signing the data item once in the
@@ -20,7 +20,7 @@
 #![cfg(feature = "pg-tests")]
 
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,16 +32,18 @@ use gateway_core::api::state::{
     ApiConfig, AppState, DynPricingSource, PricingInputs, PricingSource, StorageState,
     UploadSigning,
 };
+use gateway_core::ledger::charge::Charge;
 use gateway_core::storage::{
-    insert_credit_entry, lookup_receipt, persist_receipt, ArLocalBackend, AuthorizedFunding,
-    CreditEntry, CreditKind, StorageBackend, StorageBackendExt, StorageError, StorageReceipt,
+    insert_credit_entry, lookup_receipt, ArLocalBackend, AttemptRecoveryHandler, AuthorizedFunding,
+    CreditEntry, CreditKind, DataItemStatus, PostLease, Recovery, ReleaseReason, SessionJanitor,
+    StagingArea, StagingLimits, StorageBackend, StorageBackendExt, StorageError, StorageReceipt,
     TurboBackend, UploadLimits, UploadSessionLimits, DEFAULT_MIN_CHUNK_BYTES, MAX_SESSION_CHUNKS,
 };
-use gateway_core::testsupport::TestDb;
+use gateway_core::testsupport::{seed_receipt, staging_area, TestDb};
 use gateway_core::wallet::config::Network;
 use gateway_core::wallet::keyring::{arweave_address, unlock, UnlockedKeyring};
 use rust_decimal::Decimal;
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use uuid::Uuid;
@@ -103,7 +105,9 @@ fn unlocked_keyring() -> Arc<UnlockedKeyring> {
 
 /// A test pricing seam: the FX the storage charge is priced from. Only the per-byte
 /// storage price matters to the upload path.
-struct TestPricing;
+struct TestPricing {
+    margin_pct: Decimal,
+}
 
 impl PricingSource for TestPricing {
     async fn resolve(
@@ -122,10 +126,17 @@ impl PricingSource for TestPricing {
             },
             fx_age_seconds: 1,
             margin: gateway_core::ledger::quote::MarginResolution {
-                margin_pct: Decimal::ZERO,
+                margin_pct: self.margin_pct,
                 margin_source: "test".to_string(),
             },
         })
+    }
+}
+
+/// The seam with a markup of `percent`.
+fn pricing(percent: i64) -> TestPricing {
+    TestPricing {
+        margin_pct: Decimal::new(percent, 2),
     }
 }
 
@@ -220,7 +231,9 @@ async fn fund_credit(pool: &sqlx::PgPool, source: Uuid, winc: i64, fundable_byte
     .await
     .expect("seed winc balance");
     sqlx::query(
-        "UPDATE cw_core.storage_credit SET fundable_bytes = $2 WHERE funding_source_id = $1",
+        "UPDATE cw_core.storage_credit \
+            SET winc_per_gib = ceil(winc_balance * 1073741824 / $2::bigint) \
+          WHERE funding_source_id = $1",
     )
     .bind(source)
     .bind(fundable_bytes)
@@ -307,13 +320,12 @@ fn state_with_config(
     let durable = tempfile::tempdir().expect("durable dir");
     let signing = UploadSigning::new(
         unlocked_keyring(),
-        durable.path().to_path_buf(),
-        Duration::from_secs(30),
+        staging_area(durable.path()),
         Duration::from_secs(lease_secs),
     );
     let storage = StorageState::new(backend).with_signing(signing);
     let state = AppState::new(pool, config)
-        .with_pricing(Arc::new(TestPricing) as Arc<dyn DynPricingSource>)
+        .with_pricing(Arc::new(pricing(0)) as Arc<dyn DynPricingSource>)
         .with_storage(storage);
     TestState {
         state,
@@ -445,35 +457,45 @@ fn one_chargeable_byte(field: &str) -> Part {
 
 struct MockBackend {
     uploads: AtomicUsize,
-    /// When set, every upload fails with a definite (non-Unavailable) error.
-    fail_definite: bool,
-    /// When set, every upload sleeps this long before returning, so a tight upload
-    /// timeout aborts it (the ambiguous path).
+    /// While set, every upload fails with a definite (non-Unavailable) error.
+    fail_definite: AtomicBool,
+    /// Every upload ends without an answer, so nobody knows whether it was stored.
+    unreachable: bool,
+    /// When set, every upload takes this long.
     delay: Option<Duration>,
+    /// What happens in the database while an upload is on its way.
+    meanwhile: Option<(sqlx::PgPool, &'static str)>,
 }
 
 impl MockBackend {
     fn new() -> Self {
         Self {
             uploads: AtomicUsize::new(0),
-            fail_definite: false,
+            fail_definite: AtomicBool::new(false),
+            unreachable: false,
             delay: None,
+            meanwhile: None,
+        }
+    }
+
+    fn unreachable() -> Self {
+        Self {
+            unreachable: true,
+            ..Self::new()
         }
     }
 
     fn failing() -> Self {
         Self {
-            uploads: AtomicUsize::new(0),
-            fail_definite: true,
-            delay: None,
+            fail_definite: AtomicBool::new(true),
+            ..Self::new()
         }
     }
 
     fn slow(delay: Duration) -> Self {
         Self {
-            uploads: AtomicUsize::new(0),
-            fail_definite: false,
             delay: Some(delay),
+            ..Self::new()
         }
     }
 
@@ -498,9 +520,15 @@ impl StorageBackendExt for MockBackend {
         if let Some(delay) = self.delay {
             tokio::time::sleep(delay).await;
         }
-        if self.fail_definite {
+        if let Some((pool, change)) = &self.meanwhile {
+            sqlx::raw_sql(*change).execute(pool).await.expect(change);
+        }
+        if self.fail_definite.load(Ordering::SeqCst) {
             // A 402-style definite refusal: the bytes never landed.
             return Err(StorageError::InsufficientCredit);
+        }
+        if self.unreachable {
+            return Err(StorageError::Unavailable("connection reset".into()));
         }
         let data_item_id = envelope.id_b64url.clone();
         Ok(StorageReceipt {
@@ -508,7 +536,16 @@ impl StorageBackendExt for MockBackend {
             data_item_id,
             raw_receipt: serde_json::json!({ "backend": "mock" }),
             root_tx_id: None,
+            winc: None,
         })
+    }
+
+    async fn lookup_data_item(
+        &self,
+        _funding: &AuthorizedFunding,
+        _data_item_id: &str,
+    ) -> Result<DataItemStatus, StorageError> {
+        Ok(DataItemStatus::Absent)
     }
 }
 
@@ -555,7 +592,7 @@ async fn ledger_sum(pool: &sqlx::PgPool, account_id: Uuid, kind: &str) -> i64 {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn persist_then_lookup_round_trips_a_receipt() {
+async fn a_receipt_is_found_on_its_own_backend_only() {
     let db = TestDb::fresh().await.expect("fresh db");
     let (_op, account_id) = seed_account(&db.pool).await;
 
@@ -565,21 +602,17 @@ async fn persist_then_lookup_round_trips_a_receipt() {
         data_item_id: "abc123".into(),
         raw_receipt: serde_json::json!({ "ok": true }),
         root_tx_id: Some("root-tx".into()),
+        winc: None,
     };
 
-    let persisted = persist_receipt(&db.pool, account_id, &sha, 12, BACKEND, &receipt)
-        .await
-        .expect("persist");
-    assert!(!persisted.deduped, "a first persist is a fresh insert");
-    assert_eq!(persisted.uri, "ar://abc123");
-    assert_eq!(persisted.bytes, 12);
+    seed_receipt(&db.pool, account_id, &sha, 12, BACKEND, &receipt).await;
 
     let found = lookup_receipt(&db.pool, account_id, BACKEND, &sha)
         .await
         .expect("lookup")
         .expect("the row is found");
-    assert_eq!(found.id, persisted.id);
-    assert!(found.deduped, "a lookup hit is flagged deduped");
+    assert_eq!(found.uri, "ar://abc123");
+    assert_eq!(found.bytes, 12);
 
     // The same bytes on a DIFFERENT backend are a separate artifact: the dedup
     // lookup misses, so a second backend would store and charge its own copy.
@@ -633,23 +666,28 @@ async fn an_unknown_target_is_rejected_400() {
     let (op, account_id) = seed_account(&db.pool).await;
     seed_funded_source(&db.pool, op).await;
     let key = issue_key(&db.pool, account_id, &["poe:create"]).await;
-    let ts = state_with(db.pool.clone(), Arc::new(MockBackend::new()), 60);
+    let backend = Arc::new(MockBackend::new());
+    let ts = state_with(db.pool.clone(), backend.clone(), 60);
     let addr = serve(ts.state.clone()).await;
 
-    let parts = vec![
-        Part {
-            field: "target".into(),
-            content_type: "text/plain".into(),
-            bytes: b"ipfs".to_vec(),
-        },
-        paid_part("file_0", 4),
-    ];
-    let (status, json) = post_uploads(addr, Some(&key), &parts).await;
-    assert_eq!(
-        status, 400,
-        "an unknown target is a hard 400, body = {json}"
-    );
-    assert_eq!(json["code"], "unsupported-storage-target");
+    // Wherever the field stands, nothing of a refused request is stored.
+    for target_first in [true, false] {
+        let mut parts = vec![
+            paid_part("file_0", 4),
+            Part {
+                field: "target".into(),
+                content_type: "text/plain".into(),
+                bytes: b"ipfs".to_vec(),
+            },
+        ];
+        if target_first {
+            parts.reverse();
+        }
+        let (status, json) = post_uploads(addr, Some(&key), &parts).await;
+        assert_eq!(status, 400, "body = {json}");
+        assert_eq!(json["code"], "unsupported-storage-target");
+        assert_eq!(backend.upload_count(), 0, "target first: {target_first}");
+    }
 }
 
 #[tokio::test]
@@ -662,8 +700,7 @@ async fn a_file_over_the_ceiling_is_rejected_413() {
     let durable = tempfile::tempdir().expect("durable");
     let signing = UploadSigning::new(
         unlocked_keyring(),
-        durable.path().to_path_buf(),
-        Duration::from_secs(30),
+        staging_area(durable.path()),
         Duration::from_secs(60),
     );
     let storage = StorageState::new(Arc::new(MockBackend::new())).with_signing(signing);
@@ -676,7 +713,7 @@ async fn a_file_over_the_ceiling_is_rejected_413() {
         ..ApiConfig::default()
     };
     let state = AppState::new(db.pool.clone(), config)
-        .with_pricing(Arc::new(TestPricing) as Arc<dyn DynPricingSource>)
+        .with_pricing(Arc::new(pricing(0)) as Arc<dyn DynPricingSource>)
         .with_storage(storage);
     let addr = serve(state).await;
 
@@ -690,11 +727,19 @@ async fn a_file_over_the_ceiling_is_rejected_413() {
 // Free-window path: signs and posts, persists a zero-charge receipt.
 // ---------------------------------------------------------------------------
 
+/// A file within the free window is stored like any other, so that one whose request breaks
+/// off is recovered too. It only costs nothing: neither the account's balance nor the
+/// operator's credit is touched, and what the account owes otherwise is no obstacle.
 #[tokio::test]
 async fn a_free_window_file_posts_at_zero_charge() {
     let db = TestDb::fresh().await.expect("fresh db");
     let (op, account_id) = seed_account(&db.pool).await;
     seed_funded_source(&db.pool, op).await;
+    sqlx::query("INSERT INTO cw_core.balance (account_id, balance_micros) VALUES ($1, -5)")
+        .bind(account_id)
+        .execute(&db.pool)
+        .await
+        .expect("seed a debt");
     let key = issue_key(&db.pool, account_id, &["poe:create"]).await;
     let backend = Arc::new(MockBackend::new());
     let ts = state_with(db.pool.clone(), backend.clone(), 60);
@@ -707,18 +752,146 @@ async fn a_free_window_file_posts_at_zero_charge() {
     assert_eq!(json["uploads"][0]["charged_usd_micros"], 0);
     assert_eq!(backend.upload_count(), 1);
 
-    // No attempt, no hold: the free path takes no reservation.
-    let attempts: i64 = sqlx::query_scalar("SELECT count(*) FROM cw_core.storage_upload_attempt")
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
-    assert_eq!(attempts, 0, "a free upload writes no attempt");
-    assert_eq!(balance_of(&db.pool, account_id).await, 0, "no charge");
+    let (attempts, usd, winc): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM cw_core.storage_upload_attempt \
+                  WHERE state = 'committed' AND settled_charge_usd_micros = 0), \
+                (SELECT count(*) FROM cw_core.balance_ledger), \
+                (SELECT count(*) FROM cw_core.storage_credit_ledger)",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("counts");
+    assert_eq!((attempts, usd, winc), (1, 0, 0));
+    assert_eq!(balance_of(&db.pool, account_id).await, -5);
+}
+
+/// An upload the provider takes its time over holds no connection to the database: a few
+/// hundred of them would leave none for anything else.
+#[tokio::test]
+async fn an_upload_under_way_holds_no_database_connection() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (op, account_id) = seed_account(&db.pool).await;
+    seed_funded_source(&db.pool, op).await;
+    let key = issue_key(&db.pool, account_id, &["poe:create"]).await;
+    let backend = Arc::new(MockBackend {
+        meanwhile: Some((
+            db.pool.clone(),
+            "DO $$ BEGIN ASSERT NOT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' \
+               AND database = (SELECT oid FROM pg_database WHERE datname = current_database())); \
+             END $$",
+        )),
+        ..MockBackend::new()
+    });
+    let ts = state_with(db.pool.clone(), backend.clone(), 60);
+    let addr = serve(ts.state.clone()).await;
+
+    let (status, json) = post_uploads(addr, Some(&key), &[paid_part("file_0", 100)]).await;
+    assert_eq!(status, 200, "body = {json}");
+    assert_eq!(json["uploads"][0]["ok"], true, "body = {json}");
 }
 
 // ---------------------------------------------------------------------------
 // The billed path: reserve -> hold -> charge exactly once.
 // ---------------------------------------------------------------------------
+
+/// The markup on storage is taken when the bytes are stored, by their real size. So a
+/// client that asks for a price and names no bytes does not get around it, and one that
+/// names each file is quoted what the uploads take, to the micro-USD. The account's history
+/// says what the markup was.
+#[tokio::test]
+async fn an_upload_is_charged_the_markup_on_what_it_stored() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (op, account_id) = seed_account(&db.pool).await;
+    let source = seed_funded_source(&db.pool, op).await;
+    fund_credit(&db.pool, source, 1_000_000, 1_000_000_000).await;
+    fund_balance(&db.pool, account_id, 10_000_000).await;
+    let key = issue_key(&db.pool, account_id, &["poe:create", "account:read"]).await;
+    let ts = state_with(db.pool.clone(), Arc::new(MockBackend::new()), 60);
+    let state = ts
+        .state
+        .clone()
+        .with_pricing(Arc::new(pricing(25)) as Arc<dyn DynPricingSource>);
+    let addr = serve(state).await;
+    let quote = |body: Value| {
+        reqwest::Client::new()
+            .post(format!("http://{addr}/api/v1/poe/quote"))
+            .bearer_auth(&key)
+            .json(&body)
+            .send()
+    };
+
+    // 1_000 and 10 bytes beyond the free window, and a file within it.
+    let sizes = [FREE_WINDOW + 1_000, FREE_WINDOW + 10, 500];
+    let quoted: Value = quote(json!({
+        "record_bytes": 300,
+        "recipient_count": 0,
+        "file_bytes_total": sizes.iter().sum::<usize>(),
+        "file_sizes": sizes,
+    }))
+    .await
+    .expect("quote")
+    .json()
+    .await
+    .expect("json");
+    assert_eq!(quoted["breakdown"]["storage_usd_micros"], "1263");
+    assert_eq!(quoted["amount"], "1263");
+
+    let parts: Vec<Part> = sizes
+        .iter()
+        .enumerate()
+        .map(|(n, size)| paid_part(&format!("file_{n}"), *size))
+        .collect();
+    let (status, stored) = post_uploads(addr, Some(&key), &parts).await;
+    assert_eq!(status, 200, "body = {stored}");
+    let charges: Vec<i64> = (0..sizes.len())
+        .map(|n| {
+            stored["uploads"][n]["charged_usd_micros"]
+                .as_i64()
+                .expect("a charge")
+        })
+        .collect();
+    assert_eq!(charges, [1_250, 13, 0]);
+    assert_eq!(balance_of(&db.pool, account_id).await, 10_000_000 - 1_263);
+
+    let history: Value = reqwest::Client::new()
+        .get(format!("http://{addr}/api/v1/account/ledger"))
+        .bearer_auth(&key)
+        .send()
+        .await
+        .expect("ledger")
+        .json()
+        .await
+        .expect("json");
+    let entry = history["data"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .find(|entry| entry["amount_usd_micros"] == "-1250" && entry["kind"] == "storage_upload")
+        .expect("the debit of the first file");
+    assert_eq!(entry["storage_usd_micros"], "1000");
+    assert_eq!(entry["service_usd_micros"], "250");
+    assert_eq!(entry["margin_pct"], 0.25);
+    assert_eq!(entry["network_usd_micros"], Value::Null);
+
+    for (files, code) in [
+        (json!([1, 2]), "mismatch"),
+        (json!([u64::MAX, 4]), "mismatch"),
+        (json!(vec![0; 501]), "out-of-range"),
+    ] {
+        let refused = quote(json!({
+            "record_bytes": 300,
+            "recipient_count": 0,
+            "file_bytes_total": if code == "mismatch" { 4 } else { 0 },
+            "file_sizes": files,
+        }))
+        .await
+        .expect("quote");
+        assert_eq!(refused.status(), 422);
+        let problem: Value = refused.json().await.expect("json");
+        assert_eq!(problem["errors"][0]["field"], "file_sizes");
+        assert_eq!(problem["errors"][0]["code"], code);
+    }
+}
 
 #[tokio::test]
 async fn a_funded_paid_upload_charges_exactly_once() {
@@ -817,60 +990,47 @@ async fn a_definite_provider_failure_leaves_zero_net_charge() {
 }
 
 // ---------------------------------------------------------------------------
-// Ambiguous Unavailable (a timeout): the attempt stays reserved, no release.
+// Ambiguous Unavailable: the attempt stays reserved, no release.
 // ---------------------------------------------------------------------------
 
+/// An upload the provider gave no clear answer to is under way, not failed: the recovery
+/// sweep finishes it. The client is told where to follow it, and once it is stored, the same
+/// batch under the same key says so.
 #[tokio::test]
-async fn an_aborted_upload_leaves_the_attempt_reserved_before_the_lease_lapses() {
+async fn an_unclear_outcome_leaves_the_attempt_reserved_for_the_sweep() {
     let db = TestDb::fresh().await.expect("fresh db");
     let (op, account_id) = seed_account(&db.pool).await;
     let source = seed_funded_source(&db.pool, op).await;
     fund_credit(&db.pool, source, 1_000_000, 1_000_000_000).await;
     fund_balance(&db.pool, account_id, 10_000_000).await;
     let key = issue_key(&db.pool, account_id, &["poe:create"]).await;
-    // The backend sleeps longer than the upload timeout, so the POST is aborted.
-    let backend = Arc::new(MockBackend::slow(Duration::from_secs(5)));
-
-    // A short upload timeout (1s) and a longer claim lease (60s): the abort fires
-    // strictly before the lease can lapse.
-    let durable = tempfile::tempdir().expect("durable");
-    let signing = UploadSigning::new(
-        unlocked_keyring(),
-        durable.path().to_path_buf(),
-        Duration::from_secs(1),
-        Duration::from_secs(60),
-    );
-    let storage = StorageState::new(backend).with_signing(signing);
-    let state = AppState::new(
-        db.pool.clone(),
-        ApiConfig {
-            problem_type_base: "https://errors.example/v1".to_string(),
-            ..ApiConfig::default()
-        },
-    )
-    .with_pricing(Arc::new(TestPricing) as Arc<dyn DynPricingSource>)
-    .with_storage(storage);
-    let addr = serve(state).await;
+    let ts = state_with(db.pool.clone(), Arc::new(MockBackend::unreachable()), 60);
+    let addr = serve(ts.state.clone()).await;
 
     let parts = vec![one_chargeable_byte("file_0")];
-    let (status, json) = post_uploads(addr, Some(&key), &parts).await;
+    let send = || post_uploads_keyed(addr, Some(&key), Some("a-batch"), &parts);
+    let (status, json) = send().await;
     assert_eq!(status, 200);
-    assert_eq!(json["uploads"][0]["ok"], false, "the aborted upload errors");
-    assert_eq!(json["uploads"][0]["error"]["code"], "service-unavailable");
+    assert_eq!(json["uploads"][0]["accepted"], true, "body = {json}");
 
     // The attempt is left RESERVED (the bytes may have landed), the hold is still in
-    // place (the user's funds remain reserved), and the lease was freed for the sweep.
-    let (state, token, expires): (String, Option<Uuid>, Option<chrono::DateTime<chrono::Utc>>) =
-        sqlx::query_as(
-            "SELECT state, upload_claim_token, upload_claim_expires_at \
-             FROM cw_core.storage_upload_attempt LIMIT 1",
-        )
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
+    // place (the user's funds remain reserved), the lease was freed, and the sweep takes
+    // the attempt up in a minute.
+    let (id, state, token, sends, due_in): (Uuid, String, Option<Uuid>, i32, f64) = sqlx::query_as(
+        "SELECT id, state, upload_claim_token, sends, \
+                    extract(epoch FROM next_send_at - now())::float8 \
+             FROM cw_core.storage_upload_attempt",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(json["uploads"][0]["attempt_id"], id.to_string());
+    let (_, attempt) = get_attempt(addr, Some(&key), &id.to_string()).await;
+    assert!(attempt["next_send_at"].is_string(), "body = {attempt}");
     assert_eq!(state, "reserved", "an ambiguous failure does NOT release");
     assert!(token.is_none(), "the claim lease was freed for the sweep");
-    assert!(expires.is_none());
+    assert_eq!(sends, 1);
+    assert!((0.0..=60.0).contains(&due_in), "due in {due_in} s");
     // The hold reserved the user's funds but no final charge applied yet.
     assert_eq!(ledger_sum(&db.pool, account_id, "storage_hold").await, -1);
     assert_eq!(
@@ -878,6 +1038,19 @@ async fn an_aborted_upload_leaves_the_attempt_reserved_before_the_lease_lapses()
         0
     );
     assert_eq!(balance_of(&db.pool, account_id).await, 10_000_000 - 1);
+
+    let receipt = StorageReceipt {
+        uri: "ar://it-had-arrived".into(),
+        data_item_id: "it-had-arrived".into(),
+        raw_receipt: json!({}),
+        root_tx_id: None,
+        winc: None,
+    };
+    gateway_core::storage::commit_attempt(&db.pool, id, &receipt, None)
+        .await
+        .expect("commit");
+    let (_, json) = send().await;
+    assert_eq!(json["uploads"][0]["uri"], receipt.uri, "body = {json}");
 }
 
 // ---------------------------------------------------------------------------
@@ -970,7 +1143,9 @@ async fn re_uploading_identical_paid_bytes_is_not_rebilled() {
 
 #[tokio::test]
 async fn a_deduped_commit_releases_the_hold_and_never_debits() {
-    use gateway_core::storage::{commit_attempt, reserve_attempt, ReserveOutcome, ReserveSpec};
+    use gateway_core::storage::{
+        commit_attempt, reserve_attempt, CreditCost, ReserveOutcome, ReserveSpec,
+    };
 
     let db = TestDb::fresh().await.expect("fresh db");
     let (op, account_id) = seed_account(&db.pool).await;
@@ -980,22 +1155,6 @@ async fn a_deduped_commit_releases_the_hold_and_never_debits() {
 
     let sha: [u8; 32] = Sha256::digest(b"already-stored-content").into();
 
-    // A receipt already exists for this account+backend+content (a prior committed
-    // upload). Its presence is what makes the next attempt's receipt insert dedup.
-    let prior = StorageReceipt {
-        uri: "ar://prior".into(),
-        data_item_id: "prior-id".into(),
-        raw_receipt: serde_json::json!({ "ok": true }),
-        root_tx_id: None,
-    };
-    persist_receipt(&db.pool, account_id, &sha, 4, BACKEND, &prior)
-        .await
-        .expect("seed the prior receipt");
-
-    // Reserve a fresh attempt for the SAME content+backend. (In production the
-    // route's pre-upload lookup_receipt would short-circuit before reaching here;
-    // this drives the commit path directly to prove the structural invariant in the
-    // residual race window where two same-content attempts both reach commit.)
     let spec = ReserveSpec {
         id: Uuid::now_v7(),
         account_id,
@@ -1005,19 +1164,41 @@ async fn a_deduped_commit_releases_the_hold_and_never_debits() {
         sha256: sha,
         bytes: 4,
         chargeable_bytes: 4,
-        charged_usd_micros: 4,
-        estimated_winc: Decimal::from(10),
+        charge: Charge {
+            cost_usd_micros: 4,
+            service_usd_micros: 0,
+        },
+        margin_pct: Decimal::ZERO,
+        credit_cost: CreditCost {
+            winc: Decimal::from(10),
+            floor: None,
+        },
         data_item_id: "fresh-id",
         data_item_signature: &[0u8; 512],
         data_item_anchor: None,
         data_item_tag_bytes: &[],
         staged_path: "/tmp/fresh.stage",
         request_id: None,
+        session: None,
+        // The test takes the lease itself.
+        lease_ttl: Duration::ZERO,
     };
-    let attempt = match reserve_attempt(&db.pool, &spec).await.expect("reserve") {
-        ReserveOutcome::Claimed(a) => a,
+    let attempt_id = match reserve_attempt(&db.pool, &spec).await.expect("reserve") {
+        ReserveOutcome::Claimed(lease) => lease.attempt_id(),
         other => panic!("expected a fresh reservation, got a non-claim outcome: {other:?}"),
     };
+
+    // A receipt for the same account+backend+content turns up while the attempt is under
+    // way. A reservation finds one that is there before it, so this can only be one that an
+    // operator has put back.
+    let prior = StorageReceipt {
+        uri: "ar://prior".into(),
+        data_item_id: "prior-id".into(),
+        raw_receipt: serde_json::json!({ "ok": true }),
+        root_tx_id: None,
+        winc: None,
+    };
+    seed_receipt(&db.pool, account_id, &sha, 4, BACKEND, &prior).await;
 
     // The hold is placed and the believed winc is charged at reserve time.
     assert_eq!(ledger_sum(&db.pool, account_id, "storage_hold").await, -4);
@@ -1031,8 +1212,9 @@ async fn a_deduped_commit_releases_the_hold_and_never_debits() {
         data_item_id: "fresh-id".into(),
         raw_receipt: serde_json::json!({ "ok": true }),
         root_tx_id: None,
+        winc: None,
     };
-    let outcome = commit_attempt(&db.pool, attempt.id, &receipt, None)
+    let outcome = commit_attempt(&db.pool, attempt_id, &receipt, None)
         .await
         .expect("commit");
     // A deduped commit settles, but the settlement reports a realized charge of 0:
@@ -1049,7 +1231,7 @@ async fn a_deduped_commit_releases_the_hold_and_never_debits() {
     let settled_charge: Option<i64> = sqlx::query_scalar(
         "SELECT settled_charge_usd_micros FROM cw_core.storage_upload_attempt WHERE id = $1",
     )
-    .bind(attempt.id)
+    .bind(attempt_id)
     .fetch_one(&db.pool)
     .await
     .unwrap();
@@ -1193,12 +1375,15 @@ async fn an_idempotency_key_replays_the_batch_after_commit() {
     assert_eq!(s1, 200);
     let balance_after = balance_of(&db.pool, account_id).await;
 
-    // Replay under the SAME key with DIFFERENT bytes: the recorded batch is replayed
-    // verbatim (the body is not hashed), so the handler does no new work.
-    let other = vec![paid_part("file_0", FREE_WINDOW + 99)];
-    let (s2, j2) = post_uploads_keyed(addr, Some(&key), Some("batch-key-1"), &other).await;
+    let (s2, j2) = post_uploads_keyed(addr, Some(&key), Some("batch-key-1"), &parts).await;
     assert_eq!(s2, 200);
     assert_eq!(j2, j1, "the same key replays the recorded batch verbatim");
+
+    // Other files under the key get no answer that is not about them.
+    let other = vec![paid_part("file_0", FREE_WINDOW + 99)];
+    let (s3, j3) = post_uploads_keyed(addr, Some(&key), Some("batch-key-1"), &other).await;
+    assert_eq!(s3, 409);
+    assert_eq!(j3["code"], "idempotency-key-conflict");
     assert_eq!(
         backend.upload_count(),
         1,
@@ -1334,18 +1519,10 @@ async fn a_committed_receipt_for_the_same_bytes_is_never_re_posted() {
         data_item_id: "prior-winner".to_string(),
         raw_receipt: serde_json::json!({ "backend": "mock" }),
         root_tx_id: None,
+        winc: None,
     };
-    let persisted = persist_receipt(
-        &db.pool,
-        account_id,
-        &sha,
-        payload.len() as u64,
-        BACKEND,
-        &receipt,
-    )
-    .await
-    .expect("seed a committed receipt");
-    assert!(!persisted.deduped);
+    let bytes = payload.len() as i64;
+    seed_receipt(&db.pool, account_id, &sha, bytes, BACKEND, &receipt).await;
 
     let balance_before = balance_of(&db.pool, account_id).await;
 
@@ -1384,56 +1561,44 @@ async fn a_committed_receipt_for_the_same_bytes_is_never_re_posted() {
     assert_eq!(receipts, 1, "no second receipt is created for the dedup");
 }
 
-/// Concurrent identical FREE-window uploads must POST the provider exactly once.
-/// The free path takes no reservation row, so nothing in the database serialises
-/// two concurrent callers: without the per-(account, backend, sha256) dedup lock
-/// both would pass the lookup and each POST the same bytes (a duplicate provider
-/// store / two data items for one logical file). The lock makes exactly one store
-/// the bytes while the losers block, then converge on its committed receipt. A slow
-/// backend widens the window so the race is genuinely exercised. Unlike the billed
-/// path this is not a money double-charge (free uploads cost nothing), but
-/// charge/dedup-once must still hold under concurrency.
+/// Concurrent uploads of the same free-window bytes are sent to the provider once: one of
+/// them stores the file, the rest are pointed at its attempt or at its receipt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_identical_free_uploads_post_the_provider_exactly_once() {
     let db = TestDb::fresh().await.expect("fresh db");
     let (op, account_id) = seed_account(&db.pool).await;
     seed_funded_source(&db.pool, op).await;
     let key = issue_key(&db.pool, account_id, &["poe:create"]).await;
-    // A slow backend widens the lookup -> POST -> persist window so concurrent
-    // callers genuinely race for the dedup lock rather than serialising by luck.
+    // A slow backend keeps the first upload under way while the others arrive.
     let backend = Arc::new(MockBackend::slow(Duration::from_millis(150)));
-    // The server pool needs headroom: each concurrent free upload holds one detached
-    // advisory-lock connection while the loser blocks AND runs handler queries, so a
-    // small pool would deadlock. Size it well above the concurrency.
-    let server_pool = db.pool_with(24).await.expect("server pool");
-    let ts = state_with(server_pool, backend.clone(), 60);
+    let ts = state_with(db.pool.clone(), backend.clone(), 60);
     let addr = serve(ts.state.clone()).await;
 
-    // Several concurrent uploads of the EXACT same sub-free-window bytes.
     let payload_len = 100; // under the free window
-    let concurrency = 6;
     let mut handles = Vec::new();
-    for _ in 0..concurrency {
+    for _ in 0..6 {
         let key = key.clone();
         handles.push(tokio::spawn(async move {
             let parts = vec![paid_part("file_0", payload_len)];
             post_uploads(addr, Some(&key), &parts).await
         }));
     }
+    let mut stored = 0;
     for h in handles {
         let (status, json) = h.await.expect("join free upload");
-        assert_eq!(status, 200, "every concurrent free upload returns 200");
-        assert_eq!(json["uploads"][0]["ok"], true, "each free upload succeeds");
+        assert_eq!(status, 200);
+        let file = &json["uploads"][0];
+        assert!(
+            file["ok"] == true || file["accepted"] == true,
+            "body = {json}"
+        );
+        stored += usize::from(file["ok"] == true);
     }
-
-    // The provider was POSTed EXACTLY once: the dedup lock let one contender store
-    // the bytes and the rest converged on its receipt without a second POST.
-    assert_eq!(
-        backend.upload_count(),
-        1,
-        "concurrent identical free uploads POST the provider exactly once, got {}",
-        backend.upload_count()
+    assert!(
+        stored >= 1,
+        "the one that sent the bytes says they are stored"
     );
+    assert_eq!(backend.upload_count(), 1);
 
     // Exactly one receipt exists for the logical file, and no charge was made.
     let sha: [u8; 32] = Sha256::digest(vec![0xABu8; payload_len]).into();
@@ -1545,6 +1710,14 @@ async fn the_poll_route_returns_committed_with_uri_and_charge() {
         body["uri"].as_str().unwrap().starts_with("ar://"),
         "committed carries the receipt uri"
     );
+
+    // An address nobody knows is not reported as an empty one.
+    sqlx::query("DELETE FROM cw_core.storage_upload")
+        .execute(&db.pool)
+        .await
+        .expect("lose the receipt");
+    let (s, body) = get_attempt(addr, Some(&key), &attempt_id.to_string()).await;
+    assert_eq!((s, &body["code"]), (500, &json!("internal-error")));
 }
 
 #[tokio::test]
@@ -1754,7 +1927,6 @@ async fn live_turbo_free_tier_upload_through_the_full_route() {
     let backend = TurboBackend::new(
         db.pool.clone(),
         &upload_url,
-        &upload_url,
         Decimal::ZERO,
         Duration::from_secs(300),
     );
@@ -1887,6 +2059,57 @@ async fn complete_session(
     (status, json)
 }
 
+/// The content type becomes a tag of the data item. One that does not fit there is refused
+/// before anything is sent, and not when all of it is here and cannot be signed.
+#[tokio::test]
+async fn a_content_type_that_cannot_be_stored_is_refused_on_either_way_in() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (op, account_id) = seed_account(&db.pool).await;
+    let source = seed_funded_source(&db.pool, op).await;
+    fund_credit(&db.pool, source, 1_000_000, 1_000_000_000).await;
+    let key = issue_key(&db.pool, account_id, &["poe:create"]).await;
+    let ts = state_with(db.pool.clone(), Arc::new(MockBackend::new()), 60);
+    let addr = serve(ts.state.clone()).await;
+
+    for (content_type, expected) in [
+        ("a".repeat(1024), 201),
+        ("a".repeat(1025), 422),
+        ("text/\tplain".to_string(), 422),
+        ("text/é".to_string(), 422),
+        ("not a media type".to_string(), 201),
+        (String::new(), 201),
+    ] {
+        let sha256 = hex::encode(Sha256::digest(&content_type));
+        let request = json!({
+            "sha256": sha256, "total_bytes": 4, "content_type": content_type,
+        });
+        let (status, body) = create_session(addr, &key, request).await;
+        assert_eq!(
+            status,
+            expected,
+            "{} characters: {body}",
+            content_type.len()
+        );
+        // A part of a form says it in a header.
+        let part = Part {
+            field: "file_0".into(),
+            bytes: content_type.clone().into_bytes(),
+            content_type,
+        };
+        let (status, body) = post_uploads(addr, Some(&key), &[part]).await;
+        assert_eq!(
+            status,
+            if expected == 201 { 200 } else { expected },
+            "{body}"
+        );
+        assert_eq!(
+            body["uploads"][0]["uri"].is_string(),
+            expected == 201,
+            "{body}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn multi_megabyte_chunks_stream_through_the_session_route() {
     let db = TestDb::fresh().await.expect("fresh db");
@@ -1965,9 +2188,14 @@ enum UpstreamReply {
     TwoHundredWithBody(Value),
     /// A 200 with a non-JSON body (a broken proxy wrapping the response).
     TwoHundredNonJson(&'static str),
+    /// Refuse the item for good.
+    Refused,
     /// Accept the connection and never answer, to exercise the upload deadline.
     StallForever,
 }
+
+/// The credit the stand-in service takes for an item.
+const UPSTREAM_COST_WINC: i64 = 1_234_567;
 
 /// Boot a stand-in Turbo upload service on an ephemeral port that answers
 /// `POST /v1/tx/arweave` with the configured reply, and return its base URL.
@@ -2000,7 +2228,7 @@ async fn serve_upstream_turbo(reply: UpstreamReply) -> String {
                         "owner": "the-operator-arweave-address",
                         "dataCaches": ["arweave.net"],
                         "fastFinalityIndexes": ["arweave.net"],
-                        "winc": "0",
+                        "winc": UPSTREAM_COST_WINC.to_string(),
                     });
                     axum::Json(receipt).into_response()
                 }
@@ -2010,6 +2238,9 @@ async fn serve_upstream_turbo(reply: UpstreamReply) -> String {
                     .header("content-type", "application/json")
                     .body(axum::body::Body::from(text))
                     .expect("build non-json response"),
+                UpstreamReply::Refused => {
+                    (StatusCode::BAD_REQUEST, "Invalid Data Item!").into_response()
+                }
                 UpstreamReply::StallForever => {
                     // Hold the request open past any reasonable test deadline without
                     // ever responding, so only a client-level timeout breaks the wait.
@@ -2030,22 +2261,14 @@ async fn serve_upstream_turbo(reply: UpstreamReply) -> String {
 
 /// Build app state over a REAL TurboBackend pointed at `upload_url`, with the given
 /// upload timeout, so the receipt-validation gate and the client deadline are on the
-/// live code path. The gateway URL is unused by these tests (no lookup is driven).
+/// live code path.
 fn turbo_state(pool: sqlx::PgPool, upload_url: &str, upload_timeout: Duration) -> TestState {
-    let backend = TurboBackend::new(
-        pool.clone(),
-        upload_url,
-        "http://gateway.invalid",
-        Decimal::ZERO,
-        upload_timeout,
-    );
+    let backend = TurboBackend::new(pool.clone(), upload_url, Decimal::ZERO, upload_timeout);
     let durable = tempfile::tempdir().expect("durable dir");
     let signing = UploadSigning::new(
         unlocked_keyring(),
-        durable.path().to_path_buf(),
-        upload_timeout,
-        // The claim lease must exceed the upload timeout; keep it comfortably above.
-        upload_timeout + Duration::from_secs(60),
+        staging_area(durable.path()),
+        Duration::from_secs(60),
     );
     let storage = StorageState::new(Arc::new(backend)).with_signing(signing);
     let state = AppState::new(
@@ -2055,7 +2278,7 @@ fn turbo_state(pool: sqlx::PgPool, upload_url: &str, upload_timeout: Duration) -
             ..ApiConfig::default()
         },
     )
-    .with_pricing(Arc::new(TestPricing) as Arc<dyn DynPricingSource>)
+    .with_pricing(Arc::new(pricing(0)) as Arc<dyn DynPricingSource>)
     .with_storage(storage);
     TestState {
         state,
@@ -2139,6 +2362,12 @@ async fn a_genuine_turbo_receipt_commits_and_debits_once() {
         .expect("uri")
         .starts_with("ar://"));
 
+    // The price is an estimate; what the receipt names is what the credit is short of.
+    assert_eq!(
+        credit_balance(&db.pool, source).await,
+        Decimal::from(100_000_000 - UPSTREAM_COST_WINC)
+    );
+
     // Exactly one receipt row and exactly one storage_upload debit of one micro-USD
     // (one chargeable byte at the test FX), and the held USD was returned so the net
     // balance change is exactly the one charge.
@@ -2171,13 +2400,9 @@ async fn a_two_hundred_with_an_empty_body_is_not_a_receipt() {
 
     let parts = vec![one_chargeable_byte("file_0")];
     let (status, json) = post_uploads(addr, Some(&key), &parts).await;
-    // The single-shot route returns 200 with a per-file failure entry; the upload is
-    // surfaced as not-ok (retryable) rather than a fabricated success.
+    // The upload is reported as under way, never as a fabricated success.
     assert_eq!(status, 200, "the route responds, body = {json}");
-    assert_eq!(
-        json["uploads"][0]["ok"], false,
-        "an empty receipt must not be reported as a successful upload, body = {json}"
-    );
+    assert_eq!(json["uploads"][0]["accepted"], true, "body = {json}");
 
     // No receipt row, no storage_upload debit, and the attempt is left reserved (the
     // recovery sweep's authoritative lookup will resolve it). The hold was placed and
@@ -2200,6 +2425,31 @@ async fn a_two_hundred_with_an_empty_body_is_not_a_receipt() {
     assert_no_partial_charge(&db.pool, account_id).await;
 }
 
+/// Content the provider refuses for good is reported as refused, and the money comes back at
+/// once instead of waiting for a recovery that could only be refused again.
+#[tokio::test]
+async fn content_the_provider_refuses_is_released_at_once() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (op, account_id) = seed_account(&db.pool).await;
+    let source = seed_funded_source(&db.pool, op).await;
+    fund_credit(&db.pool, source, 100_000_000, 1_000_000_000).await;
+    fund_balance(&db.pool, account_id, 50_000_000).await;
+    let key = issue_key(&db.pool, account_id, &["poe:create"]).await;
+
+    let upstream = serve_upstream_turbo(UpstreamReply::Refused).await;
+    let ts = turbo_state(db.pool.clone(), &upstream, Duration::from_secs(30));
+    let addr = serve(ts.state.clone()).await;
+
+    let (status, json) = post_uploads(addr, Some(&key), &[one_chargeable_byte("file_0")]).await;
+    assert_eq!(status, 200, "the route responds, body = {json}");
+    assert_eq!(json["uploads"][0]["error"]["code"], "storage-rejected");
+    assert_eq!(
+        only_attempt_state(&db.pool).await.as_deref(),
+        Some("released")
+    );
+    assert_eq!(balance_of(&db.pool, account_id).await, 50_000_000);
+}
+
 #[tokio::test]
 async fn a_two_hundred_for_a_different_data_item_is_not_a_receipt() {
     // An intercepting or confused endpoint that returns 200 with a receipt for some
@@ -2220,7 +2470,7 @@ async fn a_two_hundred_for_a_different_data_item_is_not_a_receipt() {
     let parts = vec![one_chargeable_byte("file_0")];
     let (status, json) = post_uploads(addr, Some(&key), &parts).await;
     assert_eq!(status, 200, "the route responds, body = {json}");
-    assert_eq!(json["uploads"][0]["ok"], false, "body = {json}");
+    assert_eq!(json["uploads"][0]["accepted"], true, "body = {json}");
     assert_eq!(receipt_rows(&db.pool, account_id).await, 0);
     assert_eq!(ledger_sum(&db.pool, account_id, "storage_upload").await, 0);
     assert_eq!(
@@ -2246,7 +2496,7 @@ async fn a_two_hundred_with_a_non_json_body_is_not_a_receipt() {
     let parts = vec![one_chargeable_byte("file_0")];
     let (status, json) = post_uploads(addr, Some(&key), &parts).await;
     assert_eq!(status, 200, "the route responds, body = {json}");
-    assert_eq!(json["uploads"][0]["ok"], false, "body = {json}");
+    assert_eq!(json["uploads"][0]["accepted"], true, "body = {json}");
     assert_eq!(receipt_rows(&db.pool, account_id).await, 0);
     assert_eq!(ledger_sum(&db.pool, account_id, "storage_upload").await, 0);
     assert_eq!(
@@ -2284,9 +2534,9 @@ async fn a_stalled_upstream_aborts_on_the_client_timeout_rather_than_hanging() {
     .await;
     let (status, json) = outcome.expect("the upload aborts on the client timeout, not a hang");
     assert_eq!(status, 200, "the route responds, body = {json}");
-    // A stalled upload is the ambiguous path: not-ok (retryable), the attempt left
-    // reserved for the recovery sweep, no receipt, no charge.
-    assert_eq!(json["uploads"][0]["ok"], false, "body = {json}");
+    // A stalled upload is the ambiguous path: the attempt is left reserved for the
+    // recovery sweep, no receipt, no charge.
+    assert_eq!(json["uploads"][0]["accepted"], true, "body = {json}");
     assert_eq!(receipt_rows(&db.pool, account_id).await, 0);
     assert_eq!(ledger_sum(&db.pool, account_id, "storage_upload").await, 0);
     assert_eq!(
@@ -2331,6 +2581,897 @@ async fn a_session_create_below_the_chunk_floor_gets_the_clamped_grid() {
         TOTAL.div_ceil(DEFAULT_MIN_CHUNK_BYTES),
         "the grid is computed from the clamped size"
     );
+}
+
+/// The names of every file left in a test state's durable directory.
+async fn durable_files(ts: &TestState) -> Vec<std::path::PathBuf> {
+    let mut entries = tokio::fs::read_dir(ts._durable.path())
+        .await
+        .expect("read durable dir");
+    let mut files = Vec::new();
+    while let Some(entry) = entries.next_entry().await.expect("scan durable dir") {
+        files.push(entry.path());
+    }
+    files
+}
+
+#[tokio::test]
+async fn a_session_the_balance_cannot_cover_is_refused_before_any_byte() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (op, account_id) = seed_account(&db.pool).await;
+    let source = seed_funded_source(&db.pool, op).await;
+    fund_credit(&db.pool, source, 100_000_000, 1_000_000_000).await;
+    // One micro-USD short of the 1,000 chargeable bytes at one micro-USD each.
+    fund_balance(&db.pool, account_id, 999).await;
+    let key = issue_key(&db.pool, account_id, &["poe:create"]).await;
+    let ts = state_with(db.pool.clone(), Arc::new(MockBackend::new()), 60);
+    let addr = serve(ts.state.clone()).await;
+
+    let request = serde_json::json!({
+        "sha256": "ab".repeat(32),
+        "total_bytes": (FREE_WINDOW + 1_000) as u64,
+    });
+    let (status, body) = create_session(addr, &key, request.clone()).await;
+    assert_eq!(status, 402, "body = {body}");
+    assert_eq!(body["code"], "insufficient-funds");
+    assert_eq!(body["balance_usd_micros"], "999");
+    assert_eq!(body["required_usd_micros"], "1000");
+
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM cw_core.storage_upload_session")
+        .fetch_one(&db.pool)
+        .await
+        .expect("count sessions");
+    assert_eq!(rows, 0, "a refused create leaves no session");
+    assert!(
+        durable_files(&ts).await.is_empty(),
+        "a refused create allocates no file"
+    );
+
+    // The exact price is enough.
+    fund_balance(&db.pool, account_id, 1).await;
+    let (status, body) = create_session(addr, &key, request).await;
+    assert_eq!(status, 201, "body = {body}");
+}
+
+#[tokio::test]
+async fn a_complete_the_balance_no_longer_covers_keeps_every_uploaded_byte() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (op, account_id) = seed_account(&db.pool).await;
+    let source = seed_funded_source(&db.pool, op).await;
+    fund_credit(&db.pool, source, 100_000_000, 1_000_000_000).await;
+    fund_balance(&db.pool, account_id, 1_000).await;
+    let key = issue_key(&db.pool, account_id, &["poe:create"]).await;
+    let backend = Arc::new(MockBackend::new());
+    let ts = state_with(db.pool.clone(), backend.clone(), 60);
+    let addr = serve(ts.state.clone()).await;
+
+    let content = vec![0x5Au8; FREE_WINDOW + 1_000];
+    let (status, created) = create_session(
+        addr,
+        &key,
+        serde_json::json!({
+            "sha256": hex::encode(Sha256::digest(&content)),
+            "total_bytes": content.len() as u64,
+        }),
+    )
+    .await;
+    assert_eq!(status, 201, "body = {created}");
+    let sid = created["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+    let (status, body) = put_session_chunk(addr, &key, &sid, 0, content).await;
+    assert_eq!(status, 200, "body = {body}");
+
+    // The money goes elsewhere while the bytes are in flight.
+    fund_balance(&db.pool, account_id, -400).await;
+
+    let (status, refused) = complete_session(addr, &key, &sid).await;
+    assert_eq!(status, 402, "body = {refused}");
+    assert_eq!(refused["code"], "insufficient-funds");
+    assert_eq!(backend.upload_count(), 0, "the provider was never paid");
+    assert_eq!(balance_of(&db.pool, account_id).await, 600);
+    let state: String = sqlx::query_scalar("SELECT state FROM cw_core.storage_upload_session")
+        .fetch_one(&db.pool)
+        .await
+        .expect("session state");
+    assert_eq!(state, "open", "the session waits for a top-up");
+
+    // After a top-up the same session completes without sending a chunk again.
+    fund_balance(&db.pool, account_id, 400).await;
+    let (status, completed) = complete_session(addr, &key, &sid).await;
+    assert_eq!(status, 200, "body = {completed}");
+    assert_eq!(completed["charged_usd_micros"], 1_000);
+    assert_eq!(backend.upload_count(), 1);
+    assert_eq!(balance_of(&db.pool, account_id).await, 0);
+    assert!(
+        durable_files(&ts).await.is_empty(),
+        "nothing is left on disk once the upload is stored"
+    );
+}
+
+#[tokio::test]
+async fn a_provider_refusal_at_complete_keeps_every_uploaded_byte() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (op, account_id) = seed_account(&db.pool).await;
+    let source = seed_funded_source(&db.pool, op).await;
+    fund_credit(&db.pool, source, 100_000_000, 1_000_000_000).await;
+    fund_balance(&db.pool, account_id, 1_000).await;
+    let key = issue_key(&db.pool, account_id, &["poe:create"]).await;
+    let backend = Arc::new(MockBackend::failing());
+    let ts = state_with(db.pool.clone(), backend.clone(), 60);
+    let addr = serve(ts.state.clone()).await;
+
+    let content = vec![0x5Bu8; FREE_WINDOW + 1_000];
+    let (status, created) = create_session(
+        addr,
+        &key,
+        serde_json::json!({
+            "sha256": hex::encode(Sha256::digest(&content)),
+            "total_bytes": content.len() as u64,
+        }),
+    )
+    .await;
+    assert_eq!(status, 201, "body = {created}");
+    let sid = created["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+    let (status, body) = put_session_chunk(addr, &key, &sid, 0, content).await;
+    assert_eq!(status, 200, "body = {body}");
+
+    let (status, refused) = complete_session(addr, &key, &sid).await;
+    assert_eq!(status, 402, "body = {refused}");
+    assert_eq!(refused["code"], "insufficient-storage-credit");
+    assert_eq!(balance_of(&db.pool, account_id).await, 1_000);
+
+    // The operator tops up the provider; the session completes from the same file.
+    backend.fail_definite.store(false, Ordering::SeqCst);
+    let (status, completed) = complete_session(addr, &key, &sid).await;
+    assert_eq!(status, 200, "body = {completed}");
+    assert_eq!(completed["charged_usd_micros"], 1_000);
+}
+
+/// A session whose one chunk has arrived, ready to be completed. Returns its id.
+async fn a_full_session(addr: std::net::SocketAddr, key: &str, content: &[u8]) -> String {
+    let declared = json!({
+        "sha256": hex::encode(Sha256::digest(content)),
+        "total_bytes": content.len(),
+    });
+    let (status, created) = create_session(addr, key, declared).await;
+    assert_eq!(status, 201, "body = {created}");
+    let sid = created["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+    let (status, body) = put_session_chunk(addr, key, &sid, 0, content.to_vec()).await;
+    assert_eq!(status, 200, "body = {body}");
+    sid
+}
+
+async fn session_state(pool: &sqlx::PgPool, sid: &str) -> String {
+    sqlx::query_scalar("SELECT state FROM cw_core.storage_upload_session WHERE id = $1::uuid")
+        .bind(sid)
+        .fetch_one(pool)
+        .await
+        .expect("session state")
+}
+
+/// Wait until `n` attempts are in `state`.
+async fn until_attempts(pool: &sqlx::PgPool, state: &str, n: i64) {
+    let reached = async {
+        loop {
+            let now: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM cw_core.storage_upload_attempt WHERE state = $1",
+            )
+            .bind(state)
+            .fetch_one(pool)
+            .await
+            .expect("count attempts");
+            if now == n {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), reached)
+        .await
+        .unwrap_or_else(|_| panic!("{n} attempts never became {state}"));
+}
+
+/// A proxy on the way cuts a long request, and a client hangs up. What has begun is finished
+/// all the same, and asking again tells how.
+#[tokio::test]
+async fn an_upload_goes_on_when_its_client_hangs_up() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (op, account_id) = seed_account(&db.pool).await;
+    let source = seed_funded_source(&db.pool, op).await;
+    fund_credit(&db.pool, source, 100_000_000, 1_000_000_000).await;
+    fund_balance(&db.pool, account_id, 1_000).await;
+    let key = issue_key(&db.pool, account_id, &["poe:create"]).await;
+    let backend = Arc::new(MockBackend::slow(Duration::from_millis(500)));
+    let ts = state_with(db.pool.clone(), backend.clone(), 60);
+    let addr = serve(ts.state.clone()).await;
+
+    let parts = [one_chargeable_byte("file_0")];
+    let hung_up = tokio::select! {
+        _ = post_uploads(addr, Some(&key), &parts) => false,
+        () = until_attempts(&db.pool, "reserved", 1) => true,
+    };
+    assert!(hung_up);
+    until_attempts(&db.pool, "committed", 1).await;
+
+    let sid = a_full_session(addr, &key, &[0x51; FREE_WINDOW + 10]).await;
+    let hung_up = tokio::select! {
+        _ = complete_session(addr, &key, &sid) => false,
+        () = until_attempts(&db.pool, "reserved", 1) => true,
+    };
+    assert!(hung_up);
+    // While it goes on, asking again names the attempt to follow.
+    let (status, body) = complete_session(addr, &key, &sid).await;
+    assert_eq!(status, 200, "body = {body}");
+    assert_eq!(body["accepted"], true, "body = {body}");
+    until_attempts(&db.pool, "committed", 2).await;
+    let (_, body) = complete_session(addr, &key, &sid).await;
+    assert_eq!(body["ok"], true, "body = {body}");
+    assert_eq!(body["charged_usd_micros"], 10);
+    assert_eq!(backend.upload_count(), 2);
+    assert_eq!(balance_of(&db.pool, account_id).await, 1_000 - 1 - 10);
+}
+
+/// The key of an upload is bound until the upload is finished, not until its client is gone.
+#[tokio::test]
+async fn an_upload_keeps_its_key_when_its_client_hangs_up() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (_, bearer) = a_paying_account(&db.pool).await;
+    let backend = MockBackend::slow(Duration::from_secs(5 * 3600));
+    let ts = state_with(db.pool.clone(), Arc::new(backend), 3_600);
+    let addr = serve(ts.state.clone()).await;
+    let parts = [one_chargeable_byte("file_0")];
+    let hung_up = tokio::select! {
+        _ = post_uploads_keyed(addr, Some(&bearer), Some("k"), &parts) => false,
+        () = until_attempts(&db.pool, "reserved", 1) => true,
+    };
+    assert!(hung_up);
+
+    sqlx::query("UPDATE cw_core.idempotency_keys SET expires_at = now() + interval '1 minute'")
+        .execute(&db.pool)
+        .await
+        .expect("let the time pass");
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(10 * 60)).await;
+    tokio::time::resume();
+    let renewed = "SELECT expires_at > now() + interval '10 minutes' \
+                     FROM cw_core.idempotency_keys";
+    let looks = async {
+        while !sqlx::query_scalar::<_, bool>(renewed)
+            .fetch_one(&db.pool)
+            .await
+            .expect("the key")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), looks)
+        .await
+        .expect("the key is renewed");
+}
+
+/// A process can die while it completes a session. The next request takes over as soon as
+/// that is certain, and sends the file that is there.
+#[tokio::test]
+async fn a_session_whose_completion_died_is_completed_by_the_next_request() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (op, account_id) = seed_account(&db.pool).await;
+    seed_funded_source(&db.pool, op).await;
+    let key = issue_key(&db.pool, account_id, &["poe:create"]).await;
+    let ts = state_with(db.pool.clone(), Arc::new(MockBackend::new()), 60);
+    let addr = serve(ts.state.clone()).await;
+
+    let sid = a_full_session(addr, &key, b"left half completed").await;
+    sqlx::query("UPDATE cw_core.storage_upload_session SET state = 'assembling'")
+        .execute(&db.pool)
+        .await
+        .expect("leave the session behind");
+    let (status, body) = complete_session(addr, &key, &sid).await;
+    assert_eq!(status, 200, "body = {body}");
+    assert_eq!(body["ok"], true, "body = {body}");
+    assert_eq!(session_state(&db.pool, &sid).await, "completed");
+}
+
+/// The one that completes the session decides how it ends. A second request that comes in
+/// the meantime is pointed at the attempt and changes nothing, so when the provider refuses,
+/// the session is open again with its chunks in place.
+#[tokio::test]
+async fn a_second_completion_does_not_end_the_session_before_the_first() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (op, account_id) = seed_account(&db.pool).await;
+    seed_funded_source(&db.pool, op).await;
+    let key = issue_key(&db.pool, account_id, &["poe:create"]).await;
+    let backend = Arc::new(MockBackend {
+        delay: Some(Duration::from_millis(500)),
+        ..MockBackend::failing()
+    });
+    let ts = state_with(db.pool.clone(), backend.clone(), 60);
+    let addr = serve(ts.state.clone()).await;
+
+    let sid = a_full_session(addr, &key, b"refused at first").await;
+    let first = async { complete_session(addr, &key, &sid).await };
+    let second = async {
+        until_attempts(&db.pool, "reserved", 1).await;
+        complete_session(addr, &key, &sid).await
+    };
+    let ((status, refused), (_, attached)) = tokio::join!(first, second);
+    assert_eq!(status, 402, "body = {refused}");
+    assert_eq!(attached["accepted"], true, "body = {attached}");
+    assert_eq!(session_state(&db.pool, &sid).await, "open");
+
+    backend.fail_definite.store(false, Ordering::SeqCst);
+    let (_, body) = complete_session(addr, &key, &sid).await;
+    assert_eq!(body["ok"], true, "body = {body}");
+}
+
+/// The content of a new session may be on its way already. What it costs is held for that
+/// upload, so the account is not asked for it a second time.
+#[tokio::test]
+async fn a_session_for_content_under_way_asks_for_no_second_payment() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (op, account_id) = seed_account(&db.pool).await;
+    let source = seed_funded_source(&db.pool, op).await;
+    fund_credit(&db.pool, source, 100_000_000, 1_000_000_000).await;
+    fund_balance(&db.pool, account_id, 1).await;
+    let key = issue_key(&db.pool, account_id, &["poe:create"]).await;
+    let ts = state_with(db.pool.clone(), Arc::new(MockBackend::unreachable()), 60);
+    let addr = serve(ts.state.clone()).await;
+
+    let part = one_chargeable_byte("file_0");
+    let content = part.bytes.clone();
+    let (_, body) = post_uploads(addr, Some(&key), &[part]).await;
+    let attempt = body["uploads"][0]["attempt_id"].clone();
+    assert!(attempt.is_string(), "body = {body}");
+    assert_eq!(balance_of(&db.pool, account_id).await, 0);
+
+    let sid = a_full_session(addr, &key, &content).await;
+    let (_, body) = complete_session(addr, &key, &sid).await;
+    assert_eq!(body["attempt_id"], attempt, "body = {body}");
+}
+
+/// The janitor closes what a dead process left behind: a session with an attempt ends pointing
+/// at it, one without goes back to its client, and so does one whose attempt the provider had
+/// refused, with time to come again. One being completed is left alone.
+#[tokio::test]
+async fn the_janitor_ends_abandoned_completions() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (op, account_id) = seed_account(&db.pool).await;
+    seed_funded_source(&db.pool, op).await;
+    let key = issue_key(&db.pool, account_id, &["poe:create"]).await;
+    let ts = state_with(db.pool.clone(), Arc::new(MockBackend::unreachable()), 60);
+    let addr = serve(ts.state.clone()).await;
+
+    let (_, body) = post_uploads(addr, Some(&key), &[paid_part("file_0", 7)]).await;
+    let attempt = body["uploads"][0]["attempt_id"].as_str().expect("attempt");
+    let leave = async |content: &[u8], attempt: Option<&str>, lease: &str| {
+        let sid = a_full_session(addr, &key, content).await;
+        let leave = format!(
+            "UPDATE cw_core.storage_upload_session \
+                SET state = 'assembling', attempt_id = $2::uuid, \
+                    completion_token = gen_random_uuid(), \
+                    completion_lapses_at = now() + interval '{lease}', \
+                    expires_at = now() - interval '1 second' \
+              WHERE id = $1::uuid"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(leave))
+            .bind(&sid)
+            .bind(attempt)
+            .execute(&db.pool)
+            .await
+            .expect("leave a session behind");
+        sid
+    };
+    let with_attempt = leave(b"one", Some(attempt), "-1 second").await;
+    let without = leave(b"two", None, "-1 second").await;
+    let (_, body) = post_uploads(addr, Some(&key), &[paid_part("file_0", 8)]).await;
+    let released = body["uploads"][0]["attempt_id"].as_str().expect("attempt");
+    sqlx::query("UPDATE cw_core.storage_upload_attempt SET next_send_at = NULL")
+        .execute(&db.pool)
+        .await
+        .expect("make the next send due");
+    PostLease::claim(
+        &db.pool,
+        released.parse().expect("uuid"),
+        Duration::from_secs(60),
+    )
+    .await
+    .expect("claim")
+    .expect("nobody is sending it")
+    .give_up(ReleaseReason::ProviderRejected)
+    .await
+    .expect("give up");
+    let refused = leave(b"four", Some(released), "-1 second").await;
+    let held = leave(b"three", None, "1 minute").await;
+
+    let janitor = SessionJanitor::new(db.pool.clone(), ts._durable.path().to_path_buf(), 3_600);
+    let summary = janitor.run_once().await.expect("janitor pass");
+    assert_eq!(summary.completions_abandoned, 2);
+    // The attempt can still be refused, and then the client gets the session back.
+    assert_eq!(session_state(&db.pool, &with_attempt).await, "assembling");
+    assert_eq!(session_state(&db.pool, &without).await, "open");
+    assert_eq!(session_state(&db.pool, &refused).await, "open");
+    assert_eq!(session_state(&db.pool, &held).await, "assembling");
+    let (_, body) = complete_session(addr, &key, &with_attempt).await;
+    assert_eq!(body["attempt_id"], attempt, "body = {body}");
+    // Their files are there for the next try, which the provider leaves unanswered here.
+    for reopened in [&without, &refused] {
+        let (_, body) = complete_session(addr, &key, reopened).await;
+        assert_eq!(body["accepted"], true, "body = {body}");
+    }
+
+    sqlx::query(
+        "UPDATE cw_core.storage_upload_attempt \
+            SET state = 'committed', settled_at = now(), settled_charge_usd_micros = 0 \
+          WHERE id = $1::uuid",
+    )
+    .bind(attempt)
+    .execute(&db.pool)
+    .await
+    .expect("the content is stored");
+    let summary = janitor.run_once().await.expect("janitor pass");
+    assert_eq!(summary.completions_abandoned, 1);
+    assert_eq!(session_state(&db.pool, &with_attempt).await, "completed");
+}
+
+/// The holder of a completion can reserve its attempt at the moment the janitor finds the
+/// completion abandoned. The session then belongs to the attempt.
+#[tokio::test]
+async fn the_janitor_leaves_a_session_that_reserves_an_attempt_meanwhile() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (_, key) = a_paying_account(&db.pool).await;
+    let ts = state_with(db.pool.clone(), Arc::new(MockBackend::unreachable()), 60);
+    let addr = serve(ts.state.clone()).await;
+    let (_, body) = post_uploads(addr, Some(&key), &[paid_part("file_0", 7)]).await;
+    let attempt = body["uploads"][0]["attempt_id"].as_str().expect("attempt");
+    let sid = a_full_session(addr, &key, b"one").await;
+    sqlx::query(
+        "UPDATE cw_core.storage_upload_session \
+            SET state = 'assembling', completion_token = gen_random_uuid(), \
+                completion_lapses_at = now() - interval '1 second' WHERE id = $1::uuid",
+    )
+    .bind(&sid)
+    .execute(&db.pool)
+    .await
+    .expect("a completion that takes long");
+
+    let mut holder = db.pool.begin().await.expect("the holder");
+    sqlx::query(
+        "UPDATE cw_core.storage_upload_session SET attempt_id = $2::uuid WHERE id = $1::uuid",
+    )
+    .bind(&sid)
+    .bind(attempt)
+    .execute(&mut *holder)
+    .await
+    .expect("its attempt");
+    let janitor = SessionJanitor::new(db.pool.clone(), ts._durable.path().to_path_buf(), 3_600);
+    let pass = tokio::spawn(async move { janitor.run_once().await });
+    db.until_a_query_waits().await;
+    holder.commit().await.expect("commit");
+    let summary = pass.await.expect("join").expect("janitor pass");
+    assert_eq!(summary.completions_abandoned, 0);
+    assert_eq!(session_state(&db.pool, &sid).await, "assembling");
+    let (_, body) = complete_session(addr, &key, &sid).await;
+    assert_eq!(body["attempt_id"], attempt, "body = {body}");
+}
+
+/// An account that can pay for any upload of these tests, and its key.
+async fn a_paying_account(pool: &sqlx::PgPool) -> (Uuid, String) {
+    let (op, account_id) = seed_account(pool).await;
+    let source = seed_funded_source(pool, op).await;
+    fund_credit(pool, source, 100_000_000, 1_000_000_000).await;
+    fund_balance(pool, account_id, 1_000).await;
+    (
+        account_id,
+        issue_key(pool, account_id, &["poe:create"]).await,
+    )
+}
+
+/// DELETE a session, returning the status.
+async fn abandon_session(addr: std::net::SocketAddr, bearer: &str, session_id: &str) -> u16 {
+    reqwest::Client::new()
+        .delete(format!(
+            "http://{addr}/api/v1/poe/uploads/sessions/{session_id}"
+        ))
+        .header("authorization", format!("Bearer {bearer}"))
+        .send()
+        .await
+        .expect("send abandon")
+        .status()
+        .as_u16()
+}
+
+/// Run the recovery pass over the one attempt that is reserved, once its lease and the wait
+/// before the next send are over.
+async fn recover_the_attempt(ts: &TestState, backend: Arc<MockBackend>) -> Recovery {
+    let pool = &ts.state.pool;
+    let attempt_id: Uuid = sqlx::query_scalar(
+        "UPDATE cw_core.storage_upload_attempt \
+            SET next_send_at = NULL, \
+                upload_claim_expires_at = upload_claim_expires_at - interval '1 day' \
+          WHERE state = 'reserved' RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("the reserved attempt");
+    let ttl = Duration::from_secs(60);
+    AttemptRecoveryHandler::new(pool.clone(), backend, unlocked_keyring(), ttl, 1_000)
+        .recover(attempt_id)
+        .await
+        .expect("recovery pass")
+}
+
+/// The only copy of a session's bytes must be within reach of the attempt from the moment it
+/// is reserved: the process may end right there, and the janitor and the recovery come by.
+#[tokio::test]
+async fn an_attempt_cut_off_right_after_its_reservation_still_has_the_content() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (account_id, key) = a_paying_account(&db.pool).await;
+    let backend = Arc::new(MockBackend::new());
+    let ts = state_with(db.pool.clone(), backend.clone(), 60);
+    let addr = serve(ts.state.clone()).await;
+    let sid = a_full_session(addr, &key, &[0x61; FREE_WINDOW + 10]).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION public.cut_off() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'cut off'; END $$; \
+         CREATE TRIGGER cut_off BEFORE UPDATE ON cw_core.storage_upload_attempt \
+         FOR EACH ROW WHEN (NEW.upload_claim_token IS NOT NULL) \
+         EXECUTE FUNCTION public.cut_off()",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("arm the fault");
+    let (_, body) = complete_session(addr, &key, &sid).await;
+    assert_eq!(body["accepted"], true, "body = {body}");
+    sqlx::query("DROP TRIGGER cut_off ON cw_core.storage_upload_attempt")
+        .execute(&db.pool)
+        .await
+        .expect("disarm the fault");
+
+    SessionJanitor::new(db.pool.clone(), ts._durable.path().to_path_buf(), 3_600)
+        .run_once()
+        .await
+        .expect("janitor pass");
+    assert_eq!(
+        recover_the_attempt(&ts, backend.clone()).await,
+        Recovery::Resent
+    );
+
+    let (_, body) = complete_session(addr, &key, &sid).await;
+    assert_eq!(body["ok"], true, "body = {body}");
+    assert_eq!(backend.upload_count(), 1);
+    assert_eq!(balance_of(&db.pool, account_id).await, 1_000 - 10);
+    assert!(durable_files(&ts).await.is_empty());
+}
+
+/// Once the attempt has given the content up, nobody needs the file of a session that has
+/// ended.
+#[tokio::test]
+async fn the_file_of_an_ended_session_goes_when_its_attempt_does() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (_, key) = a_paying_account(&db.pool).await;
+    let ts = state_with(db.pool.clone(), Arc::new(MockBackend::unreachable()), 60);
+    let addr = serve(ts.state.clone()).await;
+    let sid = a_full_session(addr, &key, &[0x62; FREE_WINDOW + 10]).await;
+    let (_, body) = complete_session(addr, &key, &sid).await;
+    assert_eq!(body["accepted"], true, "body = {body}");
+    assert_eq!(session_state(&db.pool, &sid).await, "completed");
+
+    let janitor = SessionJanitor::new(db.pool.clone(), ts._durable.path().to_path_buf(), 3_600);
+    janitor.run_once().await.expect("janitor pass");
+    assert_eq!(durable_files(&ts).await.len(), 1);
+
+    let refused = recover_the_attempt(&ts, Arc::new(MockBackend::failing())).await;
+    assert_eq!(refused, Recovery::Released(ReleaseReason::ProviderRejected));
+    janitor.run_once().await.expect("janitor pass");
+    assert!(durable_files(&ts).await.is_empty());
+}
+
+/// The recovery stores what the session left under way, and the session tells where it is. If
+/// nobody knows that any more, it says so, and does not have its client wait for ever.
+#[tokio::test]
+async fn a_session_tells_what_the_recovery_made_of_it() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (_, key) = a_paying_account(&db.pool).await;
+    let ts = state_with(db.pool.clone(), Arc::new(MockBackend::unreachable()), 60);
+    let addr = serve(ts.state.clone()).await;
+    let sid = a_full_session(addr, &key, &[0x62; FREE_WINDOW + 10]).await;
+    let (_, body) = complete_session(addr, &key, &sid).await;
+    assert_eq!(body["accepted"], true, "body = {body}");
+
+    recover_the_attempt(&ts, Arc::new(MockBackend::new())).await;
+    let (status, body) = complete_session(addr, &key, &sid).await;
+    assert_eq!(status, 200, "body = {body}");
+    assert!(body["uri"]
+        .as_str()
+        .is_some_and(|uri| uri.starts_with("ar://")));
+
+    sqlx::query("DELETE FROM cw_core.storage_upload")
+        .execute(&db.pool)
+        .await
+        .expect("lose the receipt");
+    let (status, body) = complete_session(addr, &key, &sid).await;
+    assert_eq!((status, &body["code"]), (500, &json!("internal-error")));
+}
+
+/// The bytes on the disk are what is stored, so they are what has to match, whatever each
+/// chunk was when it came in.
+#[tokio::test]
+async fn content_that_is_not_what_was_declared_is_not_stored() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (account_id, key) = a_paying_account(&db.pool).await;
+    let backend = Arc::new(MockBackend::new());
+    let ts = state_with(db.pool.clone(), backend.clone(), 60);
+    let addr = serve(ts.state.clone()).await;
+    let content = vec![0x63; FREE_WINDOW + 10];
+    let sid = a_full_session(addr, &key, &content).await;
+    let file = durable_files(&ts).await.remove(0);
+    let mut changed = content.clone();
+    changed[FREE_WINDOW] ^= 1;
+    tokio::fs::write(file, changed)
+        .await
+        .expect("change the file");
+
+    for _ in 0..2 {
+        let (status, body) = complete_session(addr, &key, &sid).await;
+        assert_eq!(status, 400, "body = {body}");
+        assert_eq!(body["code"], "sha256-mismatch");
+    }
+    assert_eq!(session_state(&db.pool, &sid).await, "failed");
+    assert_eq!(backend.upload_count(), 0);
+    assert_eq!(only_attempt_state(&db.pool).await, None);
+    assert_eq!(balance_of(&db.pool, account_id).await, 1_000);
+    assert!(durable_files(&ts).await.is_empty());
+}
+
+/// A session can be abandoned until its upload can cost the account something. From then on
+/// it stays, to tell what became of the upload.
+#[tokio::test]
+async fn a_session_is_abandoned_only_before_its_upload_is_under_way() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (_, key) = a_paying_account(&db.pool).await;
+    let ts = state_with(db.pool.clone(), Arc::new(MockBackend::unreachable()), 60);
+    let addr = serve(ts.state.clone()).await;
+
+    let sid = a_full_session(addr, &key, b"thought better of it").await;
+    let (_, stranger) = seed_account(&db.pool).await;
+    let strangers_key = issue_key(&db.pool, stranger, &["poe:create"]).await;
+    assert_eq!(abandon_session(addr, &strangers_key, &sid).await, 404);
+    assert_eq!(abandon_session(addr, &key, &sid).await, 204);
+    assert_eq!(abandon_session(addr, &key, &sid).await, 404);
+    assert!(durable_files(&ts).await.is_empty());
+
+    let sid = a_full_session(addr, &key, &[0x64; FREE_WINDOW + 10]).await;
+    let (_, body) = complete_session(addr, &key, &sid).await;
+    let attempt = body["attempt_id"].clone();
+    assert!(attempt.is_string(), "body = {body}");
+    assert_eq!(abandon_session(addr, &key, &sid).await, 422);
+    assert_eq!(durable_files(&ts).await.len(), 1);
+    let (_, body) = complete_session(addr, &key, &sid).await;
+    assert_eq!(body["attempt_id"], attempt, "body = {body}");
+}
+
+/// Hand the POST window of every attempt to someone else the moment a handler is about to
+/// send, as a recovery sweep does when the handler's process was paused for longer than the
+/// window lasts. `then` is what else the sweep does to the attempt `NEW.id`.
+async fn lose_the_post_window(pool: &sqlx::PgPool, then: &str) {
+    let function = format!(
+        "CREATE FUNCTION public.take_window() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+           UPDATE cw_core.storage_upload_attempt \
+              SET upload_claim_token = gen_random_uuid() WHERE id = NEW.id; \
+           {then} \
+           RETURN NULL; \
+         END $$"
+    );
+    sqlx::query(sqlx::AssertSqlSafe(function))
+        .execute(pool)
+        .await
+        .expect("create the window thief");
+    sqlx::query(
+        "CREATE TRIGGER take_window AFTER UPDATE ON cw_core.storage_upload_attempt FOR EACH ROW \
+         WHEN (OLD.sends = 0 AND NEW.sends = 1) \
+         EXECUTE FUNCTION public.take_window()",
+    )
+    .execute(pool)
+    .await
+    .expect("arm the window thief");
+}
+
+/// The provider is paid per POST, so a handler that no longer holds the POST window sends
+/// nothing: the sweep that took it over does.
+#[tokio::test]
+async fn a_handler_that_lost_the_post_window_sends_nothing() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (op, account_id) = seed_account(&db.pool).await;
+    let source = seed_funded_source(&db.pool, op).await;
+    fund_credit(&db.pool, source, 100_000_000, 1_000_000_000).await;
+    fund_balance(&db.pool, account_id, 50_000_000).await;
+    let key = issue_key(&db.pool, account_id, &["poe:create"]).await;
+    let backend = Arc::new(MockBackend::new());
+    let ts = state_with(db.pool.clone(), backend.clone(), 60);
+    let addr = serve(ts.state.clone()).await;
+
+    lose_the_post_window(&db.pool, "").await;
+    let (status, body) = post_uploads(addr, Some(&key), &[one_chargeable_byte("file_0")]).await;
+    assert_eq!(status, 200, "body = {body}");
+    assert_eq!(body["uploads"][0]["accepted"], true, "body = {body}");
+    assert_eq!(backend.upload_count(), 0);
+    assert_eq!(
+        only_attempt_state(&db.pool).await.as_deref(),
+        Some("reserved")
+    );
+    assert_eq!(
+        durable_files(&ts).await.len(),
+        1,
+        "the content stays for the sweep to send"
+    );
+}
+
+/// Receiving a batch can take hours, in which the operator may have taken the source out of
+/// service. The files that arrive afterwards are not charged to it.
+#[tokio::test]
+async fn a_source_drained_during_a_batch_takes_none_of_the_later_files() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (op, account_id) = seed_account(&db.pool).await;
+    let source = seed_funded_source(&db.pool, op).await;
+    fund_credit(&db.pool, source, 100_000_000, 1_000_000_000).await;
+    fund_balance(&db.pool, account_id, 50_000_000).await;
+    let key = issue_key(&db.pool, account_id, &["poe:create"]).await;
+    let backend = Arc::new(MockBackend {
+        meanwhile: Some((
+            db.pool.clone(),
+            "UPDATE cw_core.storage_grant SET revoked_at = now(); \
+             UPDATE cw_core.storage_funding_source SET status = 'draining'",
+        )),
+        ..MockBackend::new()
+    });
+    let ts = state_with(db.pool.clone(), backend.clone(), 60);
+    let addr = serve(ts.state.clone()).await;
+
+    let batch = [
+        one_chargeable_byte("file_0"),
+        paid_part("file_1", FREE_WINDOW + 2),
+    ];
+    let (status, body) = post_uploads(addr, Some(&key), &batch).await;
+    assert_eq!(status, 200, "body = {body}");
+    assert_eq!(body["uploads"][0]["ok"], true, "body = {body}");
+    assert_eq!(
+        body["uploads"][1]["error"]["code"], "no-funding-grant",
+        "body = {body}"
+    );
+    assert_eq!(backend.upload_count(), 1);
+}
+
+/// The content of a refused upload goes back to where it came from, but not from under
+/// someone who has taken the upload over in the meantime and needs it.
+#[tokio::test]
+async fn a_refused_send_does_not_take_the_content_from_a_successor() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (op, account_id) = seed_account(&db.pool).await;
+    let source = seed_funded_source(&db.pool, op).await;
+    fund_credit(&db.pool, source, 100_000_000, 1_000_000_000).await;
+    fund_balance(&db.pool, account_id, 50_000_000).await;
+    let key = issue_key(&db.pool, account_id, &["poe:create"]).await;
+    let backend = Arc::new(MockBackend {
+        meanwhile: Some((
+            db.pool.clone(),
+            "UPDATE cw_core.storage_upload_attempt SET upload_claim_token = gen_random_uuid()",
+        )),
+        ..MockBackend::failing()
+    });
+    let ts = state_with(db.pool.clone(), backend, 60);
+    let addr = serve(ts.state.clone()).await;
+
+    let (status, body) = post_uploads(addr, Some(&key), &[one_chargeable_byte("file_0")]).await;
+    assert_eq!(status, 200, "body = {body}");
+    assert_eq!(body["uploads"][0]["accepted"], true, "body = {body}");
+    assert_eq!(
+        only_attempt_state(&db.pool).await.as_deref(),
+        Some("reserved")
+    );
+    assert_eq!(durable_files(&ts).await.len(), 1);
+}
+
+/// When the sweep has already refunded the attempt, storing its content would be a free
+/// upload. The bytes go back to the session, which can be completed again.
+#[tokio::test]
+async fn an_upload_refunded_before_it_was_sent_is_not_stored_for_free() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (op, account_id) = seed_account(&db.pool).await;
+    let source = seed_funded_source(&db.pool, op).await;
+    fund_credit(&db.pool, source, 100_000_000, 1_000_000_000).await;
+    fund_balance(&db.pool, account_id, 50_000_000).await;
+    let key = issue_key(&db.pool, account_id, &["poe:create"]).await;
+    let backend = Arc::new(MockBackend::new());
+    let ts = state_with(db.pool.clone(), backend.clone(), 60);
+    let addr = serve(ts.state.clone()).await;
+
+    let content = vec![0x6Cu8; FREE_WINDOW + 1_000];
+    let (status, created) = create_session(
+        addr,
+        &key,
+        serde_json::json!({
+            "sha256": hex::encode(Sha256::digest(&content)),
+            "total_bytes": content.len() as u64,
+        }),
+    )
+    .await;
+    assert_eq!(status, 201, "body = {created}");
+    let sid = created["session_id"].as_str().expect("session id");
+    let (status, body) = put_session_chunk(addr, &key, sid, 0, content).await;
+    assert_eq!(status, 200, "body = {body}");
+
+    lose_the_post_window(
+        &db.pool,
+        "UPDATE cw_core.storage_upload_attempt \
+            SET state = 'released', settled_at = now(), settled_charge_usd_micros = 0, \
+                release_reason = 'unrecoverable_staged_content_lost' \
+          WHERE id = NEW.id;",
+    )
+    .await;
+    let (status, refused) = complete_session(addr, &key, sid).await;
+    assert_eq!(status, 503, "body = {refused}");
+    assert_eq!(backend.upload_count(), 0);
+
+    sqlx::query("DROP TRIGGER take_window ON cw_core.storage_upload_attempt")
+        .execute(&db.pool)
+        .await
+        .expect("disarm the window thief");
+    let (status, completed) = complete_session(addr, &key, sid).await;
+    assert_eq!(status, 200, "body = {completed}");
+    assert_eq!(backend.upload_count(), 1);
+}
+
+/// The janitor runs all the time, so it also runs while sessions are being created. A
+/// session it robbed of its file could never be uploaded.
+#[tokio::test]
+async fn a_session_being_created_keeps_its_file_under_a_running_janitor() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (_op, account_id) = seed_account(&db.pool).await;
+    let key = issue_key(&db.pool, account_id, &["poe:create"]).await;
+    let ts = state_with_config(
+        db.pool.clone(),
+        Arc::new(MockBackend::new()),
+        60,
+        ApiConfig {
+            upload_session_limits: UploadSessionLimits {
+                max_open_sessions_per_account: 1_000,
+                ..UploadSessionLimits::default()
+            },
+            ..ApiConfig::default()
+        },
+    );
+    let addr = serve(ts.state.clone()).await;
+
+    let janitor = SessionJanitor::new(db.pool.clone(), ts._durable.path().to_path_buf(), 3_600);
+    let sweeping = tokio::spawn(async move {
+        loop {
+            janitor.run_once().await.expect("janitor pass");
+        }
+    });
+    const SESSIONS: usize = 30;
+    for n in 0..SESSIONS {
+        let (status, body) = create_session(
+            addr,
+            &key,
+            serde_json::json!({
+                "sha256": hex::encode(Sha256::digest(n.to_be_bytes())),
+                "total_bytes": 1_024,
+            }),
+        )
+        .await;
+        assert_eq!(status, 201, "body = {body}");
+    }
+    sweeping.abort();
+    let _ = sweeping.await;
+    assert_eq!(durable_files(&ts).await.len(), SESSIONS);
 }
 
 #[tokio::test]
@@ -2403,4 +3544,180 @@ async fn a_session_create_whose_grid_exceeds_the_chunk_ceiling_is_rejected_befor
         files.is_empty(),
         "no assembling file for a rejected grid: {files:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The staging disk belongs to everyone.
+// ---------------------------------------------------------------------------
+
+/// The data plane over an explicit staging area, for tests of its limits.
+async fn serve_on(pool: sqlx::PgPool, area: StagingArea) -> std::net::SocketAddr {
+    let signing = UploadSigning::new(unlocked_keyring(), area, Duration::from_secs(60));
+    let storage = StorageState::new(Arc::new(MockBackend::new())).with_signing(signing);
+    let state = AppState::new(pool, ApiConfig::default())
+        .with_pricing(Arc::new(pricing(0)) as Arc<dyn DynPricingSource>)
+        .with_storage(storage);
+    serve(state).await
+}
+
+fn small_part() -> [Part; 1] {
+    [Part {
+        field: "file".into(),
+        content_type: "application/octet-stream".into(),
+        bytes: vec![7u8; 64],
+    }]
+}
+
+/// A disk down to its reserve takes no new byte on any route, and says that it is the
+/// gateway's trouble and passing. What was already sent stays, and the upload goes on
+/// once there is room.
+#[tokio::test]
+async fn a_short_disk_refuses_new_bytes_and_keeps_the_sent_ones() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (op, account_id) = seed_account(&db.pool).await;
+    seed_funded_source(&db.pool, op).await;
+    let key = issue_key(&db.pool, account_id, &["poe:create"]).await;
+    let dir = tempfile::tempdir().expect("dir");
+    let no_disk_is_this_empty = StagingLimits {
+        min_free_disk_bytes: u64::MAX,
+        ..StagingLimits::default()
+    };
+    let short = StagingArea::open(dir.path().to_path_buf(), no_disk_is_this_empty).expect("open");
+    let short = serve_on(db.pool.clone(), short).await;
+    let roomy = serve_on(db.pool.clone(), staging_area(dir.path())).await;
+
+    let content = vec![0x5Au8; 64];
+    let request = serde_json::json!({
+        "sha256": hex::encode(Sha256::digest(&content)),
+        "total_bytes": content.len(),
+    });
+    let (status, created) = create_session(roomy, &key, request.clone()).await;
+    assert_eq!(status, 201, "body = {created}");
+    let sid = created["session_id"].as_str().expect("session id");
+
+    let (status, body) = create_session(short, &key, request).await;
+    assert_eq!(
+        (status, &body["code"]),
+        (503, &"service-unavailable".into())
+    );
+    let (status, body) = post_uploads(short, Some(&key), &small_part()).await;
+    assert_eq!(
+        (status, &body["code"]),
+        (503, &"service-unavailable".into())
+    );
+    let (status, body) = put_session_chunk(short, &key, sid, 0, content.clone()).await;
+    assert_eq!(
+        (status, &body["code"]),
+        (503, &"service-unavailable".into())
+    );
+
+    let files = std::fs::read_dir(dir.path()).expect("list").count();
+    assert_eq!(files, 1, "only the open session's file is there");
+    let (status, body) = put_session_chunk(roomy, &key, sid, 0, content).await;
+    assert_eq!(status, 200, "body = {body}");
+    let (status, body) = complete_session(roomy, &key, sid).await;
+    assert_eq!(status, 200, "body = {body}");
+}
+
+#[tokio::test]
+async fn an_account_past_its_share_of_the_disk_is_told_to_finish_something_first() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (op, account_id) = seed_account(&db.pool).await;
+    seed_funded_source(&db.pool, op).await;
+    let key = issue_key(&db.pool, account_id, &["poe:create"]).await;
+    let dir = tempfile::tempdir().expect("dir");
+    let limits = StagingLimits {
+        min_free_disk_bytes: 0,
+        max_bytes_per_account: 63,
+    };
+    let area = StagingArea::open(dir.path().to_path_buf(), limits).expect("open");
+    let addr = serve_on(db.pool.clone(), area).await;
+
+    let (status, body) = post_uploads(addr, Some(&key), &small_part()).await;
+    assert_eq!(
+        (status, &body["code"]),
+        (429, &"too-many-open-sessions".into())
+    );
+    let request =
+        |total: u64| serde_json::json!({ "sha256": "ab".repeat(32), "total_bytes": total });
+    let (status, body) = create_session(addr, &key, request(64)).await;
+    assert_eq!(
+        (status, &body["code"]),
+        (429, &"too-many-open-sessions".into())
+    );
+    let (status, body) = create_session(addr, &key, request(63)).await;
+    assert_eq!(status, 201, "body = {body}");
+}
+
+/// Send the start of a request and then nothing, leaving the connection open. Returns
+/// the status line the gateway gives up with.
+async fn fall_silent(addr: std::net::SocketAddr, start: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut socket = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    socket.write_all(start.as_bytes()).await.expect("send");
+    let mut answer = [0u8; 12];
+    tokio::time::timeout(Duration::from_secs(20), socket.read_exact(&mut answer))
+        .await
+        .expect("the gateway waits for ever")
+        .expect("read the status line");
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+/// An upload has no deadline as a whole, so one whose client went quiet without closing
+/// the connection would hold its part of the disk for as long as the client liked.
+#[tokio::test]
+async fn an_upload_that_falls_silent_is_given_up() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let (op, account_id) = seed_account(&db.pool).await;
+    seed_funded_source(&db.pool, op).await;
+    let key = issue_key(&db.pool, account_id, &["poe:create"]).await;
+    let ts = state_with_config(
+        db.pool.clone(),
+        Arc::new(MockBackend::new()),
+        60,
+        ApiConfig {
+            upload_idle_timeout: Duration::from_millis(300),
+            ..ApiConfig::default()
+        },
+    );
+    let addr = serve(ts.state.clone()).await;
+
+    let answer = fall_silent(
+        addr,
+        &format!(
+            "POST /api/v1/poe/uploads HTTP/1.1\r\nhost: gw\r\nauthorization: Bearer {key}\r\n\
+             content-type: multipart/form-data; boundary=b\r\ncontent-length: 100000\r\n\r\n\
+             --b\r\ncontent-disposition: form-data; name=\"file\"; filename=\"a\"\r\n\r\nthe start"
+        ),
+    )
+    .await;
+    assert_eq!(answer, "HTTP/1.1 400");
+    assert!(durable_files(&ts).await.is_empty(), "its file is removed");
+
+    // A chunk is given up the same way, and can then be sent again.
+    let content = vec![0x5Au8; 64];
+    let (_, created) = create_session(
+        addr,
+        &key,
+        serde_json::json!({
+            "sha256": hex::encode(Sha256::digest(&content)),
+            "total_bytes": content.len(),
+        }),
+    )
+    .await;
+    let sid = created["session_id"].as_str().expect("session id");
+    use base64::Engine as _;
+    let digest = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(&content));
+    let answer = fall_silent(
+        addr,
+        &format!(
+            "PUT /api/v1/poe/uploads/sessions/{sid}/chunks/0 HTTP/1.1\r\nhost: gw\r\n\
+             authorization: Bearer {key}\r\ndigest: sha-256=:{digest}:\r\n\
+             content-length: 64\r\n\r\nZZZZ"
+        ),
+    )
+    .await;
+    assert_eq!(answer, "HTTP/1.1 400");
+    let (status, body) = put_session_chunk(addr, &key, sid, 0, content).await;
+    assert_eq!(status, 200, "body = {body}");
 }

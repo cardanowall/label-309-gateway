@@ -60,6 +60,8 @@ struct SseClient {
     raw: Vec<u8>,
     /// Decoded SSE body text, chunk framing removed.
     body: String,
+    /// The terminal chunk has come.
+    ended: bool,
 }
 
 impl SseClient {
@@ -71,6 +73,7 @@ impl SseClient {
             stream,
             raw: Vec::new(),
             body: String::new(),
+            ended: false,
         };
 
         let mut req = format!(
@@ -145,7 +148,8 @@ impl SseClient {
                 .push_str(std::str::from_utf8(data).expect("utf-8 chunk"));
             self.raw.drain(..chunk_end + 2);
             if size == 0 {
-                return; // terminal chunk.
+                self.ended = true;
+                return;
             }
         }
     }
@@ -177,6 +181,16 @@ impl SseClient {
                 frame.event
             );
         }
+    }
+
+    /// Read until the server ends the stream, and return the frames that came before that.
+    async fn rest(mut self) -> Vec<SseFrame> {
+        while !self.ended {
+            tokio::time::timeout(STREAM_DEADLINE, self.read_more())
+                .await
+                .expect("the stream ends before the deadline");
+        }
+        std::iter::from_fn(|| self.take_frame()).collect()
     }
 
     /// Pull one complete frame out of the decoded body if a terminator is present.
@@ -574,6 +588,12 @@ async fn poe_stream_resumes_exactly_the_missed_events_with_last_event_id() {
         .expect("append");
     }
 
+    // Events are deleted after a while. The subject still knows how far it has come.
+    sqlx::query("DELETE FROM cw_core.subject_event")
+        .execute(&db.pool)
+        .await
+        .expect("delete the old events");
+
     let addr = serve(AppState::new(db.pool.clone(), ApiConfig::default())).await;
 
     // First connection: the state event's id is the high-water mark (3). Then a
@@ -629,9 +649,10 @@ async fn poe_stream_resumes_exactly_the_missed_events_with_last_event_id() {
         &[("Authorization", &bearer2), ("Last-Event-ID", "4")],
     )
     .await;
-    // The state event still comes first; its id is the new high-water mark (6).
+    // The state event still comes first. It does not move the client forward: cut off here,
+    // it would come back with this id and still get 5 and 6.
     let state = client.next_named("state").await;
-    assert_eq!(state.id.as_deref(), Some("6"));
+    assert_eq!(state.id.as_deref(), Some("4"));
 
     let replay_5 = client.next_named("poe_status_changed").await;
     assert_eq!(
@@ -785,7 +806,7 @@ async fn poe_stream_404s_for_an_unknown_record() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn high_water_read_failure_closes_the_stream_without_replaying_history() {
     // A high-water read failure must NOT silently reset the resume floor to seq 0 and
-    // replay the subject's entire event history. With the durable event log
+    // replay the subject's entire event history. With the subject's counter
     // unavailable, a fresh connection ends rather than emitting a `state` id of 0 and
     // streaming every prior event back from seq 1.
     let db = TestDb::fresh().await.expect("fresh db");
@@ -806,13 +827,13 @@ async fn high_water_read_failure_closes_the_stream_without_replaying_history() {
         .expect("seed history");
     }
 
-    // Make the durable event log unavailable, modelling a transient DB failure on the
+    // Make the counter unavailable, modelling a transient DB failure on the
     // high-water read. The balance stream's first action after connect is the
     // high-water query, so this fails it.
-    sqlx::query("ALTER TABLE cw_core.subject_event RENAME TO subject_event_unavailable")
+    sqlx::query("ALTER TABLE cw_core.subject_seq RENAME TO subject_seq_unavailable")
         .execute(&db.pool)
         .await
-        .expect("simulate a transient subject_event outage");
+        .expect("simulate a transient outage");
 
     let addr = serve(AppState::new(db.pool.clone(), ApiConfig::default())).await;
 
@@ -842,10 +863,10 @@ async fn high_water_read_failure_closes_the_stream_without_replaying_history() {
     );
 
     // Restore the table so the test DB is left clean for sibling suites.
-    sqlx::query("ALTER TABLE cw_core.subject_event_unavailable RENAME TO subject_event")
+    sqlx::query("ALTER TABLE cw_core.subject_seq_unavailable RENAME TO subject_seq")
         .execute(&db.pool)
         .await
-        .expect("restore the subject_event table");
+        .expect("restore the table");
 }
 
 /// Send a bare `GET <path>` with `Connection: close` and read the whole response
@@ -922,6 +943,7 @@ async fn the_instance_stream_cap_rejects_beyond_the_limit_and_frees_on_disconnec
         sse_limits: gateway_core::api::SseLimits {
             max_streams: 1,
             max_streams_per_account: 1,
+            ..Default::default()
         },
         ..ApiConfig::default()
     };
@@ -969,6 +991,7 @@ async fn the_per_account_stream_cap_binds_one_account_without_starving_another()
         sse_limits: gateway_core::api::SseLimits {
             max_streams: 10,
             max_streams_per_account: 1,
+            ..Default::default()
         },
         ..ApiConfig::default()
     };
@@ -992,6 +1015,94 @@ async fn the_per_account_stream_cap_binds_one_account_without_starving_another()
     // …while another account, under the same instance, still opens freely.
     let other = open_stream_status(addr, "/api/v1/account/balance/events", &secret_b).await;
     assert_eq!(other, 200, "one account's cap never starves another");
+}
+
+/// A stream does not outlive the right to read it: an event that comes after the credential
+/// is revoked is not sent any more, and a stream that nothing happens on ends too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_ends_when_its_credential_no_longer_holds() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let config = |recheck_after| ApiConfig {
+        sse_limits: gateway_core::api::SseLimits {
+            recheck_after,
+            ..Default::default()
+        },
+        ..ApiConfig::default()
+    };
+    let hour = Duration::from_secs(3600);
+    let patient = serve(AppState::new(db.pool.clone(), config(hour))).await;
+    let wary = serve(AppState::new(db.pool.clone(), config(Duration::ZERO))).await;
+    let open = async |addr| {
+        let (_, account) = seed_account(&db.pool).await;
+        let secret = issue_key(&db.pool, account, &["account:read"]).await;
+        let bearer = format!("Bearer {secret}");
+        let path = "/api/v1/account/balance/events";
+        let mut stream = SseClient::open(addr, path, &[("Authorization", &bearer)]).await;
+        stream.next_named("state").await;
+        (stream, account)
+    };
+    let balance_changes = async |account: Uuid| {
+        let (event, delta) = ("balance.changed", json!({ "delta_usd_micros": "1" }));
+        append_subject_event(&db.pool, "account", &account.to_string(), event, &delta)
+            .await
+            .expect("append");
+    };
+
+    let (mut busy, account) = open(patient).await;
+    balance_changes(account).await;
+    busy.next_named("balance_changed").await;
+    sqlx::query("UPDATE cw_core.api_key SET revoked_at = now() WHERE account_id = $1")
+        .bind(account)
+        .execute(&db.pool)
+        .await
+        .expect("revoke");
+    balance_changes(account).await;
+    assert_eq!(busy.rest().await.len(), 0);
+
+    let (idle, account) = open(wary).await;
+    let disable = "UPDATE cw_core.account_detail SET status = 'disabled' WHERE account_id = $1";
+    sqlx::query(disable)
+        .bind(account)
+        .execute(&db.pool)
+        .await
+        .expect("disable");
+    assert_eq!(idle.rest().await.len(), 0);
+}
+
+/// A server that stops waits for its connections, so the streams end then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn streams_end_when_the_instance_stops() {
+    let db = TestDb::fresh().await.expect("fresh db");
+    let state = AppState::new(db.pool.clone(), ApiConfig::default());
+    let streams = state.sse.clone();
+    let addr = serve(state).await;
+    let (_, account) = seed_account(&db.pool).await;
+    let secret = issue_key(&db.pool, account, &["account:read"]).await;
+    let bearer = format!("Bearer {secret}");
+    let path = "/api/v1/account/balance/events";
+    let mut idle = SseClient::open(addr, path, &[("Authorization", &bearer)]).await;
+    idle.next_named("state").await;
+
+    // One that has much to catch up on never waits for the next event.
+    const MISSED: usize = 20_000;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO cw_core.subject_event \
+           (subject_kind, subject_id, subject_seq, event_type, payload) \
+         SELECT 'account', '{account}', n, 'balance.changed', '{{}}' \
+           FROM generate_series(1, {MISSED}) n; \
+         INSERT INTO cw_core.subject_seq VALUES ('account', '{account}', {MISSED} + 1)"
+    )))
+    .execute(&db.pool)
+    .await
+    .expect("miss some events");
+    let resumed = [("Authorization", bearer.as_str()), ("Last-Event-ID", "0")];
+    let mut busy = SseClient::open(addr, path, &resumed).await;
+    busy.next_named("state").await;
+    busy.next_named("balance_changed").await;
+
+    streams.stop();
+    assert!(busy.rest().await.len() < MISSED / 2);
+    idle.rest().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -24,7 +24,8 @@
 use gateway_core::chain::attempt::{
     self, AttemptInput, AttemptKind, AttemptOutput, AttemptStatus, NewAttempt,
 };
-use gateway_core::testsupport::TestDb;
+use gateway_core::chain::records::tx_cbor_backfill_candidates;
+use gateway_core::testsupport::{rows_read, TestDb};
 use uuid::Uuid;
 
 const NETWORK: &str = "preprod";
@@ -586,4 +587,70 @@ async fn load_record_attempts_returns_the_non_terminal_watch_set() {
         "a confirmed attempt drops out of the watch set"
     );
     assert_eq!(watch[0].id, original.id);
+}
+
+/// What has been published only grows. Work on one record, and the search for the few whose
+/// bytes are missing, do not go through all of it.
+#[tokio::test]
+async fn work_on_one_record_does_not_read_the_whole_history() {
+    let db = TestDb::fresh().await.expect("db");
+    let operator = seed_operator(&db.pool).await;
+    let wallet = seed_wallet(&db.pool, operator).await;
+    let record_id = seed_record(&db.pool, operator).await;
+    record(&db.pool, &publish_attempt(record_id, wallet, 0xe1))
+        .await
+        .expect("record the attempt");
+    for history in [
+        "INSERT INTO cw_core.poe_record \
+           (id, operator_id, record_bytes, status, tx_hash, block_height) \
+         SELECT gen_random_uuid(), $1, '\\x01', 'confirmed', sha256(n::text::bytea), n \
+           FROM generate_series(1, 5000) n",
+        "INSERT INTO cw_core.chain_attempt \
+           (id, kind, record_id, wallet_id, tx_hash, signed_tx, fee_lovelace, spent_inputs, \
+            status, block_height) \
+         SELECT gen_random_uuid(), 'publish', r.id, w.id, r.tx_hash, '\\x01', 1, '[]', \
+                'confirmed', r.block_height \
+           FROM cw_core.poe_record r JOIN cw_core.operator_wallet w \
+             ON w.registrar_operator_id = $1 WHERE r.tx_hash IS NOT NULL",
+        "INSERT INTO cw_api.records (tx_hash) \
+         SELECT tx_hash FROM cw_core.poe_record WHERE operator_id = $1 AND tx_hash IS NOT NULL",
+        "INSERT INTO cw_core.chain_records \
+           (tx_hash, block_height, block_time, metadata_cbor, item_count, scheme, tx_cbor) \
+         SELECT tx_hash, block_height, now(), '\\x01', 1, 0, \
+                CASE WHEN block_height > 2 THEN '\\x01'::bytea END \
+           FROM cw_core.poe_record WHERE operator_id = $1 AND tx_hash IS NOT NULL",
+    ] {
+        sqlx::query(history)
+            .bind(operator)
+            .execute(&db.pool)
+            .await
+            .expect("seed the history");
+    }
+    sqlx::query("ANALYZE")
+        .execute(&db.pool)
+        .await
+        .expect("analyze");
+
+    let pool = db.pool_with(1).await.expect("a pool of one connection");
+    let before = rows_read(&pool, "chain_attempt").await.expect("rows read");
+    let attempts = attempt::load_record_attempts(&pool, record_id)
+        .await
+        .expect("load");
+    assert_eq!(attempts.len(), 1);
+    let mut tx = pool.begin().await.expect("begin");
+    attempt::lock_record_attempts_in_tx(&mut tx, record_id)
+        .await
+        .expect("lock");
+    attempt::project_record_in_tx(&mut tx, record_id)
+        .await
+        .expect("project");
+    tx.commit().await.expect("commit");
+    let read = rows_read(&pool, "chain_attempt").await.expect("rows read") - before;
+    assert!(read < 50, "{read} attempts read for one record");
+
+    let before = rows_read(&pool, "chain_records").await.expect("rows read");
+    let missing = tx_cbor_backfill_candidates(&pool, 10).await.expect("read");
+    assert_eq!(missing.len(), 2);
+    let read = rows_read(&pool, "chain_records").await.expect("rows read") - before;
+    assert!(read < 50, "{read} indexed records read to find two");
 }

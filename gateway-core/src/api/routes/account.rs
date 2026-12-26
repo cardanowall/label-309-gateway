@@ -1,5 +1,6 @@
 //! The account surface: the balance read and the ledger history list.
 
+use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -15,13 +16,16 @@ use crate::api::problem::Problem;
 use crate::api::routes::guard;
 use crate::api::state::AppState;
 use crate::ledger::account::operator_for_account;
-use crate::ledger::journal::{list_ledger_entries, LedgerHistoryRow};
+use crate::ledger::journal::{list_ledger_entries, load_balance_micros, LedgerHistoryRow};
 
 /// `GET /api/v1/account/balance` — the caller's prepaid USD balance.
 ///
 /// Requires the `account:read` scope. The balance is USD micro-cents serialized
 /// as a decimal STRING (never a JSON number, which would lose precision past
-/// 2^53). An account with no ledger activity reads `"0"`.
+/// 2^53). An account with no ledger activity reads `"0"`. A failed read is a 503
+/// `service-unavailable`, never a `"0"`: a client cannot tell a fabricated zero
+/// from a real one, so it would show the customer an empty balance instead of an
+/// outage.
 pub async fn balance(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let trace = guard::new_trace_id();
     let (viewer, decision) =
@@ -30,13 +34,19 @@ pub async fn balance(State(state): State<AppState>, headers: HeaderMap) -> Respo
             Err(resp) => return resp,
         };
 
-    let balance_micros: i64 = sqlx::query_scalar(
-        "SELECT coalesce((SELECT balance_micros FROM cw_core.balance WHERE account_id = $1), 0)",
-    )
-    .bind(viewer.account_id)
-    .fetch_one(&state.pool)
-    .await
-    .unwrap_or(0);
+    let balance_micros = match load_balance_micros(&state.pool, viewer.account_id).await {
+        Ok(b) => b,
+        Err(e) => {
+            let mut response = Problem::of(
+                "service-unavailable",
+                "the balance is temporarily unavailable",
+            )
+            .caused_by(&e)
+            .into_response_with(&state.config.problem_type_base, trace);
+            guard::apply_rate_headers(&mut response, &decision);
+            return response;
+        }
+    };
 
     let body = json!({ "balance_usd_micros": balance_micros.to_string() });
     let mut response = (
@@ -82,7 +92,7 @@ const LEDGER_MAX_LIMIT: u32 = 100;
 pub async fn ledger(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(query): Query<LedgerQuery>,
+    query: Result<Query<LedgerQuery>, QueryRejection>,
 ) -> Response {
     let trace = guard::new_trace_id();
     let base = &state.config.problem_type_base;
@@ -93,6 +103,14 @@ pub async fn ledger(
             Err(resp) => return resp,
         };
 
+    let query = match guard::valid_query(query) {
+        Ok(query) => query,
+        Err(problem) => {
+            let mut response = problem.into_response_with(base, trace);
+            guard::apply_rate_headers(&mut response, &decision);
+            return response;
+        }
+    };
     let limit = query
         .limit
         .unwrap_or(LEDGER_DEFAULT_LIMIT)
@@ -112,6 +130,17 @@ pub async fn ledger(
         None => None,
     };
 
+    let ledger_unavailable = |cause: &dyn std::fmt::Display| {
+        let mut response = Problem::of(
+            "service-unavailable",
+            "the ledger is temporarily unavailable",
+        )
+        .caused_by(cause)
+        .into_response_with(base, trace);
+        guard::apply_rate_headers(&mut response, &decision);
+        response
+    };
+
     // The account's owning operator, needed to strip the operator-scoped prefix off
     // any manual-adjustment ref before it is served back. A resolved credential
     // always has a satellite row, so a missing operator is an impossible state; it
@@ -119,15 +148,8 @@ pub async fn ledger(
     // raw, prefixed ref.
     let operator_id = match operator_for_account(&state.pool, viewer.account_id).await {
         Ok(Some(id)) => id,
-        Ok(None) | Err(_) => {
-            let mut response = Problem::of(
-                "service-unavailable",
-                "the ledger is temporarily unavailable",
-            )
-            .into_response_with(base, trace);
-            guard::apply_rate_headers(&mut response, &decision);
-            return response;
-        }
+        Ok(None) => return ledger_unavailable(&"no operator owns the account"),
+        Err(e) => return ledger_unavailable(&e),
     };
 
     // Fetch one extra row to decide has_more without a second query.
@@ -136,15 +158,7 @@ pub async fn ledger(
             .await
         {
             Ok(r) => r,
-            Err(_) => {
-                let mut response = Problem::of(
-                    "service-unavailable",
-                    "the ledger is temporarily unavailable",
-                )
-                .into_response_with(base, trace);
-                guard::apply_rate_headers(&mut response, &decision);
-                return response;
-            }
+            Err(e) => return ledger_unavailable(&e),
         };
 
     let has_more = rows.len() as u32 > limit;
@@ -201,14 +215,14 @@ fn ledger_row_to_wire(row: &LedgerHistoryRow, operator_id: Uuid) -> Value {
         "amount_usd_micros": row.amount_micros.to_string(),
         "ref": entry_ref,
         "quote_id": row.quote_id.map(|q| q.to_string()),
-        // The publish-cost breakdown, LEFT JOINed from the consumed quote: the
-        // network fee and service fee (which sum to the publish debit amount)
-        // and the markup the publish was priced at. Null on every non-publish
-        // entry (it has no quote to join). Micro-USD components travel as
-        // decimal strings for the same precision reason as the amount; the
-        // margin travels as a JSON number fraction (e.g. 0.25 for 25%),
-        // matching the quote response's `margin_pct`.
+        // The breakdown of a debit: the network fee of a publish or the storage of an
+        // upload, the service fee on it (the two sum to the debit), and the markup it was
+        // priced at. Null on every other entry. Micro-USD components travel as decimal
+        // strings for the same precision reason as the amount; the margin travels as a
+        // JSON number fraction (e.g. 0.25 for 25%), matching the quote response's
+        // `margin_pct`.
         "network_usd_micros": row.network_usd_micros.map(|m| m.to_string()),
+        "storage_usd_micros": row.storage_usd_micros.map(|m| m.to_string()),
         "service_usd_micros": row.service_usd_micros.map(|m| m.to_string()),
         "margin_pct": row
             .margin_pct

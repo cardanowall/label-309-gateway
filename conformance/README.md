@@ -6,15 +6,20 @@ normal registry dependency (never an in-repo path), so a regression in the
 gateway's wire shape surfaces as a deserialize failure in the real artifact a
 third party would install.
 
-The pinned release is `0.8.0`. It is declared in the manifests (`Cargo.toml`
-for the Rust SDK, `tools/package.json` for the TypeScript SDK) and passed to
-`cargo install` for the CLI; bump it there when the published Label 309
-artifacts advance. The versions named below track those manifests.
+The pinned releases live in the manifests and nowhere else: `Cargo.toml` pins
+the Rust SDK (`cardanowall = "=X.Y.Z"`) and `tools/package.json` pins the
+TypeScript SDK (`@cardanowall/sdk-ts`). The CLI leg has no manifest: it drives
+whichever `cardanowall` binary is present (`CARDANOWALL_CLI_BIN`, else PATH),
+logs the version it resolved, and skips when there is none — no automated run
+installs a CLI today, so that leg is exercised by hand against a
+`cargo install cardanowall-cli --version X.Y.Z`. Bump the manifests when the
+published Label 309 artifacts advance.
 
 The harness BOOTS the in-repo gateway over a fresh, isolated database
 (`BootedGateway::start`), wires the pricing seam a deployment supplies, serves the
 engine router on an ephemeral port, and seeds an operator/account/api-key
-directly (key issuance is a later milestone). The published clients then drive it
+directly in the database, so the data-plane legs do not route through the
+control plane they are not testing. The published clients then drive it
 over real HTTP. The chain side is stubbed (`BootedGateway::stub_confirm` anchors a
 record into the indexer exactly as the confirm loop's threshold flip would); the
 one live preprod leg lives in the gate.
@@ -22,18 +27,20 @@ one live preprod leg lives in the gate.
 ## What it drives
 
 - **Rust SDK** (`tests/published_clients.rs`) — the published `cardanowall`
-  crate (`=0.8.0`), a registry dependency of this crate. Drives the full
+  crate (the exact release pinned in `Cargo.toml`), a registry dependency of
+  this crate. Drives the full
   quote -> publish -> dedup -> confirm -> records list/get -> balance flow and
   proves: the quote `amount`/`currency` decode, the 202-vs-200 dedup signal (one
   debit), the owner-only `account_id` projection, and the anonymous-reader
   privacy invariant.
 - **TypeScript SDK** (`tools/sdk-ts-flows.mjs`, driven by
-  `tests/published_ts_sdk.rs`) — the published `@cardanowall/sdk-ts@0.8.0` via
-  npm. Same quote/publish/dedup/balance flow through the real TS deserializers.
+  `tests/published_ts_sdk.rs`) — the published `@cardanowall/sdk-ts` release
+  pinned in `tools/package.json`, via npm. Same quote/publish/dedup/balance flow
+  through the real TS deserializers.
 - **CLI** (`tests/published_cli.rs`) — the installed `cardanowall` binary
-  (`cargo install cardanowall-cli --version 0.8.0`). Its `submit` drives the
-  gateway's quote + publish; its `verify` runs the standalone verifier against a
-  real, already-anchored transaction through a public explorer.
+  (`CARDANOWALL_CLI_BIN`, else PATH). Its `submit` drives the gateway's quote +
+  publish; its `verify` runs the standalone verifier against a real,
+  already-anchored transaction through a public explorer.
 - **SSE durable resume** (`tests/sse_resume.rs`) — a raw HTTP/1.1 client (the
   published SDK does not consume SSE). Disconnects mid-stream, reconnects with
   `Last-Event-ID`, and asserts exactly the missed events replay, none lost, none
@@ -74,6 +81,10 @@ cargo test -p conformance --features live
 
 By default it boots its own gateway and database; it needs a Postgres reachable
 at the default URL (or `GATEWAY_CONFORMANCE_DATABASE_URL` to override the base).
+Every published client is handed the gateway's data-plane base URL
+(`http://127.0.0.1:PORT/api/v1`, `BootedGateway::data_plane_base_url`): the
+configured base carries the API version segment and the clients append only
+bare resource suffixes, so a bare host would 404 every call.
 The TS leg needs `node`/`npm` on PATH (it `npm install`s the pinned SDK into
 `tools/`); the CLI leg needs the `cardanowall` binary on PATH or at
 `CARDANOWALL_CLI_BIN`. Each leg skips (passing) when its toolchain is absent, so

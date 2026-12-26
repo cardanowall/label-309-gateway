@@ -1,15 +1,10 @@
-//! The binary's pricing seam for the HTTP data plane.
+//! The pricing seam of a test deployment without a live FX oracle.
 //!
-//! The engine does not bundle an FX oracle: pricing inputs are a vendor seam
-//! ([`gateway_core::api::state::PricingSource`]). The reference binary supplies a
-//! concrete seam so its data plane is fully functional out of the box. It prices
-//! the network fee deterministically from the engine's own canonical-fee helper
-//! (the exact lovelace a later submit will pay for a record of that length) and
-//! converts it through the operator-configured ADA→USD rate, applying the resolved
+//! It prices the network fee deterministically from the engine's own canonical-fee
+//! helper (the exact lovelace a later submit will pay for a record of that length)
+//! and converts it through the fixed rates of `[static_rates]`, applying the resolved
 //! markup — the operator-default margin, or a per-account override when one is set,
-//! read through the same shared reader the live FX seam uses. A deployment that
-//! wants a live FX oracle replaces this seam with its own wrapper without touching
-//! the engine.
+//! read through the same shared reader the live FX seam uses.
 
 use gateway_core::api::state::{PricingInputs, PricingSource};
 use gateway_core::chain::params::{load_params, Network};
@@ -19,7 +14,7 @@ use gateway_core::wallet::quote::quote_fee;
 use rust_decimal::Decimal;
 use uuid::Uuid;
 
-/// The reference binary's pricing seam.
+/// The fixed-rate pricing seam.
 ///
 /// Holds everything the per-quote price computation needs that is fixed for the
 /// process lifetime: the pool (to read the cached protocol parameters), the
@@ -49,9 +44,20 @@ pub struct BinaryPricing {
 pub struct FxRates {
     /// USD per ADA, in micro-USD per ADA, for the network fee.
     pub ada_usd_micros: i64,
-    /// USD per stored byte, in femto-USD per byte, for the storage forecast. Zero
-    /// for a hash-only deployment (no storage cost to forecast).
+    /// USD per stored byte, in femto-USD per byte, for the storage forecast.
     pub ar_usd_per_byte_femto: i64,
+}
+
+impl FxRates {
+    /// The rates as a quote records them.
+    #[must_use]
+    pub fn snapshot(&self) -> FxSnapshot {
+        FxSnapshot {
+            ada_usd_micros: self.ada_usd_micros,
+            ar_usd_per_byte_femto: self.ar_usd_per_byte_femto,
+            source: "operator-config".to_string(),
+        }
+    }
 }
 
 impl BinaryPricing {
@@ -115,15 +121,7 @@ impl PricingSource for BinaryPricing {
 
         Ok(PricingInputs {
             network_lovelace: fee.fee,
-            fx: FxSnapshot {
-                ada_usd_micros: self.rates.ada_usd_micros,
-                // The per-byte storage rate the quote forecasts the storage cost
-                // from. The operator configures it (the engine arithmetic is already
-                // correct); a hash-only deployment has no storage section and feeds
-                // zero, so the storage component of the forecast is zero.
-                ar_usd_per_byte_femto: self.rates.ar_usd_per_byte_femto,
-                source: "operator-config".to_string(),
-            },
+            fx: self.rates.snapshot(),
             // The configured rate is the freshest the deployment has; the quote
             // records it verbatim, so the age is reported as zero (current).
             fx_age_seconds: 0,

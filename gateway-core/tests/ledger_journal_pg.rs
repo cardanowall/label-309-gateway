@@ -19,7 +19,10 @@ use gateway_core::api::control::ledger_adjust::{
     apply_adjustment, clamp_debit, register_manual_adjustment_kind, AdjustmentOutcome,
     ClampedDebitResult,
 };
-use gateway_core::ledger::account::{create_account, soft_delete_account, ScopedChange};
+use gateway_core::ledger::account::{
+    create_account, disable_account, soft_delete_account, AccountStatus, ScopedChange,
+    MAX_IDEMPOTENCY_KEY_LEN,
+};
 use gateway_core::ledger::journal::{
     insert_clamped_debit, insert_ledger_entry, load_balance_micros, register_kind, seed_core_kinds,
     InsertOutcome, LedgerEntry, CORE_REGISTRANT,
@@ -78,7 +81,10 @@ async fn create_and_soft_delete_account() {
     let db = TestDb::fresh().await.expect("test database");
     let op = seed_operator(&db.pool).await;
 
-    let account_id = create_account(&db.pool, op).await.expect("create account");
+    let account_id = create_account(&db.pool, op, None)
+        .await
+        .expect("create account")
+        .account_id;
 
     // The anchor exists and the satellite is bound to the operator, active.
     let (status, anchor_exists): (String, bool) = sqlx::query_as(
@@ -142,6 +148,121 @@ async fn create_and_soft_delete_account() {
     );
 }
 
+/// The number of accounts an operator owns, live or soft-deleted.
+async fn account_count(pool: &sqlx::PgPool, operator_id: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM cw_core.account_detail WHERE operator_id = $1")
+        .bind(operator_id)
+        .fetch_one(pool)
+        .await
+        .expect("count accounts")
+}
+
+/// A keyed create names one account per operator: a repeat with the same key
+/// returns that account (with its current status) instead of minting another,
+/// a different key or no key mints a new one, the same key under another operator
+/// is unrelated, and a blank or oversized key is refused before any write.
+#[tokio::test]
+async fn a_keyed_create_returns_the_account_the_key_already_created() {
+    let db = TestDb::fresh().await.expect("test database");
+    let op = seed_operator(&db.pool).await;
+
+    let first = create_account(&db.pool, op, Some("customer-1"))
+        .await
+        .expect("first keyed create");
+    assert!(first.created);
+    assert_eq!(first.status, AccountStatus::Active);
+
+    let replay = create_account(&db.pool, op, Some("customer-1"))
+        .await
+        .expect("same-key create");
+    assert_eq!(replay.account_id, first.account_id);
+    assert!(!replay.created, "a same-key create mints nothing");
+    assert_eq!(account_count(&db.pool, op).await, 1);
+
+    // The key keeps naming its account after the account changes state, and the
+    // replay reports the state it is in now.
+    disable_account(&db.pool, op, first.account_id)
+        .await
+        .expect("disable");
+    let after_disable = create_account(&db.pool, op, Some("customer-1"))
+        .await
+        .expect("same-key create after disable");
+    assert_eq!(after_disable.account_id, first.account_id);
+    assert_eq!(after_disable.status, AccountStatus::Disabled);
+    assert!(!after_disable.created);
+
+    let other_key = create_account(&db.pool, op, Some("customer-2"))
+        .await
+        .expect("different key");
+    assert!(other_key.created);
+    assert_ne!(other_key.account_id, first.account_id);
+
+    let unkeyed_a = create_account(&db.pool, op, None).await.expect("unkeyed a");
+    let unkeyed_b = create_account(&db.pool, op, None).await.expect("unkeyed b");
+    assert!(unkeyed_a.created && unkeyed_b.created);
+    assert_ne!(unkeyed_a.account_id, unkeyed_b.account_id);
+    assert_eq!(account_count(&db.pool, op).await, 4);
+
+    // Keys are scoped by operator: another operator's identical key is its own.
+    let other_op = seed_operator(&db.pool).await;
+    let foreign = create_account(&db.pool, other_op, Some("customer-1"))
+        .await
+        .expect("same key, other operator");
+    assert!(foreign.created);
+    assert_ne!(foreign.account_id, first.account_id);
+
+    let oversized = "k".repeat(MAX_IDEMPOTENCY_KEY_LEN + 1);
+    for bad in ["", "   ", oversized.as_str()] {
+        let err = create_account(&db.pool, op, Some(bad))
+            .await
+            .expect_err("a blank or oversized key is refused");
+        assert!(
+            matches!(err, gateway_core::Error::Config(_)),
+            "expected a validation error, got {err:?}"
+        );
+    }
+    assert_eq!(
+        account_count(&db.pool, op).await,
+        4,
+        "a refused key writes nothing"
+    );
+}
+
+/// Concurrent creates under one key converge on one account: exactly one call
+/// mints it, every other call returns it, and no orphan anchor is left behind by
+/// the losers of the insert race.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_keyed_creates_converge_on_one_account() {
+    let db = TestDb::fresh().await.expect("test database");
+    let pool = Arc::new(db.pool_with(16).await.expect("wide pool"));
+    let op = seed_operator(pool.as_ref()).await;
+
+    const N: usize = 12;
+    let mut handles = Vec::new();
+    for _ in 0..N {
+        let pool = Arc::clone(&pool);
+        handles.push(tokio::spawn(async move {
+            create_account(pool.as_ref(), op, Some("race-key"))
+                .await
+                .expect("concurrent keyed create")
+        }));
+    }
+    let mut outcomes = Vec::new();
+    for h in handles {
+        outcomes.push(h.await.expect("task panicked"));
+    }
+
+    let id = outcomes[0].account_id;
+    assert!(outcomes.iter().all(|o| o.account_id == id));
+    assert_eq!(outcomes.iter().filter(|o| o.created).count(), 1);
+    assert_eq!(account_count(pool.as_ref(), op).await, 1);
+    let anchors: i64 = sqlx::query_scalar("SELECT count(*) FROM cw_api.account")
+        .fetch_one(pool.as_ref())
+        .await
+        .expect("count anchors");
+    assert_eq!(anchors, 1, "a losing create rolls its anchor back");
+}
+
 /// `seed_core_kinds` is the idempotent code-side reconcile of the engine's neutral
 /// kinds: calling it twice reconciles its three kinds without duplicating a row,
 /// and each lands non-overdrawing. The migration seeds additional core-registered
@@ -177,7 +298,10 @@ async fn seed_core_kinds_is_idempotent() {
 async fn an_unregistered_kind_is_rejected() {
     let db = TestDb::fresh().await.expect("test database");
     let op = seed_operator(&db.pool).await;
-    let account_id = create_account(&db.pool, op).await.expect("create account");
+    let account_id = create_account(&db.pool, op, None)
+        .await
+        .expect("create account")
+        .account_id;
 
     let err = insert_ledger_entry(&db.pool, &entry(account_id, "no_such_kind", 1, Some("k")))
         .await
@@ -196,7 +320,10 @@ async fn an_unregistered_kind_is_rejected() {
 async fn an_unkeyed_credit_is_refused_a_keyed_one_lands() {
     let db = TestDb::fresh().await.expect("test database");
     let op = seed_operator(&db.pool).await;
-    let account_id = create_account(&db.pool, op).await.expect("create account");
+    let account_id = create_account(&db.pool, op, None)
+        .await
+        .expect("create account")
+        .account_id;
     register_topup(&db.pool, false).await;
 
     let err = insert_ledger_entry(&db.pool, &entry(account_id, "topup", 5, None))
@@ -229,7 +356,10 @@ async fn an_unkeyed_credit_is_refused_a_keyed_one_lands() {
 async fn overdraft_follows_the_registered_flag_not_a_hardcoded_kind() {
     let db = TestDb::fresh().await.expect("test database");
     let op = seed_operator(&db.pool).await;
-    let account_id = create_account(&db.pool, op).await.expect("create account");
+    let account_id = create_account(&db.pool, op, None)
+        .await
+        .expect("create account")
+        .account_id;
 
     // A publish debit (allows_overdraft = false) into an empty balance is refused
     // by the trigger's overdraft guard (SQLSTATE 23514), and nothing is written:
@@ -264,7 +394,10 @@ async fn concurrent_inserts_materialise_the_balance_exactly() {
     let db = TestDb::fresh().await.expect("test database");
     let pool = Arc::new(db.pool_with(24).await.expect("wide pool"));
     let op = seed_operator(pool.as_ref()).await;
-    let account_id = create_account(pool.as_ref(), op).await.expect("account");
+    let account_id = create_account(pool.as_ref(), op, None)
+        .await
+        .expect("account")
+        .account_id;
 
     register_topup(pool.as_ref(), false).await;
 
@@ -309,7 +442,10 @@ async fn concurrent_inserts_materialise_the_balance_exactly() {
 async fn a_retried_entry_is_a_verified_no_op() {
     let db = TestDb::fresh().await.expect("test database");
     let op = seed_operator(&db.pool).await;
-    let account_id = create_account(&db.pool, op).await.expect("account");
+    let account_id = create_account(&db.pool, op, None)
+        .await
+        .expect("account")
+        .account_id;
     register_topup(&db.pool, false).await;
 
     insert_ledger_entry(&db.pool, &entry(account_id, "topup", 10, Some("fund")))
@@ -353,7 +489,10 @@ async fn register_adjust(pool: &sqlx::PgPool) {
 async fn clamped_debit_clamps_at_balance_and_is_idempotent() {
     let db = TestDb::fresh().await.expect("test database");
     let op = seed_operator(&db.pool).await;
-    let account_id = create_account(&db.pool, op).await.expect("account");
+    let account_id = create_account(&db.pool, op, None)
+        .await
+        .expect("account")
+        .account_id;
     register_topup(&db.pool, false).await;
     register_adjust(&db.pool).await;
 
@@ -459,6 +598,42 @@ async fn clamped_debit_clamps_at_balance_and_is_idempotent() {
     assert_eq!(count, 1);
 }
 
+/// A ref names one adjustment. A clamp under the ref of another one moves nothing, so it must
+/// not say that it did.
+#[tokio::test]
+async fn a_clamp_under_the_ref_of_another_adjustment_is_refused() {
+    let db = TestDb::fresh().await.expect("test database");
+    let op = seed_operator(&db.pool).await;
+    let account = create_account(&db.pool, op, None).await.expect("account");
+    let account = account.account_id;
+    register_topup(&db.pool, false).await;
+    register_adjust(&db.pool).await;
+    for (kind, amount, name) in [("topup", 10, "fund"), ("manual_adjustment", -3, "shared")] {
+        insert_ledger_entry(&db.pool, &entry(account, kind, amount, Some(name)))
+            .await
+            .expect("entry");
+    }
+
+    let clamp = insert_clamped_debit(
+        &db.pool,
+        account,
+        "manual_adjustment",
+        3,
+        "shared",
+        "clawback",
+        None,
+    );
+    assert!(clamp.await.is_err());
+    let clamps_and_balance: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM cw_core.clamp_debit_log), balance_micros \
+           FROM cw_core.balance",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("read back");
+    assert_eq!(clamps_and_balance, (0, 7));
+}
+
 /// A clamped debit refuses a non-positive amount and a ref already used by a
 /// DIFFERENT account (a globally-unique clawback ref reused across accounts is a
 /// caller bug, surfaced rather than honoured cross-account).
@@ -466,8 +641,14 @@ async fn clamped_debit_clamps_at_balance_and_is_idempotent() {
 async fn clamped_debit_rejects_bad_input_and_cross_account_ref() {
     let db = TestDb::fresh().await.expect("test database");
     let op = seed_operator(&db.pool).await;
-    let account_a = create_account(&db.pool, op).await.expect("account a");
-    let account_b = create_account(&db.pool, op).await.expect("account b");
+    let account_a = create_account(&db.pool, op, None)
+        .await
+        .expect("account a")
+        .account_id;
+    let account_b = create_account(&db.pool, op, None)
+        .await
+        .expect("account b")
+        .account_id;
     register_topup(&db.pool, false).await;
     register_adjust(&db.pool).await;
 
@@ -532,7 +713,10 @@ async fn clamped_debit_rejects_bad_input_and_cross_account_ref() {
 async fn a_mismatched_conflict_is_an_error() {
     let db = TestDb::fresh().await.expect("test database");
     let op = seed_operator(&db.pool).await;
-    let account_id = create_account(&db.pool, op).await.expect("account");
+    let account_id = create_account(&db.pool, op, None)
+        .await
+        .expect("account")
+        .account_id;
     register_topup(&db.pool, false).await;
     insert_ledger_entry(&db.pool, &entry(account_id, "topup", 100, Some("fund")))
         .await
@@ -552,7 +736,10 @@ async fn a_mismatched_conflict_is_an_error() {
     );
 
     // Same (kind, ref), DIFFERENT account -> error.
-    let other = create_account(&db.pool, op).await.expect("second account");
+    let other = create_account(&db.pool, op, None)
+        .await
+        .expect("second account")
+        .account_id;
     let err = insert_ledger_entry(&db.pool, &entry(other, "poe_publish", -3, Some("R")))
         .await
         .expect_err("a mismatched account on the same (kind, ref) must error");
@@ -573,7 +760,10 @@ async fn a_mismatched_conflict_is_an_error() {
 async fn single_refund_across_both_refund_kinds_is_an_error() {
     let db = TestDb::fresh().await.expect("test database");
     let op = seed_operator(&db.pool).await;
-    let account_id = create_account(&db.pool, op).await.expect("account");
+    let account_id = create_account(&db.pool, op, None)
+        .await
+        .expect("account")
+        .account_id;
 
     insert_ledger_entry(
         &db.pool,
@@ -603,7 +793,10 @@ async fn single_refund_across_both_refund_kinds_is_an_error() {
 async fn an_insert_emits_a_balance_changed_event_and_outbox_row() {
     let db = TestDb::fresh().await.expect("test database");
     let op = seed_operator(&db.pool).await;
-    let account_id = create_account(&db.pool, op).await.expect("account");
+    let account_id = create_account(&db.pool, op, None)
+        .await
+        .expect("account")
+        .account_id;
     register_topup(&db.pool, false).await;
 
     let req = Uuid::now_v7();
@@ -665,7 +858,10 @@ async fn an_insert_emits_a_balance_changed_event_and_outbox_row() {
 async fn insert_rides_the_callers_transaction_and_rolls_back_with_it() {
     let db = TestDb::fresh().await.expect("test database");
     let op = seed_operator(&db.pool).await;
-    let account_id = create_account(&db.pool, op).await.expect("account");
+    let account_id = create_account(&db.pool, op, None)
+        .await
+        .expect("account")
+        .account_id;
     register_topup(&db.pool, false).await;
 
     {
@@ -706,7 +902,10 @@ async fn insert_rides_the_callers_transaction_and_rolls_back_with_it() {
 async fn a_positive_credit_is_accepted_on_a_negative_balance_regression() {
     let db = TestDb::fresh().await.expect("test database");
     let op = seed_operator(&db.pool).await;
-    let account_id = create_account(&db.pool, op).await.expect("create account");
+    let account_id = create_account(&db.pool, op, None)
+        .await
+        .expect("create account")
+        .account_id;
 
     // Drive the balance negative through the only door that can: an
     // overdraft-allowed debit. (Normal paths affordability-gate every debit, so
@@ -790,7 +989,10 @@ async fn concurrent_same_ref_clamp_returns_one_result_and_moves_once() {
     let db = TestDb::fresh().await.expect("test database");
     let pool = Arc::new(db.pool_with(8).await.expect("wide pool"));
     let op = seed_operator(pool.as_ref()).await;
-    let account_id = create_account(pool.as_ref(), op).await.expect("account");
+    let account_id = create_account(pool.as_ref(), op, None)
+        .await
+        .expect("account")
+        .account_id;
     register_topup(pool.as_ref(), false).await;
     register_adjust(pool.as_ref()).await;
 
@@ -798,46 +1000,40 @@ async fn concurrent_same_ref_clamp_returns_one_result_and_moves_once() {
         .await
         .expect("fund $10");
 
-    // Two deliveries of the same clawback race. Each requests 4 against the $10.
-    let mut handles = Vec::new();
-    for _ in 0..2 {
-        let pool = Arc::clone(&pool);
-        handles.push(tokio::spawn(async move {
-            insert_clamped_debit(
-                pool.as_ref(),
-                account_id,
-                "manual_adjustment",
-                4,
-                "race",
-                "won",
-                None,
-            )
-            .await
-            .expect("concurrent clamp")
-        }));
-    }
-    let mut debited = Vec::new();
-    let mut newly = 0;
-    for h in handles {
-        let out = h.await.expect("task panicked");
-        debited.push(out.debited_micros);
-        if out.newly_applied {
-            newly += 1;
-        }
-    }
+    // Two deliveries of the same clawback of 8 against the 10. What the first one leaves
+    // would cover only a part of it.
+    let clamp = async |executor: &mut sqlx::PgConnection| {
+        insert_clamped_debit(
+            executor,
+            account_id,
+            "manual_adjustment",
+            8,
+            "race",
+            "won",
+            None,
+        )
+        .await
+        .expect("concurrent clamp")
+    };
+    let mut first = pool.begin().await.expect("first delivery");
+    let won = clamp(&mut first).await;
+    let mut second = pool.acquire().await.expect("second delivery");
+    let (replayed, ()) = tokio::join!(clamp(&mut second), async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        first.commit().await.expect("commit the first");
+    });
 
-    // Both callers saw the SAME debited amount (4); exactly one computed it.
-    assert_eq!(debited, vec![4, 4]);
+    // Both callers saw the SAME debited amount; exactly one computed it.
+    assert_eq!((won.debited_micros, won.newly_applied), (8, true));
     assert_eq!(
-        newly, 1,
-        "exactly one delivery computed the clamp; the other replayed"
+        (replayed.debited_micros, replayed.newly_applied),
+        (8, false)
     );
-    // The balance moved exactly once: 10 - 4 = 6.
     assert_eq!(
         load_balance_micros(pool.as_ref(), account_id)
             .await
             .unwrap(),
-        6
+        2
     );
     // Exactly one ledger row and one log row for the ref.
     let ledger_rows: i64 = sqlx::query_scalar(
@@ -868,7 +1064,10 @@ async fn concurrent_same_ref_clamp_on_never_funded_account_inserts_one_log_row()
     let pool = Arc::new(db.pool_with(8).await.expect("wide pool"));
     let op = seed_operator(pool.as_ref()).await;
     // Created but NEVER funded: no balance row, no ledger activity.
-    let account_id = create_account(pool.as_ref(), op).await.expect("account");
+    let account_id = create_account(pool.as_ref(), op, None)
+        .await
+        .expect("account")
+        .account_id;
     register_adjust(pool.as_ref()).await;
 
     let mut handles = Vec::new();
@@ -945,7 +1144,10 @@ async fn clamp_serialises_against_a_concurrent_balance_debit() {
     // never overdraw (it clamps), and the publish debit is affordability-gated
     // exactly as consume_quote does, so neither trips the trigger.
     for i in 0..16 {
-        let account_id = create_account(pool.as_ref(), op).await.expect("account");
+        let account_id = create_account(pool.as_ref(), op, None)
+            .await
+            .expect("account")
+            .account_id;
         insert_ledger_entry(
             pool.as_ref(),
             &entry(account_id, "topup", 6, Some(&format!("fund-{i}"))),
@@ -1034,7 +1236,10 @@ async fn clamp_serialises_against_a_concurrent_balance_debit() {
 async fn zero_clamp_then_credit_then_retry_does_not_redebit() {
     let db = TestDb::fresh().await.expect("test database");
     let op = seed_operator(&db.pool).await;
-    let account_id = create_account(&db.pool, op).await.expect("account");
+    let account_id = create_account(&db.pool, op, None)
+        .await
+        .expect("account")
+        .account_id;
     register_topup(&db.pool, false).await;
     register_adjust(&db.pool).await;
 
@@ -1102,7 +1307,10 @@ async fn zero_clamp_then_credit_then_retry_does_not_redebit() {
 async fn clamp_replay_with_different_requested_amount_is_rejected() {
     let db = TestDb::fresh().await.expect("test database");
     let op = seed_operator(&db.pool).await;
-    let account_id = create_account(&db.pool, op).await.expect("account");
+    let account_id = create_account(&db.pool, op, None)
+        .await
+        .expect("account")
+        .account_id;
     register_topup(&db.pool, false).await;
     register_adjust(&db.pool).await;
 
@@ -1159,7 +1367,10 @@ async fn clamp_replay_with_different_requested_amount_is_rejected() {
     assert_eq!(load_balance_micros(&db.pool, account_id).await.unwrap(), 6);
 
     // A cross-ACCOUNT reuse remains a hard error (a genuine invariant violation).
-    let other = create_account(&db.pool, op).await.expect("other account");
+    let other = create_account(&db.pool, op, None)
+        .await
+        .expect("other account")
+        .account_id;
     insert_ledger_entry(&db.pool, &entry(other, "topup", 10, Some("fund-other")))
         .await
         .expect("fund other");
@@ -1219,8 +1430,14 @@ async fn two_operators_share_a_supplied_adjustment_ref_without_colliding() {
 
     let op_a = seed_operator(&db.pool).await;
     let op_b = seed_operator(&db.pool).await;
-    let acct_a = create_account(&db.pool, op_a).await.expect("account a");
-    let acct_b = create_account(&db.pool, op_b).await.expect("account b");
+    let acct_a = create_account(&db.pool, op_a, None)
+        .await
+        .expect("account a")
+        .account_id;
+    let acct_b = create_account(&db.pool, op_b, None)
+        .await
+        .expect("account b")
+        .account_id;
 
     // Operator B posts first under the shared ref (B occupies the global key in the
     // unfixed world), then operator A posts under the SAME supplied ref.
@@ -1231,7 +1448,7 @@ async fn two_operators_share_a_supplied_adjustment_ref_without_colliding() {
         5_000_000,
         "grant b",
         TEST_CAP,
-        Some("shared-ref"),
+        "shared-ref",
         None,
     )
     .await
@@ -1245,7 +1462,7 @@ async fn two_operators_share_a_supplied_adjustment_ref_without_colliding() {
         7_000_000,
         "grant a",
         TEST_CAP,
-        Some("shared-ref"),
+        "shared-ref",
         None,
     )
     .await
@@ -1293,8 +1510,14 @@ async fn two_operators_share_a_supplied_clamp_ref_without_colliding() {
 
     let op_a = seed_operator(&db.pool).await;
     let op_b = seed_operator(&db.pool).await;
-    let acct_a = create_account(&db.pool, op_a).await.expect("account a");
-    let acct_b = create_account(&db.pool, op_b).await.expect("account b");
+    let acct_a = create_account(&db.pool, op_a, None)
+        .await
+        .expect("account a")
+        .account_id;
+    let acct_b = create_account(&db.pool, op_b, None)
+        .await
+        .expect("account b")
+        .account_id;
     insert_ledger_entry(&db.pool, &entry(acct_a, "topup", 10, Some("fund-a")))
         .await
         .expect("fund a");
@@ -1378,31 +1601,20 @@ async fn same_operator_same_ref_same_account_is_idempotent() {
         .expect("register kind");
 
     let op = seed_operator(&db.pool).await;
-    let acct = create_account(&db.pool, op).await.expect("account");
+    let acct = create_account(&db.pool, op, None)
+        .await
+        .expect("account")
+        .account_id;
 
     // Adjustment: first applies, the retry is AlreadyApplied; charged once.
     let first = apply_adjustment(
-        &db.pool,
-        op,
-        acct,
-        4_000_000,
-        "grant",
-        TEST_CAP,
-        Some("evt-1"),
-        None,
+        &db.pool, op, acct, 4_000_000, "grant", TEST_CAP, "evt-1", None,
     )
     .await
     .expect("first adjustment");
     assert_eq!(first, AdjustmentOutcome::Applied(InsertOutcome::Inserted));
     let retry = apply_adjustment(
-        &db.pool,
-        op,
-        acct,
-        4_000_000,
-        "grant",
-        TEST_CAP,
-        Some("evt-1"),
-        None,
+        &db.pool, op, acct, 4_000_000, "grant", TEST_CAP, "evt-1", None,
     )
     .await
     .expect("retry adjustment");
@@ -1462,8 +1674,14 @@ async fn same_operator_same_ref_across_two_own_accounts_still_errors() {
         .expect("register kind");
 
     let op = seed_operator(&db.pool).await;
-    let acct_1 = create_account(&db.pool, op).await.expect("account 1");
-    let acct_2 = create_account(&db.pool, op).await.expect("account 2");
+    let acct_1 = create_account(&db.pool, op, None)
+        .await
+        .expect("account 1")
+        .account_id;
+    let acct_2 = create_account(&db.pool, op, None)
+        .await
+        .expect("account 2")
+        .account_id;
     insert_ledger_entry(&db.pool, &entry(acct_1, "topup", 10, Some("fund-1")))
         .await
         .expect("fund 1");
@@ -1473,26 +1691,12 @@ async fn same_operator_same_ref_across_two_own_accounts_still_errors() {
 
     // Adjustment: account 1 takes the ref; account 2 under the same ref errors.
     apply_adjustment(
-        &db.pool,
-        op,
-        acct_1,
-        1_000_000,
-        "grant",
-        TEST_CAP,
-        Some("dup"),
-        None,
+        &db.pool, op, acct_1, 1_000_000, "grant", TEST_CAP, "dup", None,
     )
     .await
     .expect("first account's adjustment");
     let cross = apply_adjustment(
-        &db.pool,
-        op,
-        acct_2,
-        1_000_000,
-        "grant",
-        TEST_CAP,
-        Some("dup"),
-        None,
+        &db.pool, op, acct_2, 1_000_000, "grant", TEST_CAP, "dup", None,
     )
     .await;
     assert!(
@@ -1536,7 +1740,10 @@ async fn same_operator_same_ref_across_two_own_accounts_still_errors() {
 async fn a_replayed_credit_to_a_now_disabled_account_reports_applied() {
     let db = TestDb::fresh().await.expect("test database");
     let op = seed_operator(&db.pool).await;
-    let account_id = create_account(&db.pool, op).await.expect("account");
+    let account_id = create_account(&db.pool, op, None)
+        .await
+        .expect("account")
+        .account_id;
     register_adjust(&db.pool).await;
 
     let applied = apply_adjustment(
@@ -1546,7 +1753,7 @@ async fn a_replayed_credit_to_a_now_disabled_account_reports_applied() {
         500,
         "welcome grant",
         1_000_000,
-        Some("grant-1"),
+        "grant-1",
         None,
     )
     .await
@@ -1567,7 +1774,7 @@ async fn a_replayed_credit_to_a_now_disabled_account_reports_applied() {
         500,
         "welcome grant",
         1_000_000,
-        Some("grant-1"),
+        "grant-1",
         None,
     )
     .await
@@ -1590,7 +1797,7 @@ async fn a_replayed_credit_to_a_now_disabled_account_reports_applied() {
         500,
         "second grant",
         1_000_000,
-        Some("grant-2"),
+        "grant-2",
         None,
     )
     .await
@@ -1606,7 +1813,7 @@ async fn a_replayed_credit_to_a_now_disabled_account_reports_applied() {
         700,
         "welcome grant",
         1_000_000,
-        Some("grant-1"),
+        "grant-1",
         None,
     )
     .await;

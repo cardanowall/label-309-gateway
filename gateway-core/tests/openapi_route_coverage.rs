@@ -9,8 +9,9 @@
 use std::collections::BTreeSet;
 
 use gateway_core::api::problem::ERROR_REGISTRY;
-use gateway_core::api::routes::SERVED_ROUTES;
+use gateway_core::api::routes::served_routes;
 use gateway_core::api::OPENAPI_JSON;
+use gateway_core::ledger::quote::MAX_QUOTE_RECORD_BYTES;
 
 /// Extract every `(method, path)` operation from the served OpenAPI document.
 fn spec_operations() -> BTreeSet<(String, String)> {
@@ -35,9 +36,8 @@ fn spec_operations() -> BTreeSet<(String, String)> {
 
 /// The router's served routes as a set, in the spec's `{param}` template form.
 fn served_operations() -> BTreeSet<(String, String)> {
-    SERVED_ROUTES
-        .iter()
-        .map(|(m, p)| ((*m).to_string(), (*p).to_string()))
+    served_routes()
+        .map(|(m, p)| (m.to_string(), p.to_string()))
         .collect()
 }
 
@@ -62,6 +62,16 @@ fn every_openapi_path_is_served_by_the_router() {
     assert!(
         unserved.is_empty(),
         "operations in openapi.json with no served route: {unserved:?}"
+    );
+}
+
+#[test]
+fn the_quote_schema_declares_the_enforced_record_limit() {
+    let doc: serde_json::Value =
+        serde_json::from_str(OPENAPI_JSON).expect("the embedded openapi.json parses");
+    assert_eq!(
+        doc["components"]["schemas"]["PoeQuoteRequest"]["properties"]["record_bytes"]["maximum"],
+        serde_json::json!(MAX_QUOTE_RECORD_BYTES)
     );
 }
 

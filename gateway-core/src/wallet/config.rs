@@ -351,6 +351,13 @@ impl WalletConfig {
         change_address: &str,
         verification_key: [u8; 32],
     ) -> Result<cardano_poe_tx::BuiltPoeTx> {
+        let build_failed = |e: cardano_poe_tx::BuildError| {
+            Error::Config(format!(
+                "fee-shape validation could not build a one-input transaction over {lovelace} \
+                 lovelace for a {record_len}-byte record: {e}"
+            ))
+        };
+        cardano_poe_tx::ensure_record_can_fit(record_len, params).map_err(build_failed)?;
         let request = cardano_poe_tx::BuildRequest {
             record_bytes: vec![0u8; record_len],
             metadata_label: cardano_poe_tx::POE_METADATA_LABEL,
@@ -368,12 +375,7 @@ impl WalletConfig {
             payment_verification_key: verification_key,
             validity: None,
         };
-        cardano_poe_tx::build_poe_tx(&request).map_err(|e| {
-            Error::Config(format!(
-                "fee-shape validation could not build a one-input transaction over {lovelace} \
-                 lovelace for a {record_len}-byte record: {e}"
-            ))
-        })
+        cardano_poe_tx::build_poe_tx(&request).map_err(build_failed)
     }
 }
 

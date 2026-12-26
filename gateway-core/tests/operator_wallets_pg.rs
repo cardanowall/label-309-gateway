@@ -287,7 +287,7 @@ async fn canonical_predicate_matches_the_band_and_index_rules() {
             output_index: 0,
         },
         lovelace: band.mid,
-        pure_ada: true,
+        plain: true,
     };
     assert!(
         is_canonical(&pure_in_band, &band),
@@ -332,7 +332,7 @@ async fn canonical_predicate_matches_the_band_and_index_rules() {
 
     // A token-bearing output is never canonical, even in band at index 0.
     let with_token = ObservedUtxo {
-        pure_ada: false,
+        plain: false,
         ..pure_in_band
     };
     assert!(

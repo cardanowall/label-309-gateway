@@ -77,8 +77,8 @@ pub mod kind {
     /// Account subjects (`balance.changed`, `storage.upload.failed`). The subject
     /// id is the account id; the operator is joined from `account_detail`.
     pub const ACCOUNT: &str = "account";
-    /// Storage funding source subjects (`storage.refund-intent`). Operator-plane
-    /// only; owner is `storage_funding_source.owner_operator_id`.
+    /// Storage funding source subjects (`storage.credit.low`,
+    /// `storage.credit.drift`, `storage.attempt.stuck`). Operator-plane only; owner is `storage_funding_source.owner_operator_id`.
     pub const STORAGE_FUNDING_SOURCE: &str = "storage_funding_source";
     /// Operator subjects: the operator is itself the subject for administrative
     /// events about its own resources (an endpoint auto-disable). The subject id is

@@ -9,11 +9,11 @@
 
 #![cfg(feature = "pg-tests")]
 
-use gateway_core::testsupport::TestDb;
+use gateway_core::testsupport::{FakeUtxoSource, TestDb};
 use gateway_core::wallet::config::{LovelaceBand, Network, WalletConfig};
 use gateway_core::wallet::pool;
 use gateway_core::wallet::utxo::{
-    self, ChangeOutput, ConfirmedSpend, ObservedUtxo, SpentInput, UtxoRef, UtxoState,
+    self, ChangeOutput, ConfirmedSpend, ObservedUtxo, SpentInput, UtxoRef, UtxoSource, UtxoState,
 };
 use sqlx::Row;
 use uuid::Uuid;
@@ -92,7 +92,7 @@ fn observed(byte: u8, output_index: u32) -> ObservedUtxo {
             output_index,
         },
         lovelace: band().mid,
-        pure_ada: true,
+        plain: true,
     }
 }
 
@@ -142,7 +142,7 @@ async fn ingest_computes_canonical_and_is_idempotent() {
     // output and an out-of-band output ingest as non-canonical.
     let canonical = observed(0x01, 0);
     let with_token = ObservedUtxo {
-        pure_ada: false,
+        plain: false,
         ..observed(0x02, 0)
     };
     let out_of_band = ObservedUtxo {
@@ -191,6 +191,50 @@ async fn ingest_computes_canonical_and_is_idempotent() {
         1,
         "only the one canonical output is counted ready"
     );
+}
+
+/// An output holds what the latest snapshot says it does. A value taken down wrong would
+/// make every transaction that spends the output unbalanced, and refused.
+#[tokio::test]
+async fn a_wrong_value_is_put_right_by_the_next_snapshot() {
+    let db = TestDb::fresh().await.expect("test database");
+    let wallet = seed_wallet(&db.pool).await;
+    let right = observed(0x06, 0);
+    for lovelace in [right.lovelace + 1, right.lovelace] {
+        let seen = ObservedUtxo { lovelace, ..right };
+        utxo::ingest_snapshot(&db.pool, wallet, &[seen], &config())
+            .await
+            .expect("ingest");
+    }
+    let lease = utxo::claim(&db.pool, wallet, Uuid::now_v7(), &config())
+        .await
+        .expect("claim")
+        .expect("spendable");
+    assert_eq!(lease.lovelace, right.lovelace);
+}
+
+/// A stranger can send the wallet an output a one-input transaction cannot spend at
+/// the standard fee. One already tracked as canonical stops being offered as soon as
+/// a snapshot sees what it carries, and comes back when a snapshot clears it.
+#[tokio::test]
+async fn a_tracked_output_follows_what_the_latest_snapshot_verified() {
+    let db = TestDb::fresh().await.expect("test database");
+    let wallet = seed_wallet(&db.pool).await;
+    let tracked = ingest_one(&db.pool, wallet, 0x07).await;
+
+    for plain in [false, true] {
+        let seen = ObservedUtxo {
+            plain,
+            ..observed(0x07, 0)
+        };
+        utxo::ingest_snapshot(&db.pool, wallet, &[seen], &config())
+            .await
+            .expect("re-ingest");
+        let lease = utxo::claim(&db.pool, wallet, Uuid::now_v7(), &config())
+            .await
+            .expect("claim");
+        assert_eq!(lease.map(|l| l.utxo), plain.then_some(tracked));
+    }
 }
 
 #[tokio::test]
@@ -254,6 +298,57 @@ async fn claim_returns_none_when_no_canonical_utxo_is_available() {
         still_none.is_none(),
         "a non-canonical output is never leased"
     );
+}
+
+/// Once an operator has been told that a wallet is draining, no new work takes an output of
+/// it: a claim under way is waited for, and one that comes later finds nothing. The
+/// wallet still finishes what it has begun.
+#[tokio::test]
+async fn a_drain_ends_new_claims_and_waits_for_the_one_under_way() {
+    let db = TestDb::fresh().await.expect("test database");
+    let wallet = seed_wallet(&db.pool).await;
+    let output = ingest_one(&db.pool, wallet, 0x31).await;
+    let config = config();
+
+    // Hold the output, so that a claim is still under way when the drain comes.
+    let mut holder = db.pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM cw_core.wallet_utxo FOR UPDATE")
+        .execute(&mut *holder)
+        .await
+        .expect("hold");
+    let sources = [output];
+    let claim = utxo::claim_sources(&db.pool, wallet, &sources, Uuid::now_v7(), &config);
+    let drain = async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let drained = tokio::spawn({
+            let pool = db.pool.clone();
+            async move {
+                sqlx::query("UPDATE cw_core.operator_wallet SET status = 'draining'")
+                    .execute(&pool)
+                    .await
+                    .expect("drain");
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!drained.is_finished(), "the drain waits for the claim");
+        holder.rollback().await.expect("let go");
+        drained.await.expect("join");
+        read_row(&db.pool, wallet, output).await.unwrap().0
+    };
+    let (claimed, state_after_drain) = tokio::join!(claim, drain);
+    let leases = claimed.expect("claim").expect("claimed before the drain");
+    assert_eq!(state_after_drain, "in_flight");
+    utxo::release(&db.pool, wallet, output, leases[0].lease_token)
+        .await
+        .expect("release");
+
+    let token = Uuid::now_v7();
+    let publish = utxo::claim(&db.pool, wallet, token, &config).await;
+    assert!(publish.expect("claim").is_none());
+    let groom = utxo::claim_sources(&db.pool, wallet, &sources, token, &config).await;
+    assert!(groom.expect("claim").is_none());
+    let settlement = utxo::claim_for_settlement(&db.pool, wallet, token, &config).await;
+    assert!(settlement.expect("claim").is_some());
 }
 
 #[tokio::test]
@@ -637,69 +732,259 @@ async fn ingest_never_resurrects_a_pending_spent_input_from_a_stale_snapshot() {
     );
 }
 
+/// Bring a wallet's tracked outputs in line with a chain that lists `listed` and
+/// answers `spent` for outputs asked about by name.
+async fn reconcile(
+    pool: &sqlx::PgPool,
+    wallet: Uuid,
+    listed: &[ObservedUtxo],
+    spent: &[(UtxoRef, bool)],
+) {
+    let chain = FakeUtxoSource::new(listed.to_vec());
+    chain
+        .spent
+        .lock()
+        .expect("spent")
+        .extend(spent.iter().copied());
+    utxo::reconcile_with_chain(pool, wallet, "addr_test", &chain, &config())
+        .await
+        .expect("reconcile");
+}
+
+/// A listing can be incomplete: a provider behind the tip, or one that rolled back a
+/// block. Only its word that an output was spent retires it.
 #[tokio::test]
-async fn ingest_marks_a_vanished_available_output_confirmed_spent() {
+async fn an_output_missing_from_a_listing_is_retired_only_once_known_to_be_spent() {
     let db = TestDb::fresh().await.expect("test database");
     let wallet = seed_wallet(&db.pool).await;
-
-    // Two available outputs ingested.
     let stays = observed(0x91, 0);
-    let vanishes = observed(0x92, 0);
-    utxo::ingest_snapshot(&db.pool, wallet, &[stays, vanishes], &config())
-        .await
-        .expect("ingest two");
+    let missing = ingest_one(&db.pool, wallet, 0x92).await;
 
-    // The next snapshot no longer lists `vanishes`: it was spent out of band.
-    utxo::ingest_snapshot(&db.pool, wallet, &[stays], &config())
-        .await
-        .expect("ingest one");
+    for (answer, state) in [
+        (None, "available"),
+        (Some(false), "available"),
+        (Some(true), "confirmed_spent"),
+    ] {
+        let spent: Vec<_> = answer.map(|spent| (missing, spent)).into_iter().collect();
+        reconcile(&db.pool, wallet, &[stays], &spent).await;
+        let row = read_row(&db.pool, wallet, missing).await.unwrap();
+        assert_eq!(row.0, state, "the chain answers {answer:?}");
+    }
+    let row = read_row(&db.pool, wallet, stays.utxo).await.unwrap();
+    assert_eq!(row.0, "available");
+}
 
+/// A retired output the chain lists again is spendable again, unless a transaction of
+/// this wallet spends it: then the listing is merely behind.
+#[tokio::test]
+async fn a_retired_output_the_chain_still_holds_returns_to_the_pool() {
+    let db = TestDb::fresh().await.expect("test database");
+    let wallet = seed_wallet(&db.pool).await;
+    let returns = ingest_one(&db.pool, wallet, 0x95).await;
+    let ours = ingest_one(&db.pool, wallet, 0x96).await;
+    let retired = [(returns, true), (ours, true)];
+    reconcile(&db.pool, wallet, &[], &retired).await;
+    sqlx::query(
+        "INSERT INTO cw_core.chain_attempt \
+           (id, kind, wallet_id, tx_hash, signed_tx, fee_lovelace, spent_inputs, status) \
+         VALUES ($1, 'split', $2, $3, '\\x00', 0, $4, 'confirmed')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(wallet)
+    .bind([0x97u8; 32].as_slice())
+    .bind(serde_json::json!([
+        { "tx_hash": hex::encode(ours.tx_hash), "index": ours.output_index, "lovelace": 1 }
+    ]))
+    .execute(&db.pool)
+    .await
+    .expect("record our spend");
+
+    let listed = [observed(0x95, 0), observed(0x96, 0)];
+    reconcile(&db.pool, wallet, &listed, &[(returns, true)]).await;
+    let row = read_row(&db.pool, wallet, returns).await.unwrap();
+    assert_eq!(row.0, "confirmed_spent", "listed, yet reported spent");
+
+    reconcile(&db.pool, wallet, &listed, &[]).await;
+    let lease = utxo::claim(&db.pool, wallet, Uuid::now_v7(), &config())
+        .await
+        .expect("claim");
+    assert_eq!(lease.map(|l| l.utxo), Some(returns));
+    let row = read_row(&db.pool, wallet, ours).await.unwrap();
+    assert_eq!(row.0, "confirmed_spent");
+}
+
+/// The journal of a transaction can name an input its body did not spend. While the
+/// transaction is recent the chain is taken to be behind; once it has long settled, the
+/// chain is believed, the output comes back, and the journal is corrected.
+#[tokio::test]
+async fn the_chain_outranks_the_journal_of_a_transaction_that_settled_long_ago() {
+    let db = TestDb::fresh().await.expect("test database");
+    let wallet = seed_wallet(&db.pool).await;
+    let held = seed_spent_utxo(&db.pool, wallet, 0x9a, "confirmed_spent").await;
+    sqlx::query(
+        "INSERT INTO cw_core.chain_attempt \
+           (id, kind, wallet_id, tx_hash, signed_tx, fee_lovelace, spent_inputs, status) \
+         VALUES ($1, 'split', $2, $3, '\\x00', 0, $4, 'confirmed')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(wallet)
+    .bind([0x9bu8; 32].as_slice())
+    .bind(serde_json::json!([
+        { "tx_hash": hex::encode(held.tx_hash), "index": held.output_index, "lovelace": 1 },
+        { "tx_hash": hex::encode([0x99u8; 32]), "index": 0, "lovelace": 2 }
+    ]))
+    .execute(&db.pool)
+    .await
+    .expect("record our spend");
+
+    for (settled_for, state) in [("1 hour", "confirmed_spent"), ("2 days", "available")] {
+        sqlx::query("UPDATE cw_core.chain_attempt SET updated_at = now() - $1::text::interval")
+            .bind(settled_for)
+            .execute(&db.pool)
+            .await
+            .expect("age the attempt");
+        reconcile(&db.pool, wallet, &[observed(0x9a, 0)], &[]).await;
+        let row = read_row(&db.pool, wallet, held).await.unwrap();
+        assert_eq!(row.0, state, "settled for {settled_for}");
+    }
+    let journal: serde_json::Value =
+        sqlx::query_scalar("SELECT spent_inputs FROM cw_core.chain_attempt")
+            .fetch_one(&db.pool)
+            .await
+            .expect("journal");
     assert_eq!(
-        read_row(&db.pool, wallet, stays.utxo).await.unwrap().0,
-        "available",
-        "an output still on chain stays available"
-    );
-    assert_eq!(
-        read_row(&db.pool, wallet, vanishes.utxo).await.unwrap().0,
-        "confirmed_spent",
-        "an available output the chain dropped is marked confirmed_spent"
+        journal,
+        serde_json::json!([
+            { "tx_hash": hex::encode([0x99u8; 32]), "index": 0, "lovelace": 2 }
+        ])
     );
 }
 
-/// Pins the fund-stranding bug where ingest's vanished-output reconciliation
-/// tombstoned the wallet's own unconfirmed change: `apply_submit_in_tx` records
-/// the expected change as an `available`, `source = 'change'` row the instant the
-/// transaction is broadcast, so a snapshot ingested in the
-/// broadcast->confirmation window does not list it — the transaction has not
-/// landed yet. Reconciliation must skip that local projection (its absence is
-/// expected, not an out-of-band spend); tombstoning it stranded the change
-/// forever and starved replenish of the band-mid outputs it had just minted.
-/// Once the spend confirms, the change HAS been on chain and an out-of-band
-/// spend of it must again be caught — even when the change is out of band and so
-/// never canonical.
+/// A provider that answers about more outputs than it was asked about does not get to
+/// retire the others.
 #[tokio::test]
-async fn ingest_protects_unconfirmed_local_change_regression() {
+async fn only_the_outputs_asked_about_are_settled() {
+    struct Talkative(FakeUtxoSource);
+    impl UtxoSource for Talkative {
+        async fn address_utxos(&self, address: &str) -> gateway_core::Result<Vec<ObservedUtxo>> {
+            self.0.address_utxos(address).await
+        }
+        async fn spent_status(
+            &self,
+            _outputs: &[UtxoRef],
+        ) -> gateway_core::Result<std::collections::HashMap<UtxoRef, bool>> {
+            Ok(self.0.spent.lock().expect("spent").clone())
+        }
+    }
+
     let db = TestDb::fresh().await.expect("test database");
     let wallet = seed_wallet(&db.pool).await;
-
-    // Three on-chain outputs: the one the submit will spend (lowest tx_hash, so
-    // `claim` picks it), one that stays on chain, and one that will vanish.
-    let funding = observed(0x71, 0);
-    let stays = observed(0x72, 0);
-    let goner = observed(0x73, 0);
-    utxo::ingest_snapshot(&db.pool, wallet, &[funding, stays, goner], &config())
+    let gone = ingest_one(&db.pool, wallet, 0x9c).await;
+    let listed = ingest_one(&db.pool, wallet, 0x9d).await;
+    let chain = FakeUtxoSource::new(vec![observed(0x9d, 0)]);
+    *chain.spent.lock().expect("spent") = [(gone, true), (listed, true)].into();
+    utxo::reconcile_with_chain(&db.pool, wallet, "addr_test", &Talkative(chain), &config())
         .await
-        .expect("ingest three");
+        .expect("reconcile");
+
+    let row = read_row(&db.pool, wallet, gone).await.unwrap();
+    assert_eq!(row.0, "confirmed_spent");
+    let row = read_row(&db.pool, wallet, listed).await.unwrap();
+    assert_eq!(row.0, "available");
+}
+
+/// A database from before outputs were checked for tokens offers none of the ones it
+/// took from a listing until a new listing has vouched for them.
+#[tokio::test]
+async fn outputs_judged_on_an_older_listing_wait_for_a_new_one() {
+    let db = TestDb::fresh().await.expect("test database");
+    let wallet = seed_wallet(&db.pool).await;
+    let tracked = ingest_one(&db.pool, wallet, 0x9e).await;
+    // One of them had been taken for spent, and turns out not to be.
+    let disputed = ingest_one(&db.pool, wallet, 0x9f).await;
+    sqlx::query("UPDATE cw_core.wallet_utxo SET state = 'confirmed_spent' WHERE tx_hash = $1")
+        .bind(disputed.tx_hash.as_slice())
+        .execute(&db.pool)
+        .await
+        .expect("take it for spent");
+    for migration in [
+        include_str!("../migrations/0009_reverify_listed_outputs.sql"),
+        include_str!("../migrations/0011_reconcile_settled_records.sql"),
+    ] {
+        sqlx::raw_sql(migration)
+            .execute(&db.pool)
+            .await
+            .expect("migrate");
+    }
+    sqlx::query("UPDATE cw_core.wallet_utxo SET state = 'available'")
+        .execute(&db.pool)
+        .await
+        .expect("the chain says unspent");
+
+    let config = config();
+    let claim = || utxo::claim(&db.pool, wallet, Uuid::now_v7(), &config);
+    assert!(claim().await.expect("claim").is_none());
+    reconcile(&db.pool, wallet, &[observed(0x9e, 0)], &[]).await;
+    let lease = claim().await.expect("claim").expect("vouched for");
+    assert_eq!(lease.utxo, tracked);
+}
+
+/// A refused input is offered to nobody until the chain has been asked about it. Its
+/// "unspent" counts only after a while: a spend still waiting in a mempool gets the
+/// same answer.
+#[tokio::test]
+async fn a_quarantined_output_waits_for_the_chain_to_clear_it() {
+    let db = TestDb::fresh().await.expect("test database");
+    let wallet = seed_wallet(&db.pool).await;
+    let cleared = ingest_one(&db.pool, wallet, 0x98).await;
+    let gone = ingest_one(&db.pool, wallet, 0x99).await;
+    let quarantined_since = |age: &'static str| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query(
+                "UPDATE cw_core.wallet_utxo \
+                 SET state = 'quarantined', updated_at = now() - $1::text::interval",
+            )
+            .bind(age)
+            .execute(&pool)
+            .await
+            .expect("quarantine");
+        }
+    };
+    let listed = [observed(0x98, 0), observed(0x99, 0)];
+    let state = |utxo| {
+        let pool = db.pool.clone();
+        async move { read_row(&pool, wallet, utxo).await.unwrap().0 }
+    };
+
+    quarantined_since("1 minute").await;
+    reconcile(&db.pool, wallet, &listed, &[(gone, true)]).await;
+    assert_eq!(state(cleared).await, "quarantined", "listed, but too soon");
+    assert_eq!(state(gone).await, "confirmed_spent");
+
+    quarantined_since("1 hour").await;
+    reconcile(&db.pool, wallet, &[], &[]).await;
+    assert_eq!(state(cleared).await, "quarantined", "unknown to the chain");
+    reconcile(&db.pool, wallet, &listed, &[(gone, true)]).await;
+    assert_eq!(state(cleared).await, "available");
+    assert_eq!(state(gone).await, "confirmed_spent");
+}
+
+/// The change of a transaction that has not landed is not on chain yet, so the chain
+/// not knowing it says nothing. Once it confirms it is an output like any other, even
+/// when its value is outside the band.
+#[tokio::test]
+async fn unconfirmed_change_is_not_measured_against_the_chain() {
+    let db = TestDb::fresh().await.expect("test database");
+    let wallet = seed_wallet(&db.pool).await;
+    let funding = observed(0x71, 0);
+    ingest_one(&db.pool, wallet, 0x71).await;
 
     let token = Uuid::now_v7();
-    let lease = utxo::claim(&db.pool, wallet, token, &config())
+    utxo::claim(&db.pool, wallet, token, &config())
         .await
         .unwrap()
         .expect("claim");
-    assert_eq!(lease.utxo, funding.utxo, "claim picks the lowest tx_hash");
-
-    // Out-of-band change: confirmation will make it spendable but never
-    // canonical, the case a canonical-gated reconciliation would miss.
     let change = ChangeOutput {
         utxo: UtxoRef {
             tx_hash: [0xAB; 32],
@@ -707,67 +992,29 @@ async fn ingest_protects_unconfirmed_local_change_regression() {
         },
         lovelace: band().max * 10,
     };
-    apply_submit(
-        &db.pool,
-        wallet,
-        &[SpentInput {
-            utxo: funding.utxo,
-            lease_token: token,
-        }],
-        Some(change),
-    )
-    .await
-    .expect("apply submit");
-
-    // A snapshot from the broadcast->confirmation window: the spend has not
-    // landed, so the chain does not list the change; `goner` was spent out of
-    // band in the meantime.
-    utxo::ingest_snapshot(&db.pool, wallet, &[funding, stays], &config())
+    let spent = SpentInput {
+        utxo: funding.utxo,
+        lease_token: token,
+    };
+    apply_submit(&db.pool, wallet, &[spent], Some(change))
         .await
-        .expect("ingest mid-window");
+        .expect("apply submit");
 
-    assert_eq!(
-        read_row(&db.pool, wallet, change.utxo).await.unwrap().0,
-        "available",
-        "unconfirmed local change absent from a mid-window snapshot stays available"
-    );
-    assert_eq!(
-        read_row(&db.pool, wallet, goner.utxo).await.unwrap().0,
-        "confirmed_spent",
-        "a snapshot-sourced output the chain dropped is still tombstoned"
-    );
-    assert_eq!(
-        read_row(&db.pool, wallet, stays.utxo).await.unwrap().0,
-        "available",
-        "an output still on chain stays available"
-    );
+    let gone = [(change.utxo, true)];
+    reconcile(&db.pool, wallet, &[funding], &gone).await;
+    let row = read_row(&db.pool, wallet, change.utxo).await.unwrap();
+    assert_eq!(row.0, "available", "the change has not landed");
 
-    // The spend confirms: the change has now been observed on chain (promotion
-    // marks it spendable), though out of band it stays non-canonical.
-    utxo::apply_confirmed(
-        &db.pool,
-        wallet,
-        &[ConfirmedSpend {
-            spend_tx_hash: change.utxo.tx_hash,
-            inputs: vec![funding.utxo],
-        }],
-        &config(),
-    )
-    .await
-    .expect("apply confirmed");
-
-    // A later snapshot without the change now means an out-of-band spend of a
-    // confirmed output, so reconciliation must catch it despite canonical=false.
-    utxo::ingest_snapshot(&db.pool, wallet, &[stays], &config())
+    let landed = ConfirmedSpend {
+        spend_tx_hash: change.utxo.tx_hash,
+        inputs: vec![funding.utxo],
+    };
+    utxo::apply_confirmed(&db.pool, wallet, &[landed], &config())
         .await
-        .expect("ingest post-confirmation");
-
-    let (state, canonical, _leased, _) = read_row(&db.pool, wallet, change.utxo).await.unwrap();
-    assert!(!canonical, "out-of-band change never became canonical");
-    assert_eq!(
-        state, "confirmed_spent",
-        "confirmed change spent out of band is tombstoned like any chain-observed output"
-    );
+        .expect("apply confirmed");
+    reconcile(&db.pool, wallet, &[], &gone).await;
+    let row = read_row(&db.pool, wallet, change.utxo).await.unwrap();
+    assert_eq!(row.0, "confirmed_spent", "the landed change was spent");
 }
 
 #[tokio::test]
@@ -1367,7 +1614,7 @@ async fn an_expired_replacement_lease_is_reaped_back_to_its_prior_spent_state() 
 
 #[tokio::test]
 async fn an_ordinary_lease_still_releases_to_available() {
-    // A plain claim/claim_source lease has no restore_state, so its rollback target
+    // A plain claim/claim_sources lease has no restore_state, so its rollback target
     // stays `available`: the restore_state mechanism only diverts replacement leases.
     let db = TestDb::fresh().await.expect("test database");
     let wallet = seed_wallet(&db.pool).await;

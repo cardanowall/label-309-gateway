@@ -30,19 +30,12 @@
 //! - [`confirm`] — the singleton confirmation loop: tip-derived settlement, a
 //!   two-source reorg gate, the rollback-retry / refund decision, the monotonic
 //!   tip upsert, and the durable single-refund hook.
-//! - [`recover`] — the crash-recovery sweep over stranded chain attempts: an
-//!   attempt recorded before broadcast whose broadcast never reached the wire (a
-//!   provider storm, a transport error) is re-enqueued for re-broadcast past a
-//!   grace, and refunded through the single-refund hook past an absolute backstop,
-//!   so a stranded record always reaches a terminal state rather than sitting in
-//!   `submitting` forever.
+//! - [`recover`] — the recovery sweep: a transaction that has not landed is sent again
+//!   until it does, and a record nobody sees to gets a submit job or its money back.
 //! - [`records`] — the single writer of the issuer-agnostic on-chain record
-//!   index, fed by an `index_tx` job from the confirm threshold-flip and by the
-//!   forward scan's own write transaction through its tx-scoped DML.
-//! - [`scan`] — the singleton forward-scan indexer loop: a durable cursor and
-//!   below-threshold pool, head-of-tick tip refresh, reorg detection and rewind,
-//!   record validation and persistence, and bounded tx_cbor backfill, all on a
-//!   self-paced active/idle/reorg cadence.
+//!   index.
+//! - [`scan`] — the singleton loop that fills it: it reads the settled blocks above
+//!   a durable cursor, a whole block at a time, and refreshes the chain tip.
 
 pub mod attempt;
 pub mod confirm;
@@ -51,5 +44,6 @@ pub mod gateway;
 pub mod params;
 pub mod records;
 pub mod recover;
+pub mod replace;
 pub mod scan;
 pub mod submit;
